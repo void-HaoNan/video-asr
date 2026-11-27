@@ -60,6 +60,17 @@ def index():
     return FileResponse(os.path.join(WEB, "index.html"))
 
 
+# 第4批：前端拆分后的静态资源（精确路由，避免 StaticFiles 挂载 "/" 抢 API 路由）
+@app.get("/app.css")
+def app_css():
+    return FileResponse(os.path.join(WEB, "app.css"), media_type="text/css")
+
+
+@app.get("/app.js")
+def app_js():
+    return FileResponse(os.path.join(WEB, "app.js"), media_type="application/javascript")
+
+
 @app.get("/api/videos")
 def list_videos():
     rows = db.list_videos(100)
