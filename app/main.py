@@ -96,7 +96,26 @@ def create(req: CreateReq):
     if not is_local and not url.startswith(("http://", "https://")):
         raise HTTPException(400, "未从分享文案中解析出有效链接")
     platform = meta.get("platform") or ("local" if is_local else pipeline.detect_platform(url))
-    vid = db.create_video(url, platform)
+    # T1 去重：同一 source 已存在任务时，默认复用，不重复下载/转写/总结。
+    # force=true 时复用同一 vid 重建（清空旧结果重新排队），避免产生重复 source 行。
+    existing = db.find_by_source(url)
+    reused = False
+    if existing:
+        if req.force:
+            vid = db.rebuild_video(existing["id"], platform,
+                                   workdir=os.path.join(BASE, "work", existing["id"]))
+        else:
+            vid = existing["id"]
+            reused = True
+    else:
+        vid = db.create_video(url, platform)
+    # 复用已有任务：不再下载封面/覆盖元数据/重复入队，直接把用户带回该任务。
+    if reused:
+        v = db.get(vid)
+        return {"id": vid, "platform": v.get("platform") or platform,
+                "title": v.get("title") or "", "tags": meta.get("tags") or [],
+                "reused": True, "status": v.get("status"),
+                "message": "该视频已在任务列表中，已为你打开（不会重复下载与识别）"}
     workdir = os.path.join(BASE, "work", vid)
     cover = metadata.download_thumbnail(meta.get("thumbnail_url", ""), workdir)
     ocr = req.ocr_enabled if req.ocr_enabled is not None else db.get_setting("ocr_enabled", True)

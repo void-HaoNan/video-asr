@@ -113,6 +113,20 @@ def init():
         sum_cols = {r["name"] for r in c.execute("PRAGMA table_info(summaries)")}
         if "scoring" not in sum_cols:
             c.execute("ALTER TABLE summaries ADD COLUMN scoring TEXT")
+        # T1 去重：建 source 唯一索引前，先清理历史重复（保留最新一条，删旧条的关联数据）
+        dups = c.execute(
+            "SELECT source, COUNT(*) n FROM videos GROUP BY source HAVING n > 1"
+        ).fetchall()
+        for row in dups:
+            src = row["source"]
+            ids = [r["id"] for r in c.execute(
+                "SELECT id FROM videos WHERE source=? ORDER BY created_at DESC", (src,)
+            ).fetchall()]
+            for old in ids[1:]:                       # 保留最新，删其余
+                for tbl in ("segments", "ocr_blocks", "entities", "summaries"):
+                    c.execute(f"DELETE FROM {tbl} WHERE video_id=?", (old,))
+                c.execute("DELETE FROM videos WHERE id=?", (old,))
+        c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_videos_source ON videos(source)")
 
 
 def new_id():
@@ -127,6 +141,37 @@ def create_video(source, platform):
             "INSERT INTO videos(id,source,platform,status,created_at,updated_at) VALUES(?,?,?,?,?,?)",
             (vid, source, platform, "pending", ts, ts),
         )
+    return vid
+
+
+def find_by_source(source):
+    """T1：按 source 查已有任务，返回最新一条 dict 或 None。"""
+    with conn() as c:
+        row = c.execute(
+            "SELECT * FROM videos WHERE source=? ORDER BY created_at DESC LIMIT 1", (source,)
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def rebuild_video(vid, platform, workdir=None):
+    """T1：强制重建——复用同一 vid（保持 source 唯一），清空旧结果与产物记录，重置为 pending。"""
+    ts = now()
+    with conn() as c:
+        for tbl in ("segments", "ocr_blocks", "entities", "summaries"):
+            c.execute(f"DELETE FROM {tbl} WHERE video_id=?", (vid,))
+        c.execute(
+            "UPDATE videos SET platform=?, status='pending', stage='排队中', progress=0, "
+            "error=NULL, video_path=NULL, duration=0, title=NULL, updated_at=? WHERE id=?",
+            (platform, ts, vid),
+        )
+    # 清理旧产物文件，避免抖音 part 文件/旧音频在重建时被误用
+    if workdir and os.path.isdir(workdir):
+        for name in os.listdir(workdir):
+            if name.startswith("part") and name.endswith(".mp4"):
+                try:
+                    os.remove(os.path.join(workdir, name))
+                except OSError:
+                    pass
     return vid
 
 
