@@ -226,8 +226,16 @@
 - **验收（隔离库）**：首次失败→error 落库；成功后→error 清空；二次失败→旧总结保留且 error 记录。生产总结完整、前端 0 JS 错误。
 - **回滚**：`git checkout 5dba626^ -- app/db.py web/index.html`
 
-### 下一步
-第 1 批-3：修 H3（依赖清单装完启动不了）——按实际 import 补齐 `requirements.lock.txt`，`一键启动.bat` 增加外部命令自检。
+### 第 1 批-3：修 H3 依赖清单（commit 1b5951c）✅ 已完成
+
+- **根因**：`requirements.lock.txt` 只有 faster-whisper 一套 ASR 栈（27 行），缺 fastapi/uvicorn/pydantic/starlette/playwright/sherpa-onnx/rapidocr-onnxruntime/opencv-python/pillow/yt-dlp 等；新机器照文档装完直接 ImportError。
+- **改动**：按当前实际工作的 venv 逐包读取版本，生成 38 个包的完整 lock（保留原 NVIDIA CUDA 栈和 httpcore2/httpx2）；`一键启动.bat` 新增 3b 步外部命令自检（ffmpeg/ffprobe/curl，缺失时提醒但不阻断启动，GBK 编码写回）。
+- **验收**：19 个必需第三方包覆盖 19/19；lock 版本全部来自实际 venv；bat 自检段落齐全且 GBK 解码正常；核心依赖可导入；服务正常。
+- **备注**：本环境 venv 无 pip，`pip install --dry-run` 无法执行；但所有版本均从当前可运行的 venv 读出，一致性有保证。
+- **回滚**：`git checkout 1b5951c^ -- requirements.lock.txt 一键启动.bat`
+
+### 第 1 批-4：写 README（尚未开始）
+一篇讲清：项目干什么、怎么启动、数据在哪、一个任务经过哪些文件、常见故障。
 
 ---
 
