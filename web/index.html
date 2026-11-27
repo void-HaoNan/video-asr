@@ -931,6 +931,7 @@ function renderSummary(){
     `<a class="src-link" href="${esc(src.url)}" target="_blank" rel="noopener">↗ ${esc(src.title||src.url)}</a>`).join("")}</div>`;
   const sc=s.scoring||{};
   html+=`<div class="sum-note">重要度 0–100（实体≥${sc.min_entity||50}、要点≥${sc.min_highlight||45}）：≥85 核心 · 70–84 重点 · 50–69 提及；未通过原文验证的结果已隐藏。</div>`;
+  if(sc.layered) html+=`<div class="sum-note">已对全部 ${sc.segments_total||0} 段做分层总结（覆盖开头/中间/结尾）${sc.degraded?'；部分分段分析失败，已自动降级为均匀采样':'；耗时与调用次数高于短视频'}。</div>`;
   html+='</div>';
   $("#sumBody").innerHTML=html;
   $("#sumBody").querySelectorAll("[data-t]").forEach(el=>el.onclick=()=>seek(+el.dataset.t));

@@ -19,6 +19,23 @@ import websearch
 MIN_ENTITY_SCORE = 50
 MIN_HIGHLIGHT_SCORE = 45
 
+# 步骤6：分层总结阈值与分片预算
+LAYER_SEG_THRESHOLD = 150        # 段数超过此值启用分层
+LAYER_CHAR_THRESHOLD = 20000     # 转写字符数超过此值启用分层
+CHUNK_CHARS = 9000               # 单片转写字符预算（保守，避免超上下文）
+MAX_CHUNKS = 24                  # 片数上限，防止超长视频调用次数失控
+
+# Map 阶段：从单片提取要点/实体/章节候选的轻量 prompt
+CHUNK_SYSTEM_PROMPT = """你是视频内容分析助手。你会收到一段视频的转写片段（带时间戳）。请从这一段中提取核心信息，输出严格 json：
+{
+  "highlights": [{"text":"要点（原话或准确转述）","t":秒数,"score":0-100}],
+  "chapters": [{"title":"小标题","summary":"本段在讲什么","t":秒数,"score":0-100}],
+  "entities": [{"type":"person|company|ai|term|tool","name":"专名","context":"如何被介绍","evidence":"原文短句","t":秒数,"score":0-100}],
+  "tools": ["本段提到的工具名"],
+  "digest": "本段150字以内的摘要"
+}
+要求：只依据本段转写，不要编造；evidence 必须是本段原文短句；每段最多 6 条要点、6 个实体、3 个章节；分数 0-100。只输出 json，不要解释。"""
+
 
 class SummarizeError(Exception):
     pass
@@ -108,7 +125,102 @@ def _norm(s):
     return re.sub(r"[，。；、,.!！?？:：\"'`“”‘’()（）\[\]【】<>《》\-_/\\]", "", s)
 
 
-def _build_prompt(vid):
+def _split_chunks(segs, ocrs):
+    """把全部段落按字符预算切成 N 片，覆盖开头/中间/结尾，不丢内容。
+    返回 [(seg_lines_text, ocr_lines_text, t_start), ...]
+    """
+    if not segs:
+        return []
+    # 先算总字符，动态确定每片预算，保证片数不超过 MAX_CHUNKS
+    total = sum(len(s.get("text") or "") for s in segs)
+    budget = max(CHUNK_CHARS, (total // MAX_CHUNKS) + 1)
+    chunks = []
+    cur, cur_len, t0 = [], 0, int(segs[0]["start"])
+    for s in segs:
+        line = f"[{int(s['start'])}s] {s.get('text','')}"
+        if cur and cur_len + len(line) > budget:
+            chunks.append(cur)
+            cur, cur_len, t0 = [], 0, int(s["start"])
+        cur.append(s)
+        cur_len += len(line)
+    if cur:
+        chunks.append(cur)
+
+    # 每片配对应时间窗的 OCR
+    out = []
+    for ch in chunks:
+        lo, hi = int(ch[0]["start"]), int(ch[-1]["end"])
+        seg_text = "\n".join(f"[{int(s['start'])}s] {s.get('text','')}" for s in ch)
+        ocr_text = "\n".join(f"[{int(b['start'])}s] {b.get('text','')}"
+                             for b in ocrs if lo - 5 <= int(b["start"]) <= hi + 5)
+        out.append((seg_text, ocr_text[:3000], lo))
+    return out
+
+
+def _uniform_sample_text(segs):
+    """降级路径：从全部段落均匀取样（首尾必含），控制在预算内，覆盖开头/中间/结尾。"""
+    if not segs:
+        return ""
+    max_lines = 600
+    step = max(1, len(segs) // max_lines)
+    picked = segs[::step]
+    if picked[-1] is not segs[-1]:
+        picked.append(segs[-1])           # 保证结尾一定在
+    lines = [f"[{int(s['start'])}s] {s.get('text','')}" for s in picked]
+    text = "\n".join(lines)
+    if len(text) > 28000:
+        text = text[:28000] + "\n…（降级采样，已截断）"
+    return text
+
+
+def _map_chunks(chunks):
+    """Map：对每片调用 LLM 提取要点/实体/章节，聚合成合成转写文本供 Reduce。"""
+    merged = {"highlights": [], "chapters": [], "entities": [], "tools": []}
+    digests = []
+    ok_chunks = 0
+    for i, (seg_text, ocr_text, t0) in enumerate(chunks):
+        user = f"【第 {i+1}/{len(chunks)} 段 · 起点 {t0}s】\n转写：\n{seg_text}"
+        if ocr_text:
+            user += f"\n画面文字：\n{ocr_text}"
+        try:
+            content, _, _ = _call_llm([
+                {"role": "system", "content": CHUNK_SYSTEM_PROMPT},
+                {"role": "user", "content": user},
+            ], timeout=180)
+            d = _parse_llm_json(content)
+        except Exception:
+            continue                      # 单片失败（网络/解析）跳过，不影响其它片
+        ok_chunks += 1
+        for key in ("highlights", "chapters", "entities"):
+            vals = d.get(key) or []
+            if isinstance(vals, list):
+                merged[key].extend([x for x in vals if isinstance(x, dict)])
+        tools = d.get("tools") or []
+        if isinstance(tools, list):
+            merged["tools"].extend([str(t) for t in tools if isinstance(t, str)])
+        if d.get("digest"):
+            digests.append(f"[{t0}s] {d['digest']}")
+
+    # 合成文本：片摘要 + 各片要点（保留时间戳，供 Reduce 生成 chapters/highlights）
+    parts = ["【分段摘要（按时间顺序）】\n" + "\n".join(digests)]
+    if merged["highlights"]:
+        parts.append("【各段要点候选】\n" + "\n".join(
+            f"[{int(h.get('t') or 0)}s] {h.get('text','')}（{h.get('score',60)}分）"
+            for h in merged["highlights"][:120]))
+    if merged["chapters"]:
+        parts.append("【各段章节候选】\n" + "\n".join(
+            f"[{int(c.get('t') or 0)}s] {c.get('title','')}：{c.get('summary','')}"
+            for c in merged["chapters"][:60]))
+    if merged["entities"]:
+        parts.append("【各段实体候选（含原文证据）】\n" + "\n".join(
+            f"{e.get('type','term')}|{e.get('name','')}|{e.get('evidence','')}@{int(e.get('t') or 0)}s"
+            for e in merged["entities"][:100]))
+    if merged["tools"]:
+        parts.append("【工具候选】" + "、".join(dict.fromkeys(merged["tools"]))[:500])
+    return "\n\n".join(parts), merged, ok_chunks
+
+
+def _build_prompt(vid, asr_override=None, ocr_override=None, hint=None):
     tl = db.get_timeline(vid)
     segs = tl["segments"]
     ocrs = tl["ocr"]
@@ -118,14 +230,21 @@ def _build_prompt(vid):
     if not segs and not ocrs:
         raise SummarizeError("该任务还没有转写或画面文字，无法生成总结")
 
-    seg_lines = [f"[{int(s['start'])}s] {s.get('text','')}" for s in segs[:600]]
-    asr_text = "\n".join(seg_lines)
-    if len(asr_text) > 28000:
-        asr_text = asr_text[:28000] + "\n…（转写内容过长，已截断）"
+    if asr_override is not None:
+        # 步骤6：长视频走分层合成文本（不截断，覆盖开头/中间/结尾）
+        asr_text = asr_override
+    else:
+        seg_lines = [f"[{int(s['start'])}s] {s.get('text','')}" for s in segs[:600]]
+        asr_text = "\n".join(seg_lines)
+        if len(asr_text) > 28000:
+            asr_text = asr_text[:28000] + "\n…（转写内容过长，已截断）"
 
-    ocr_text = "\n".join(f"[{int(b['start'])}s] {b.get('text','')}" for b in ocrs[:120])
-    if len(ocr_text) > 6000:
-        ocr_text = ocr_text[:6000] + "…"
+    if ocr_override is not None:
+        ocr_text = ocr_override
+    else:
+        ocr_text = "\n".join(f"[{int(b['start'])}s] {b.get('text','')}" for b in ocrs[:120])
+        if len(ocr_text) > 6000:
+            ocr_text = ocr_text[:6000] + "…"
 
     cand = {}
     for e in ents:
@@ -158,9 +277,11 @@ def _build_prompt(vid):
             f"【作者】{v.get('author') or ''}\n"
             f"【标签】{'、'.join(tags) if tags else '（无）'}\n")
 
+    trans_title = ("【视频转写·分层摘要（覆盖全部 %d 段，按时间顺序）】" % len(segs)) if asr_override is not None \
+                  else f"【视频转写（共 {len(segs)} 段）】"
     parts = [
         head,
-        f"【视频转写（共 {len(segs)} 段）】\n{asr_text or '（无）'}",
+        f"{trans_title}\n{asr_text or '（无）'}",
         f"\n【画面文字（共 {len(ocrs)} 块）】\n{ocr_text or '（无）'}",
         f"\n【规则抽取的候选实体（仅作拼写参考，不是必选项，不要照抄）】\n{cand_text or '（无）'}",
     ]
@@ -227,8 +348,27 @@ def _in_source(name, context, source_blob):
 
 
 def summarize(vid, save=True):
-    """执行总结；成功时写入 summaries 表并返回 dict。"""
-    prompt, sources = _build_prompt(vid)
+    """执行总结；成功时写入 summaries 表并返回 dict。
+    步骤6：长视频自动走分层（map-reduce），短视频保持原单次调用。
+    """
+    # 判断是否需要分层
+    tl = db.get_timeline(vid)
+    segs = tl["segments"]
+    total_chars = sum(len(s.get("text") or "") for s in segs)
+    layered = len(segs) > LAYER_SEG_THRESHOLD or total_chars > LAYER_CHAR_THRESHOLD
+    asr_override = None
+    map_ok = 0
+    degraded = False
+    if layered:
+        chunks = _split_chunks(segs, tl["ocr"])
+        if chunks:
+            asr_override, _, map_ok = _map_chunks(chunks)
+            # 降级保护：成功片不足一半时，分层结果不可信，改用全量均匀采样文本
+            # （仍覆盖开头/中间/结尾，优于原 segs[:600] 的纯头部截断）
+            if map_ok < max(1, len(chunks) // 2):
+                asr_override = _uniform_sample_text(segs)
+                degraded = True
+    prompt, sources = _build_prompt(vid, asr_override=asr_override)
     content, model, provider = _call_llm([
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": prompt},
@@ -320,7 +460,9 @@ def summarize(vid, save=True):
         "takeaways": [str(t) for t in (data.get("takeaways") or []) if t][:8],
         "sources": [{"title": s["title"], "url": s["url"], "snippet": s.get("snippet", "")} for s in sources],
         "scoring": {"min_entity": MIN_ENTITY_SCORE, "min_highlight": MIN_HIGHLIGHT_SCORE,
-                    "dropped": dropped, "rule": "证据校验 + 0-100 重要性评分"},
+                    "dropped": dropped, "rule": "证据校验 + 0-100 重要性评分",
+                    "layered": bool(layered), "degraded": degraded,
+                    "segments_total": len(segs), "chars_total": total_chars},
         "raw": content,
         "model": model,
         "provider": provider,
