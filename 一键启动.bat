@@ -48,6 +48,18 @@ if errorlevel 1 (
     exit /b 1
 )
 
+REM ---- 3b) 检查外部命令（视频处理需要，缺失时提示但不阻断启动）----
+set "MISSING="
+where ffmpeg >nul 2>&1 || set "MISSING=!MISSING! ffmpeg"
+where ffprobe >nul 2>&1 || set "MISSING=!MISSING! ffprobe"
+where curl >nul 2>&1 || set "MISSING=!MISSING! curl"
+if defined MISSING (
+    echo  [提醒] 未找到外部命令：!MISSING!
+    echo         这些是下载/解析视频所需；服务仍可启动，但处理视频会失败。
+    echo         请安装后加入系统 PATH。
+    echo.
+)
+
 REM ---- 4) 检测端口是否已有服务 ----
 "%PY%" -c "import socket,sys;s=socket.socket();s.settimeout(0.5);sys.exit(0 if s.connect_ex(('127.0.0.1',8000))==0 else 1)" >nul 2>&1
 if not errorlevel 1 (
