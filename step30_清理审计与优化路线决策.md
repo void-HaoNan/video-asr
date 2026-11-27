@@ -184,7 +184,14 @@ step26 的 T1–T21 未收录以下项，若只按 T 清单执行会永久遗漏
 - **风险点**：① 误删 `work/873084583d2b` → 播放器/封面失效；② 删除 `tmp/` 目录本体 → 抖音下载抛异常；③ 数据库伴生文件运行中删除 → 数据损坏。
 - **回滚方式**：归档类文件从 `archive/` 移回；删除类文件 `git checkout -- <path>` 恢复（已在步骤 0 纳入版本控制的文件）；数据库与活跃 work 目录在清理白名单中，**不动**。
 
-### 步骤 2：T1 重复提交去重（P0）📋
+### 步骤 2：T1 重复提交去重（P0）✅ 已执行
+
+> **执行记录（2026-11-27 13:08）**：
+> - 备份：`data/app.db.bak_T1_20261127`（520K，backup API 一致性快照）。
+> - 改动：`db.py` 加 `idx_videos_source` 唯一索引 + `find_by_source()` + `rebuild_video()`（复用 vid、清结果、清抖音 part 产物）；`init()` 加历史重复迁移（保留最新、级联清理关联表）。`main.py` 的 `create()` 加去重：命中且非 force → 返回 `reused:true` 直接打开旧任务，不重新下载/入队；force → 复用 vid 重建。
+> - 验证：①重复提交同一 URL → 返回 reused、记录数仍为 1（生产库实测）；②隔离库验证 find_by_source 命中/未命中、唯一索引阻止重复、rebuild 复用 vid+清空段落+重置状态、历史重复迁移保留最新且清关联；③生产回归：视频流 200/57MB、timeline 269 段、设置 18 项、语法通过。
+> - 回滚：数据库 `cp data/app.db.bak_T1_20261127 data/app.db`；代码 `git checkout 33d81db^ -- app/db.py app/main.py`。
+> - 备注：服务已用 run_in_background 重启加载新代码（task ePtcrJ）。
 
 - **改动内容**：`videos.source` 加唯一索引；`create` 接口查重，仅 `force` 时重建；迁移脚本处理历史重复行。
 - **验证方式**：同一 URL 连续提交两次，断言只产生 1 条记录；`force=1` 时重建成功。
