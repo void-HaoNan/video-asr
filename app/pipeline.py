@@ -37,23 +37,13 @@ def _checkpoint(vid):
 CONFIG_PATH = os.path.join(BASE, "config.json")
 PY = sys.executable
 
-PLATFORM_RULES = (
-    ("douyin", ("douyin.com", "iesdouyin.com")),
-    ("bilibili", ("bilibili.com", "b23.tv")),
-    ("youtube", ("youtube.com", "youtu.be")),
-)
-
-
 def load_config():
     with open(CONFIG_PATH, encoding="utf-8") as f:
         return json.load(f)
 
 
-def detect_platform(url: str) -> str:
-    for name, keys in PLATFORM_RULES:
-        if any(k in url for k in keys):
-            return name
-    return "generic"
+# 第2批-2：detect_platform 统一用 metadata.detect_platform（规则更全、大小写安全）
+# 调用方：main.py 与下方 download 均直接使用 metadata.detect_platform
 
 
 def run(cmd, timeout=1800):
@@ -79,9 +69,7 @@ def probe_streams(path):
 
 # ------------------------------------------------------------------ 下载
 def download_generic(url, workdir, cfg):
-    exe = os.path.join(os.path.dirname(PY), "yt-dlp.exe")
-    if not os.path.isfile(exe):
-        exe = shutil.which("yt-dlp")
+    exe = metadata.yt_dlp_exe()          # 第2批-2：复用 metadata 的实现
     if not exe:
         raise RuntimeError("未找到 yt-dlp")
 
@@ -155,7 +143,7 @@ def download_douyin(url, workdir, cfg):
 def download(url, workdir, cfg):
     if os.path.isfile(url):
         return os.path.abspath(url), "local"
-    platform = detect_platform(url)
+    platform = metadata.detect_platform(url)
     if platform == "douyin":
         return download_douyin(url, workdir, cfg), platform
     return download_generic(url, workdir, cfg), platform
@@ -324,7 +312,7 @@ def process(vid):
     # 步骤5：重识别时复用已下载的视频，避免为换 ASR 引擎重复下载整段
     reused_video = v.get("video_path")
     if v.get("skip_download") and reused_video and os.path.isfile(reused_video):
-        video, platform = reused_video, (v.get("platform") or detect_platform(v["source"]))
+        video, platform = reused_video, (v.get("platform") or metadata.detect_platform(v["source"]))
         db.update(vid, stage="复用已下载视频", progress=20)
     else:
         video, platform = download(v["source"], workdir, cfg)

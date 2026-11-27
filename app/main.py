@@ -95,7 +95,7 @@ def create(req: CreateReq):
     url = meta["source"]
     if not is_local and not url.startswith(("http://", "https://")):
         raise HTTPException(400, "未从分享文案中解析出有效链接")
-    platform = meta.get("platform") or ("local" if is_local else pipeline.detect_platform(url))
+    platform = meta.get("platform") or ("local" if is_local else metadata.detect_platform(url))
     # T1 去重：同一 source 已存在任务时，默认复用，不重复下载/转写/总结。
     # force=true 时复用同一 vid 重建（清空旧结果重新排队），避免产生重复 source 行。
     existing = db.find_by_source(url)

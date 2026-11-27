@@ -153,7 +153,8 @@ def normalize_url(raw: str) -> str:
     return urllib.parse.urlunsplit((parts.scheme or "https", host, path, q, ""))
 
 
-def _yt_dlp_exe():
+def yt_dlp_exe():
+    """yt-dlp 可执行文件：优先项目自带，其次系统 PATH。第2批-2：pipeline 也复用此实现。"""
     exe = os.path.join(os.path.dirname(PY), "yt-dlp.exe")
     if os.path.isfile(exe):
         return exe
@@ -206,7 +207,7 @@ def parse(raw: str, timeout: int = 25) -> dict:
     }
     if not canonical.startswith(("http://", "https://")):
         return result
-    exe = _yt_dlp_exe()
+    exe = yt_dlp_exe()
     if not exe:
         return result
     try:
