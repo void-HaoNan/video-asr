@@ -214,3 +214,17 @@ step31 的表格里"步骤 3/4/5 插入"与"6（原3）T2 已并入步骤 5"并�
   - 缓存：`/summarize` 命中已有总结 0.3s 返回，不重复扣费
   - JS 语法、生产数据完整
 - **回滚**：`git checkout 89967b8^ -- app/llm_summary.py web/index.html`
+
+### 步骤 7a：缓存增强 + XSS 修复（commit 57bdcf1）✅ 已完成
+
+- **改动**：
+  - XSS：`esc()` 补 `"`→`&quot;` / `'`→`&#39;`（原来只转 `<>&`，用在双引号属性里可注入）；新增 `safeUrl()` 协议白名单（只放行 http/https/相对路径/#，拦截 `javascript:`/`data:`），联网来源链接改用它。
+  - 缓存：总结缓存命中时校验 `scoring.segments_total` 与当前段数（不一致则失效重生成）；旧总结无该字段时向后兼容视为有效。
+  - 并发锁：`llm_summary.summary_lock(vid)` 下沉到模块级，手动 `/summarize` 与自动 `summarize_async` 共用；手动接口拿不到锁返回 409，自动总结拿不到锁则跳过。
+- **验收（全部实测通过）**：
+  - XSS：属性注入 / 单引号注入 / script 标签均被正确转义；`javascript:`/`data:` 被 safeUrl 拦截
+  - 并发：清缓存后同时发两请求 → A=200（生成一次）、B=409（"正在生成中"），**无重复扣费**
+  - 缓存：新总结 `segments_total=73`，命中时 0.063s 返回
+  - Playwright：任务卡片正常渲染、设置面板可见、0 JS 错误
+  - 新生成的总结完整（8 实体、8 要点），已写入生产库
+- **回滚**：`git checkout 57bdcf1^ -- app/main.py app/llm_summary.py web/index.html`
