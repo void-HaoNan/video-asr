@@ -259,6 +259,33 @@ H1 重试清空、H2 失败原因不落库、H3 依赖清单、README 四项均�
 
 ---
 
+## 十一、第 2 批执行记录（全部完成）
+
+### 2-1 表名清单收敛（08e17fa）✅
+- db 定义三档常量：`RESULT_TABLES`（3 张，保留总结）/`ALL_RESULT_TABLES`（4 张）/`TASK_TABLES`（5 张含备份）；替换 5 处手写不一致清单。
+- 验证：clear_results 只清 3 张保留 summaries；backup 正确；无手写残留。
+
+### 2-2 重复工具函数合并（0441a68）✅
+- **合并**：`detect_platform` 统一用 metadata 版（规则更全、大小写安全、支持本地文件），删 pipeline 弱化版；`yt-dlp.exe` 解析统一为 `metadata.yt_dlp_exe()`。
+- **刻意不合并**：URL_RE ×3（语义不同：提取链接/规则实体/画面URL）、probe_duration ×2（ocr_frames 是独立脚本，反向依赖增加耦合）。**理由：为合并而合并才是走偏。**
+- 验证：平台识别覆盖 b23.tv/bili2233.cn 等；端到端任务完成；`/api/parse` 识别 b23.tv→bilibili（原 pipeline 版识别不出）。
+
+### 2-3 删死代码（bb48b6e）✅
+- 删 5 个 0 引用死函数（save_segments/subscriber_count/is_paused/backend_status/ocr_frames.save）、死参数 on_tick、只写不读的 result.json、死兼容分支 except AttributeError。
+- 验证：全部语法通过、无残留；端到端任务（含说话人分离子进程+ASR+OCR）完整跑通。
+
+### 2-4 修硬编码路径（4ab2080）✅
+- cookie：`douyin_grab.py` 从硬编码 `C:\Users\21903\Desktop\抖音COOKIE .JSON` 改为 `--cookie` 参数 > 环境变量 `DOUYIN_COOKIE_JSON` > 项目内 `cookies/douyin.json`；pipeline 支持 config `download.douyin_cookie`。
+- config：`paths.models/workdir/output` 从绝对路径改为相对；pipeline/asr_backends 消费时基于项目根解析。
+- 验证：从 `/tmp` 启动仍能找到热词表与 2.9G 模型；端到端任务完成。
+
+**代码量**：从 3472 行降至 3451 行（净减 21 行）——符合"收敛应让代码变少"的目标。
+
+### 下一步：第 3 批（配置与状态清晰度）
+收敛配置层文档化、修 M3（运行中改 OCR 被覆盖）、修 M6（重建不彻底）、修 M8（删任务留磁盘文件）。
+
+---
+
 ## 八、方向确认（需要你拍板）
 
 1. **同意不做大重构、不拆服务、不上构建工具吗？**
