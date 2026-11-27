@@ -1,0 +1,345 @@
+# -*- coding: utf-8 -*-
+"""SQLite 存储层：任务、分段、画面文字、实体"""
+import json
+import os
+import sqlite3
+import time
+import uuid
+
+import secretbox
+
+BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DB_PATH = os.path.join(BASE, "data", "app.db")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS videos (
+  id          TEXT PRIMARY KEY,
+  source      TEXT NOT NULL,
+  platform    TEXT,
+  title       TEXT,
+  duration    REAL DEFAULT 0,
+  status      TEXT DEFAULT 'pending',
+  stage       TEXT,
+  progress    INTEGER DEFAULT 0,
+  error       TEXT,
+  workdir     TEXT,
+  video_path  TEXT,
+  backend     TEXT,
+  force       INTEGER DEFAULT 0,
+  ocr_enabled INTEGER,            -- NULL=跟随全局；0=关；1=开
+  thumbnail_url TEXT,             -- 平台封面地址
+  cover_path    TEXT,             -- 本地缓存封面（相对项目根目录）
+  tags          TEXT,             -- JSON 数组：分享文案/平台标签
+  author        TEXT,
+  created_at  TEXT,
+  updated_at  TEXT
+);
+CREATE TABLE IF NOT EXISTS segments (
+  id        INTEGER PRIMARY KEY AUTOINCREMENT,
+  video_id  TEXT NOT NULL,
+  idx       INTEGER,
+  start     REAL,
+  end       REAL,
+  text      TEXT,
+  speaker   TEXT
+);
+CREATE TABLE IF NOT EXISTS ocr_blocks (
+  id        INTEGER PRIMARY KEY AUTOINCREMENT,
+  video_id  TEXT NOT NULL,
+  start     REAL,
+  end       REAL,
+  text      TEXT,
+  score     REAL
+);
+CREATE TABLE IF NOT EXISTS entities (
+  id        INTEGER PRIMARY KEY AUTOINCREMENT,
+  video_id  TEXT NOT NULL,
+  type      TEXT,
+  value     TEXT,
+  start     REAL,
+  meta      TEXT
+);
+CREATE TABLE IF NOT EXISTS summaries (
+  video_id    TEXT PRIMARY KEY,
+  model       TEXT,
+  provider    TEXT,
+  overview    TEXT,
+  highlights  TEXT,
+  chapters    TEXT,
+  entities    TEXT,
+  tools       TEXT,
+  takeaways   TEXT,
+  sources     TEXT,
+  scoring     TEXT,
+  raw         TEXT,
+  status      TEXT DEFAULT 'pending',
+  error       TEXT,
+  created_at  TEXT
+);
+CREATE TABLE IF NOT EXISTS settings (
+  key         TEXT PRIMARY KEY,
+  value       TEXT,
+  updated_at  TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_seg_video ON segments(video_id);
+CREATE INDEX IF NOT EXISTS idx_ocr_video ON ocr_blocks(video_id);
+CREATE INDEX IF NOT EXISTS idx_ent_video ON entities(video_id);
+"""
+
+
+def now():
+    return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def conn():
+    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+    c = sqlite3.connect(DB_PATH, timeout=30)
+    c.row_factory = sqlite3.Row
+    c.execute("PRAGMA journal_mode=WAL")
+    return c
+
+
+def init():
+    with conn() as c:
+        c.executescript(SCHEMA)
+        # 旧库兼容性迁移：补列，不重建表，避免丢失历史数据
+        cols = {r["name"] for r in c.execute("PRAGMA table_info(videos)")}
+        if "ocr_enabled" not in cols:
+            c.execute("ALTER TABLE videos ADD COLUMN ocr_enabled INTEGER")
+        for col, decl in (("thumbnail_url", "TEXT"), ("cover_path", "TEXT"),
+                          ("tags", "TEXT"), ("author", "TEXT")):
+            if col not in cols:
+                c.execute(f"ALTER TABLE videos ADD COLUMN {col} {decl}")
+        sum_cols = {r["name"] for r in c.execute("PRAGMA table_info(summaries)")}
+        if "scoring" not in sum_cols:
+            c.execute("ALTER TABLE summaries ADD COLUMN scoring TEXT")
+
+
+def new_id():
+    return uuid.uuid4().hex[:12]
+
+
+def create_video(source, platform):
+    vid = new_id()
+    ts = now()
+    with conn() as c:
+        c.execute(
+            "INSERT INTO videos(id,source,platform,status,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+            (vid, source, platform, "pending", ts, ts),
+        )
+    return vid
+
+
+def update(vid, **fields):
+    if not fields:
+        return
+    fields["updated_at"] = now()
+    cols = ", ".join(f"{k}=?" for k in fields)
+    with conn() as c:
+        c.execute(f"UPDATE videos SET {cols} WHERE id=?", (*fields.values(), vid))
+
+
+def get(vid):
+    with conn() as c:
+        row = c.execute("SELECT * FROM videos WHERE id=?", (vid,)).fetchone()
+    return dict(row) if row else None
+
+
+def list_videos(limit=50):
+    with conn() as c:
+        rows = c.execute(
+            "SELECT * FROM videos ORDER BY created_at DESC LIMIT ?", (limit,)
+        ).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        try:
+            d["tags"] = json.loads(d.get("tags") or "[]")
+        except Exception:
+            d["tags"] = []
+        out.append(d)
+    return out
+
+
+def clear_results(vid):
+    with conn() as c:
+        for t in ("segments", "ocr_blocks", "entities"):
+            c.execute(f"DELETE FROM {t} WHERE video_id=?", (vid,))
+
+
+def save_segments(vid, rows):
+    with conn() as c:
+        c.executemany(
+            "INSERT INTO segments(video_id,idx,start,end,text,speaker) VALUES(?,?,?,?,?,?)",
+            [(vid, i, r["start"], r["end"], r["text"], r.get("speaker")) for i, r in enumerate(rows)],
+        )
+
+
+def append_segment(vid, seg, idx, speaker=None):
+    """流式转写：单段落库，立即可被其他连接读到。"""
+    with conn() as c:
+        c.execute(
+            "INSERT INTO segments(video_id,idx,start,end,text,speaker) VALUES(?,?,?,?,?,?)",
+            (vid, idx, seg["start"], seg["end"], seg["text"], speaker))
+
+
+def update_speakers(vid, rows):
+    """说话人分离完成后按 idx 回填，不改动已推送的文本与时间轴。"""
+    with conn() as c:
+        c.executemany("UPDATE segments SET speaker=? WHERE video_id=? AND idx=?",
+                      [(r.get("speaker"), vid, i) for i, r in enumerate(rows)])
+
+
+def segments_since(vid, idx=0, limit=1000):
+    """断线重连补发：取 idx 之后的段（按时间轴顺序）。"""
+    with conn() as c:
+        return [dict(r) for r in c.execute(
+            "SELECT idx,start,end,text,speaker FROM segments "
+            "WHERE video_id=? AND idx>=? ORDER BY idx LIMIT ?", (vid, idx, limit))]
+
+
+def save_ocr(vid, blocks):
+    with conn() as c:
+        c.executemany(
+            "INSERT INTO ocr_blocks(video_id,start,end,text,score) VALUES(?,?,?,?,?)",
+            [(vid, b["start"], b["end"], b["text"], b.get("score")) for b in blocks],
+        )
+
+
+def save_entities(vid, ents):
+    with conn() as c:
+        c.executemany(
+            "INSERT INTO entities(video_id,type,value,start,meta) VALUES(?,?,?,?,?)",
+            [(vid, e["type"], e["value"], e.get("start"), json.dumps(e.get("meta", {}), ensure_ascii=False)) for e in ents],
+        )
+
+
+def get_timeline(vid):
+    with conn() as c:
+        segs = [dict(r) for r in c.execute("SELECT idx,start,end,text,speaker FROM segments WHERE video_id=? ORDER BY idx", (vid,))]
+        ocrs = [dict(r) for r in c.execute("SELECT start,end,text,score FROM ocr_blocks WHERE video_id=? ORDER BY start", (vid,))]
+        ents = [dict(r) for r in c.execute("SELECT type,value,start,meta FROM entities WHERE video_id=? ORDER BY start", (vid,))]
+    for e in ents:
+        try:
+            e["meta"] = json.loads(e["meta"] or "{}")
+        except Exception:
+            e["meta"] = {}
+    return {"segments": segs, "ocr": ocrs, "entities": ents}
+
+
+# ------------------------------------------------------------------ 设置
+DEFAULT_SETTINGS = {
+    "provider": "deepseek",
+    "api_base": "https://api.deepseek.com/v1",
+    "api_key": "",              # 空则读取环境变量 DEEPSEEK_API_KEY
+    "model": "deepseek-chat",
+    "web_search": True,
+    "auto_summarize": True,
+    "max_search": 3,
+    "ocr_enabled": True,
+    # ---- 语音转文字（ASR）配置 ----
+    "asr_backend": "local",     # local=本地 faster-whisper；doubao=豆包云 ASR
+    "asr_fallback": True,       # 云 ASR 失败时是否自动回退本地
+    "asr_cloud_enabled": True,  # 云 ASR 总开关；关闭时强制用本地
+    "asr_doubao_key": "",       # 豆包 API Key，加密存储（DPAPI）
+    "asr_doubao_resource_id": "volc.seedasr.auc",
+    "asr_doubao_boosting_id": "",   # 控制台热词表 ID（可选）
+    "asr_doubao_correct_id": "",    # 控制台替换词表 ID（可选，用于 Cloud Code→Claude Code）
+    "asr_terms_mode": "local_only",  # local_only=术语表仅本地用；both=同时作为云ASR替换词提示
+}
+
+# 需要加密存储的设置键（SecretBox / DPAPI）
+SECRET_SETTINGS = {"api_key", "asr_doubao_key"}
+
+
+def _mask(value):
+    if not value:
+        return ""
+    return value[:6] + "***" + value[-4:]
+
+
+def get_settings():
+    out = dict(DEFAULT_SETTINGS)
+    with conn() as c:
+        for r in c.execute("SELECT key,value FROM settings"):
+            try:
+                val = json.loads(r["value"])
+            except Exception:
+                val = r["value"]
+            out[r["key"]] = secretbox.unseal(val) if r["key"] in SECRET_SETTINGS else val
+    # key 掩码（前端展示用，真实 key 只在服务端）
+    masked = dict(out)
+    if masked.get("api_key"):
+        masked["api_key_set"] = True
+        masked["api_key"] = _mask(masked["api_key"])
+    elif os.environ.get("DEEPSEEK_API_KEY"):
+        masked["api_key_set"] = True
+        masked["api_key"] = "环境变量 ***"
+    else:
+        masked["api_key_set"] = False
+    # 豆包 ASR Key 掩码
+    if masked.get("asr_doubao_key"):
+        masked["asr_doubao_key_set"] = True
+        masked["asr_doubao_key"] = _mask(masked["asr_doubao_key"])
+    elif os.environ.get("DOUBAO_API_KEY"):
+        masked["asr_doubao_key_set"] = True
+        masked["asr_doubao_key"] = "环境变量 ***"
+    else:
+        masked["asr_doubao_key_set"] = False
+    return masked
+
+
+def get_setting(key, default=None):
+    with conn() as c:
+        r = c.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+    if r is None:
+        return DEFAULT_SETTINGS.get(key, default)
+    try:
+        val = json.loads(r["value"])
+    except Exception:
+        val = r["value"]
+    return secretbox.unseal(val) if key in SECRET_SETTINGS else val
+
+
+def save_settings(values: dict):
+    with conn() as c:
+        for k, v in values.items():
+            if k not in DEFAULT_SETTINGS:
+                continue
+            val = secretbox.seal(v) if (k in SECRET_SETTINGS and isinstance(v, str)) else v
+            c.execute("INSERT INTO settings(key,value,updated_at) VALUES(?,?,?) "
+                      "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+                      (k, json.dumps(val, ensure_ascii=False), now()))
+
+
+def clear_setting(key):
+    """删除单个设置项（用于清除密钥，回退到环境变量/默认值）。"""
+    with conn() as c:
+        c.execute("DELETE FROM settings WHERE key=?", (key,))
+
+
+# ------------------------------------------------------------------ 总结
+def save_summary(vid, data: dict):
+    cols = ("video_id", "model", "provider", "overview", "highlights", "chapters",
+            "entities", "tools", "takeaways", "sources", "scoring", "raw", "status", "created_at")
+    pack = lambda k: json.dumps(data.get(k), ensure_ascii=False) if isinstance(data.get(k), (list, dict)) else (data.get(k) or "")
+    vals = (vid, data.get("model", ""), data.get("provider", ""), data.get("overview", ""),
+            pack("highlights"), pack("chapters"), pack("entities"), pack("tools"),
+            pack("takeaways"), pack("sources"), pack("scoring"), pack("raw"),
+            data.get("status", "done"), now())
+    with conn() as c:
+        c.execute(f"INSERT OR REPLACE INTO summaries({','.join(cols)}) VALUES({','.join('?'*len(cols))})", vals)
+
+
+def get_summary(vid):
+    with conn() as c:
+        r = c.execute("SELECT * FROM summaries WHERE video_id=?", (vid,)).fetchone()
+    if not r:
+        return None
+    d = dict(r)
+    for k in ("highlights", "chapters", "entities", "tools", "takeaways", "sources", "scoring", "raw"):
+        try:
+            d[k] = json.loads(d[k]) if d[k] else ([] if k != "raw" else "")
+        except Exception:
+            d[k] = [] if k != "raw" else ""
+    return d

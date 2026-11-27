@@ -1,0 +1,271 @@
+# -*- coding: utf-8 -*-
+"""分享链接清洗与元数据解析。
+
+目标：把「一段分享文案」变成可直接入库的规范链接、标题、标签、封面地址。
+本地完成，不把用户链接发给第三方解析站；yt-dlp 不可用时自动降级为文案解析。
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import urllib.parse
+import urllib.request
+
+BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PY = sys.executable
+
+URL_RE = re.compile(r"https?://[^\s，。；、）)\]}\"']+", re.I)
+HASHTAG_RE = re.compile(r"#([^\s#，。；、）)\]}\"']{1,32})")
+TRACK_PREFIXES = ("utm_", "spm_", "share_", "ref_", "from_", "hs_")
+DROP_KEYS = {
+    "vd_source", "spm_id_from", "share_source", "share_mid", "share_plat",
+    "share_session_id", "share_tag", "share_times", "unique_k", "u_code",
+    "buvid", "buvid_v2", "buvid_v3", "buvid_fp", "timestamp", "ts", "seid",
+    "from_source", "source", "scene", "goto", "click_id", "log_id", "msToken",
+    "X-Bogus", "verifyFp", "s_v_web_id", "a_bogus", "webid", "wid",
+}
+KEEP_KEYS = {"v", "t", "list", "bvid", "avid", "modal_id", "video_id", "id"}
+PLATFORM_RULES = (
+    ("douyin", ("douyin.com", "iesdouyin.com")),
+    ("bilibili", ("bilibili.com", "b23.tv", "bili2233.cn")),
+    ("youtube", ("youtube.com", "youtu.be", "youtube-nocookie.com")),
+)
+NOISE_TITLE = re.compile(
+    r"[\s\-—_|｜:：]*("
+    r"抖音|哔哩哔哩|bilibili|b站|YouTube|快手|小红书|微博|西瓜视频"
+    r"|复制打开.{0,8}|打开抖音|打开APP|长按复制|已分享"
+    r"|超清|高清|完整版|原视频"
+    r")[\s\-—_|｜:：]*", re.I)
+GENERIC_TAGS = {"热点", "热门", "推荐", "视频", "分享", "日常", "搞笑", "精选", "原创"}
+
+
+def detect_platform(url: str) -> str:
+    low = (url or "").lower()
+    for name, keys in PLATFORM_RULES:
+        if any(k in low for k in keys):
+            return name
+    return "local" if os.path.isfile(url or "") else "generic"
+
+
+def _clean_hashtag(tag: str) -> str:
+    tag = re.sub(r"\s+", "", tag or "").strip("# .,;:!?，。；：！？")
+    if not tag or tag.lower() in GENERIC_TAGS or len(tag) > 30:
+        return ""
+    return tag
+
+
+def clean_title(title: str) -> str:
+    """去掉标题里的平台尾巴、重复空白与冗余符号。"""
+    s = re.sub(r"\s+", " ", (title or "")).strip()
+    s = HASHTAG_RE.sub(" ", s)
+    s = NOISE_TITLE.sub(" ", s)
+    s = re.sub(r"\s*[-—_|｜]{2,}\s*", " ", s)
+    s = re.sub(r"\s{2,}", " ", s).strip(" -—_|｜:：")
+    return s[:120]
+
+
+def clean_share_text(raw: str) -> dict:
+    """从整段分享文案里拆出链接、可读标题和 #标签。"""
+    text = raw or ""
+    urls = URL_RE.findall(text)
+    url = urls[0].rstrip(".,;:!?，。；：！？）)]}】") if urls else ""
+    tags = []
+    for t in HASHTAG_RE.findall(text):
+        t = _clean_hashtag(t)
+        if t and t not in tags:
+            tags.append(t)
+        if len(tags) >= 12:
+            break
+    # 去掉 URL、@账号、话题后，剩余部分通常就是分享文案里的标题
+    body = URL_RE.sub(" ", text)
+    body = re.sub(r"@[^\s，。；、]{1,30}", " ", body)
+    body = HASHTAG_RE.sub(" ", body)
+    body = re.sub(r"https?://\S+", " ", body)
+    body = clean_title(body)
+    if len(body) < 2:
+        body = ""
+    return {"url": url, "title": body, "tags": tags}
+
+
+def _filtered_query(url: str, extra_keep=()) -> list:
+    q = urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query, keep_blank_values=False)
+    out = []
+    for k, v in q:
+        low = k.lower()
+        if low in DROP_KEYS or low.startswith(TRACK_PREFIXES):
+            continue
+        if low.startswith("share") or low.endswith("_source") or low.startswith("from"):
+            continue
+        if k in KEEP_KEYS or k in extra_keep:
+            out.append((k, v))
+    return out
+
+
+def normalize_url(raw: str) -> str:
+    """去掉追踪参数，按平台重建规范链接；不改动能定位视频的核心参数。"""
+    url = (raw or "").strip()
+    if not url.startswith(("http://", "https://")):
+        return url
+    parts = urllib.parse.urlsplit(url)
+    host = parts.netloc.lower()
+    path = parts.path.rstrip("/")
+
+    if "youtu.be" in host:
+        vid = path.strip("/").split("/")[0]
+        return f"https://www.youtube.com/watch?v={vid}" if vid else url
+    if "youtube.com" in host or "youtube-nocookie.com" in host:
+        q = dict(_filtered_query(url))
+        if not q.get("v"):
+            m = re.search(r"/(?:embed|shorts|live)/([A-Za-z0-9_\-]{6,})", path)
+            if m:
+                q["v"] = m.group(1)
+        if q.get("v"):
+            return "https://www.youtube.com/watch?v=" + q["v"]
+        return urllib.parse.urlunsplit(("https", "www.youtube.com", path, urllib.parse.urlencode(q), ""))
+
+    if "b23.tv" in host or "bili2233.cn" in host:
+        # 短链交给 yt-dlp / 浏览器按重定向处理，这里先剥掉追踪参数
+        return urllib.parse.urlunsplit(("https", host, path, "", ""))
+    if "bilibili.com" in host:
+        m = re.search(r"(BV[0-9A-Za-z]{10})", path + "?" + parts.query)
+        if m:
+            return "https://www.bilibili.com/video/" + m.group(1)
+        m = re.search(r"av(\d+)", path + "?" + parts.query, re.I)
+        if m:
+            return "https://www.bilibili.com/video/av" + m.group(1)
+        q = urllib.parse.urlencode(_filtered_query(url))
+        return urllib.parse.urlunsplit(("https", host, path, q, ""))
+
+    if "douyin.com" in host or "iesdouyin.com" in host:
+        q = dict(urllib.parse.parse_qsl(parts.query))
+        vid = q.get("modal_id") or q.get("video_id") or q.get("aweme_id")
+        if vid:
+            return "https://www.douyin.com/video/" + str(vid).strip("/")
+        m = re.search(r"/video/(\d+)", path)
+        if m:
+            return "https://www.douyin.com/video/" + m.group(1)
+        q2 = urllib.parse.urlencode(_filtered_query(url))
+        return urllib.parse.urlunsplit(("https", "www.douyin.com", path, q2, ""))
+
+    q = urllib.parse.urlencode(_filtered_query(url))
+    return urllib.parse.urlunsplit((parts.scheme or "https", host, path, q, ""))
+
+
+def _yt_dlp_exe():
+    exe = os.path.join(os.path.dirname(PY), "yt-dlp.exe")
+    if os.path.isfile(exe):
+        return exe
+    return shutil.which("yt-dlp")
+
+
+def _parse_info(info: dict, share: dict, canonical: str) -> dict:
+    """把 yt-dlp info 与分享文案合并，文案优先保留人类可读的标题/标签。"""
+    title = clean_title(info.get("title") or "") or share["title"] or os.path.basename(canonical)
+    tags = []
+    for t in list(share["tags"]) + [str(x) for x in (info.get("tags") or []) if x]:
+        t = _clean_hashtag(t)
+        if t and t not in tags:
+            tags.append(t)
+        if len(tags) >= 12:
+            break
+    thumb = info.get("thumbnail") or ""
+    if not thumb:
+        thumbs = [x for x in (info.get("thumbnails") or []) if isinstance(x, dict) and x.get("url")]
+        if thumbs:
+            thumb = thumbs[-1]["url"]
+    duration = info.get("duration") or 0
+    try:
+        duration = float(duration)
+    except Exception:
+        duration = 0.0
+    return {
+        "source": canonical,
+        "platform": detect_platform(canonical),
+        "title": title[:120],
+        "author": str(info.get("uploader") or info.get("channel") or "").strip()[:80],
+        "tags": tags,
+        "thumbnail_url": thumb,
+        "duration": duration,
+    }
+
+
+def parse(raw: str, timeout: int = 25) -> dict:
+    """解析分享文案/链接；任何异常都降级为「文案 + 规范链接」，不阻断导入。"""
+    share = clean_share_text(raw)
+    canonical = normalize_url(share["url"] or raw.strip())
+    result = {
+        "source": canonical,
+        "platform": detect_platform(canonical),
+        "title": (share["title"] or os.path.basename(canonical))[:120],
+        "author": "",
+        "tags": share["tags"],
+        "thumbnail_url": "",
+        "duration": 0.0,
+    }
+    if not canonical.startswith(("http://", "https://")):
+        return result
+    exe = _yt_dlp_exe()
+    if not exe:
+        return result
+    try:
+        p = subprocess.run(
+            [exe, "-J", "--no-playlist", "--skip-download", "--no-warnings", canonical],
+            capture_output=True, text=True, encoding="utf-8", errors="ignore", timeout=timeout,
+        )
+        if p.returncode == 0 and p.stdout.strip().startswith("{"):
+            info = json.loads(p.stdout)
+            merged = _parse_info(info, share, canonical)
+            # 文案里没有标题时采用平台标题；有标题时保留用户分享文案的可读标题
+            if not share["title"]:
+                result.update(merged)
+            else:
+                result.update(merged)
+                result["title"] = share["title"][:120]
+            result["source"] = canonical
+    except Exception:
+        pass
+    return result
+
+
+def download_thumbnail(url: str, workdir: str) -> str:
+    """把封面落到本地，返回相对项目根目录的路径；失败返回空串。"""
+    if not url or not url.startswith(("http://", "https://")):
+        return ""
+    try:
+        os.makedirs(workdir, exist_ok=True)
+        req = urllib.request.Request(url, headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36",
+            "Referer": "https://www.bilibili.com/",
+        })
+        with urllib.request.urlopen(req, timeout=12) as r:
+            data = r.read(5 * 1024 * 1024)
+            ctype = (r.headers.get("Content-Type") or "").lower()
+        if not data:
+            return ""
+        ext = ".webp" if "webp" in ctype else (".png" if "png" in ctype else ".jpg")
+        path = os.path.join(workdir, "cover" + ext)
+        with open(path, "wb") as f:
+            f.write(data)
+        return os.path.relpath(path, BASE).replace("\\", "/")
+    except Exception:
+        return ""
+
+
+def cover_from_video(video_path: str, workdir: str, duration: float = 0) -> str:
+    """没有网络封面时，从成片抽一帧做封面。"""
+    try:
+        os.makedirs(workdir, exist_ok=True)
+        out = os.path.join(workdir, "cover.jpg")
+        at = min(10.0, max(0.5, (duration or 0) / 10))
+        p = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-ss", str(at),
+             "-i", video_path, "-frames:v", "1", "-vf", "scale=320:-2", out],
+            capture_output=True, timeout=60,
+        )
+        if p.returncode == 0 and os.path.isfile(out) and os.path.getsize(out) > 1024:
+            return os.path.relpath(out, BASE).replace("\\", "/")
+    except Exception:
+        pass
+    return ""
