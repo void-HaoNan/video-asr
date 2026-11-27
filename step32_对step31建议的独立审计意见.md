@@ -156,3 +156,18 @@ step31 的表格里"步骤 3/4/5 插入"与"6（原3）T2 已并入步骤 5"并�
 ## 六、审计结论一句话
 
 **step31 的方向和优先级可信，可以按 3→4→5 推进；但实施前必须补子进程三要点、reprocess 按 scope 清理、并把步骤 5 收窄为 scope=all。修正后风险可控，不需要回滚 T1。**
+
+---
+
+## 七、实施记录
+
+### 步骤 3：说话人分离子进程化（commit 4a839a7）✅ 已完成
+
+- **改动**：新增 `app/diarize_cli.py`（独立 CLI，wav+模型→JSON，原子写临时文件）；`pipeline.py` 的 `Diarizer` 改为 subprocess 调用（Popen 轮询 + should_cancel 检测任务删除 + timeout 默认 7200s + Windows CREATE_NO_WINDOW）；调用处加"任务删除则安全退出"；前端 `onReady` 加同源判断避免 SSE 重放导致视频重载回 0 秒，`onSpeakers` 改为就地更新标签不全量重绘（保持"数组下标=idx"契约）。
+- **验收（全部实测通过）**：
+  - 子进程 GIL 隔离：9.5 分钟音频分离 73.6s，期间父进程 GIL 推进 **13597 次**（原方式全程冻结）
+  - 结果一致性：新旧逐段对比 58 段，**最大时间差 0、说话人零差异**
+  - 失败降级：错误模型路径 → 子进程退出码 1 被捕获，pipeline 标记"已跳过"不整任务失败
+  - 端到端：本地测试视频全流水线跑通，状态 done，转写段带说话人标签
+  - JS 语法通过、服务重启后生产数据完整
+- **回滚**：`git checkout 4a839a7^ -- app/pipeline.py web/index.html` + 删除 `app/diarize_cli.py`

@@ -143,8 +143,15 @@ header .icon-btn .ico{width:17px;height:17px}
   background:#fff;transition:transform .2s;box-shadow:0 1px 3px rgba(0,0,0,.2)}
 .switch input:checked::after{transform:translateX(15px)}
 .keyclear{margin-top:var(--s2);padding:5px var(--s3);font-size:var(--fs-aux);flex:none}
-.set-actions{display:flex;gap:var(--s2);margin-top:var(--s4)}
+/* 步骤4：保存操作条常驻面板底部，内容再长也不必回滚找按钮 */
+.set-sticky{position:sticky;bottom:calc(-1 * var(--s4));z-index:2;
+            margin:var(--s3) calc(-1 * var(--s4)) calc(-1 * var(--s4));
+            padding:var(--s3) var(--s4) var(--s4);
+            background:var(--glass-solid);border-top:1px solid var(--line);
+            border-radius:0 0 var(--radius-lg) var(--radius-lg);backdrop-filter:blur(8px)}
+.set-actions{display:flex;gap:var(--s2)}
 .set-actions .btn{flex:1;text-align:center}
+.set-sticky .hintline{margin-top:var(--s2);min-height:1em;text-align:center}
 .hintline{font-size:var(--fs-aux);color:var(--text-3);margin-top:var(--s2);line-height:1.5}
 
 /* ============ 4. 横幅 ============ */
@@ -364,11 +371,6 @@ video{width:100%;aspect-ratio:16/9;display:block;background:#000;border-radius:v
     <div class="hintline" style="margin-top:0">新建任务默认开启；可在每个任务行单独覆盖</div>
     <label class="switch">任务完成后自动总结 <input type="checkbox" id="setAuto" /></label>
     <label class="switch">总结时联网检索背景资料 <input type="checkbox" id="setWeb" /></label>
-    <div class="set-actions">
-      <button class="btn ghost" id="setTest">测试连接</button>
-      <button class="btn" id="setSave">保存设置</button>
-    </div>
-    <div class="hintline" id="setMsg"></div>
 
     <div class="sec">语音转文字（ASR）</div>
     <div class="field">
@@ -409,6 +411,15 @@ video{width:100%;aspect-ratio:16/9;display:block;background:#000;border-radius:v
         <button class="swatch" data-a="amber" aria-label="琥珀主题"></button>
         <button class="icon-btn" id="darkToggle" aria-label="切换深浅模式" style="margin-left:auto"><svg class="ico"><use href="#i-contrast"/></svg></button>
       </div>
+    </div>
+
+    <!-- 保存操作条常驻底部：面板内容再长也能随时保存，不必回滚找按钮 -->
+    <div class="set-sticky">
+      <div class="set-actions">
+        <button class="btn ghost" id="setTest">测试连接</button>
+        <button class="btn" id="setSave">保存设置</button>
+      </div>
+      <div class="hintline" id="setMsg"></div>
     </div>
   </div>
 </header>
@@ -539,7 +550,8 @@ $("#setSave").onclick=async()=>{
   const k=$("#setKey").value.trim(); if(k) values.api_key=k;
   const ak=$("#setAsrKey").value.trim(); if(ak) values.asr_doubao_key=ak;
   try{ await api("/api/settings",{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify({values})});
-    $("#setMsg").textContent="✓ 已保存"; $("#setKey").value=""; $("#setAsrKey").value=""; loadSettings(); }
+    $("#setMsg").textContent="✓ 已保存，影响下次新建的任务（当前任务不受影响）";
+    $("#setKey").value=""; $("#setAsrKey").value=""; loadSettings(); }
   catch(e){ $("#setMsg").textContent="保存失败："+e.message; }
 };
 $("#setAsrKeyClear").onclick=async()=>{
