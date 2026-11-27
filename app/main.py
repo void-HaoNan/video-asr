@@ -136,11 +136,17 @@ def proceed(vid: str):
     if not v:
         raise HTTPException(404, "任务不存在")
     if v["status"] == "interrupted":
+        # 第1批-1（H1）：重试前备份旧结果，二次失败时 worker 自动回滚，避免净数据损失
+        if not db.has_staging(vid):
+            db.backup_results(vid)
         db.update(vid, status="processing", stage="重试中", error=None)
         worker.submit(vid)
         return {"ok": True}
     if v["status"] != "awaiting_confirm":
         raise HTTPException(400, f"当前状态为 {v['status']}，无需确认")
+    # 超长视频确认继续：同样先备份（避免覆盖可能存在的旧结果）
+    if not db.has_staging(vid):
+        db.backup_results(vid)
     db.update(vid, force=1, status="processing", stage="已确认，继续处理")
     worker.submit(vid)
     return {"ok": True}
