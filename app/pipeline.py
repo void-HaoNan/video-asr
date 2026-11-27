@@ -413,11 +413,11 @@ def process(vid):
     events.publish(vid, {"type": "speakers", "speakers": [r.get("speaker") for r in segments]})
 
     # OCR：任务级开关（NULL=跟随全局）；关闭时不启动昂贵的画面识别
-    ocr_on = v.get("ocr_enabled")
+    # 第3批-2：实时读数据库，不用启动时的快照，也不写回——运行中改开关立即生效
+    ocr_on = db.get(vid).get("ocr_enabled")
     if ocr_on is None:
         ocr_on = bool(db.get_setting("ocr_enabled", cfg.get("ocr", {}).get("enabled", True)))
     ocr_on = bool(ocr_on) and bool(cfg.get("ocr", {}).get("enabled", True))
-    db.update(vid, ocr_enabled=1 if ocr_on else 0)
     db.update(vid, stage="画面识别" if ocr_on else "画面识别已关闭", progress=70)
     ocr = {"blocks": [], "status": "skipped"}
     if ocr_on:
