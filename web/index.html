@@ -930,6 +930,7 @@ async function loadSummary(pending=false){
         if(tab==='ent'&&!searchActive) renderPane(); }
     }
     else if(pending) showSummaryPending();
+    else if(s.status==="failed") showSummaryError(s.error||'未知错误');   // 首次生成失败：显示真实原因
     else $("#sumBody").innerHTML='<div class="empty">尚未生成总结<br>点击右上角「生成」由大模型总结</div>';
   }catch(e){ $("#sumBody").innerHTML='<div class="empty">总结加载失败</div>'; }
 }
@@ -938,6 +939,8 @@ function renderSummary(){
   const s=summary;
   $("#sumModel").textContent=(s.model||"大模型")+" · AI 生成";
   let html='<div class="sum-body">';
+  // 第1批-2：上次生成失败但保留了旧总结时，给出提示（不阻断查看旧结果）
+  if(s.error && s.overview) html+=`<div class="sum-note" style="color:var(--warn)">上次生成失败：${esc(s.error)}（下方为之前成功的结果）</div>`;
   if(s.overview) html+=`<div class="sum-sec"><h4>全文概要</h4><div class="sum-overview">${esc(s.overview)}</div></div>`;
   if(s.highlights?.length) html+=`<div class="sum-sec"><h4>要点速览</h4>${s.highlights.map(h=>{
     const o=typeof h==='string'?{text:h,t:0,score:0}:h;

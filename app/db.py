@@ -444,14 +444,25 @@ def clear_setting(key):
 
 # ------------------------------------------------------------------ 总结
 def save_summary(vid, data: dict):
-    cols = ("video_id", "model", "provider", "overview", "highlights", "chapters",
-            "entities", "tools", "takeaways", "sources", "scoring", "raw", "status", "created_at")
+    """保存总结。第1批-2（H2）：
+    - 补 error 字段落库，前端能显示真实失败原因；
+    - 失败时不覆盖已有的成功总结，只把错误记到该行，避免用户丢掉上一次结果。
+    """
     pack = lambda k: json.dumps(data.get(k), ensure_ascii=False) if isinstance(data.get(k), (list, dict)) else (data.get(k) or "")
-    vals = (vid, data.get("model", ""), data.get("provider", ""), data.get("overview", ""),
-            pack("highlights"), pack("chapters"), pack("entities"), pack("tools"),
-            pack("takeaways"), pack("sources"), pack("scoring"), pack("raw"),
-            data.get("status", "done"), now())
+    status = data.get("status", "done")
+    err = str(data.get("error") or "")[:400]
     with conn() as c:
+        old = c.execute("SELECT overview, status FROM summaries WHERE video_id=?", (vid,)).fetchone()
+        # 失败且已有成功总结：只更新 error，保留成功内容
+        if status == "failed" and old and old["status"] == "done" and old["overview"]:
+            c.execute("UPDATE summaries SET error=? WHERE video_id=?", (err, vid))
+            return
+        cols = ("video_id", "model", "provider", "overview", "highlights", "chapters",
+                "entities", "tools", "takeaways", "sources", "scoring", "raw", "status", "error", "created_at")
+        vals = (vid, data.get("model", ""), data.get("provider", ""), data.get("overview", ""),
+                pack("highlights"), pack("chapters"), pack("entities"), pack("tools"),
+                pack("takeaways"), pack("sources"), pack("scoring"), pack("raw"),
+                status, err, now())
         c.execute(f"INSERT OR REPLACE INTO summaries({','.join(cols)}) VALUES({','.join('?'*len(cols))})", vals)
 
 
