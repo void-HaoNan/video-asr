@@ -31,6 +31,8 @@ CREATE TABLE IF NOT EXISTS videos (
   cover_path    TEXT,             -- 本地缓存封面（相对项目根目录）
   tags          TEXT,             -- JSON 数组：分享文案/平台标签
   author        TEXT,
+  asr_backend_override TEXT,      -- 任务级 ASR 引擎覆盖（重识别用），NULL=跟随全局
+  skip_download INTEGER DEFAULT 0,-- 重识别时复用已下载视频，避免重复下载
   created_at  TEXT,
   updated_at  TEXT
 );
@@ -81,6 +83,12 @@ CREATE TABLE IF NOT EXISTS settings (
   value       TEXT,
   updated_at  TEXT
 );
+-- 步骤5：重跑前的结果备份（JSON 快照），成功提交、失败回滚，保证不丢数据
+CREATE TABLE IF NOT EXISTS result_backups (
+  video_id    TEXT PRIMARY KEY,
+  payload     TEXT,
+  created_at  TEXT
+);
 CREATE INDEX IF NOT EXISTS idx_seg_video ON segments(video_id);
 CREATE INDEX IF NOT EXISTS idx_ocr_video ON ocr_blocks(video_id);
 CREATE INDEX IF NOT EXISTS idx_ent_video ON entities(video_id);
@@ -107,7 +115,8 @@ def init():
         if "ocr_enabled" not in cols:
             c.execute("ALTER TABLE videos ADD COLUMN ocr_enabled INTEGER")
         for col, decl in (("thumbnail_url", "TEXT"), ("cover_path", "TEXT"),
-                          ("tags", "TEXT"), ("author", "TEXT")):
+                          ("tags", "TEXT"), ("author", "TEXT"),
+                          ("asr_backend_override", "TEXT"), ("skip_download", "INTEGER")):
             if col not in cols:
                 c.execute(f"ALTER TABLE videos ADD COLUMN {col} {decl}")
         sum_cols = {r["name"] for r in c.execute("PRAGMA table_info(summaries)")}
@@ -210,6 +219,60 @@ def clear_results(vid):
     with conn() as c:
         for t in ("segments", "ocr_blocks", "entities"):
             c.execute(f"DELETE FROM {t} WHERE video_id=?", (vid,))
+
+
+# ------------------------------------------------------------------ 结果备份（重跑不丢数据）
+_STAGING_TABLES = ("segments", "ocr_blocks", "entities", "summaries")
+
+
+def backup_results(vid):
+    """重跑前把旧结果整包存为 JSON 快照；随后清空主表。返回是否有旧数据。"""
+    with conn() as c:
+        payload = {}
+        has = False
+        for t in _STAGING_TABLES:
+            rows = [dict(r) for r in c.execute(f"SELECT * FROM {t} WHERE video_id=?", (vid,)).fetchall()]
+            payload[t] = rows
+            if rows:
+                has = True
+        if has:
+            c.execute("INSERT INTO result_backups(video_id,payload,created_at) VALUES(?,?,?) "
+                      "ON CONFLICT(video_id) DO UPDATE SET payload=excluded.payload,created_at=excluded.created_at",
+                      (vid, json.dumps(payload, ensure_ascii=False, default=str), now()))
+        # 清空主表（含 summaries，避免旧总结配新转写）
+        for t in _STAGING_TABLES:
+            c.execute(f"DELETE FROM {t} WHERE video_id=?", (vid,))
+    return has
+
+
+def commit_staging(vid):
+    """重跑成功：丢弃备份。"""
+    with conn() as c:
+        c.execute("DELETE FROM result_backups WHERE video_id=?", (vid,))
+
+
+def has_staging(vid):
+    with conn() as c:
+        return c.execute("SELECT 1 FROM result_backups WHERE video_id=?", (vid,)).fetchone() is not None
+
+
+def rollback_staging(vid):
+    """重跑失败：清掉半成品，恢复备份快照。"""
+    with conn() as c:
+        row = c.execute("SELECT payload FROM result_backups WHERE video_id=?", (vid,)).fetchone()
+        if not row:
+            return False
+        payload = json.loads(row["payload"])
+        for t in _STAGING_TABLES:
+            c.execute(f"DELETE FROM {t} WHERE video_id=?", (vid,))
+        for t, rows in payload.items():
+            if not rows:
+                continue
+            cols = list(rows[0].keys())
+            sql = f"INSERT INTO {t}({','.join(cols)}) VALUES({','.join('?' for _ in cols)})"
+            c.executemany(sql, [[r.get(col) for col in cols] for r in rows])
+        c.execute("DELETE FROM result_backups WHERE video_id=?", (vid,))
+    return True
 
 
 def save_segments(vid, rows):
@@ -344,6 +407,12 @@ def get_setting(key, default=None):
     except Exception:
         val = r["value"]
     return secretbox.unseal(val) if key in SECRET_SETTINGS else val
+
+
+def has_setting(key):
+    """设置项是否被用户显式保存过（步骤5：供 asr_config 判断是否回落到 config.json）。"""
+    with conn() as c:
+        return c.execute("SELECT 1 FROM settings WHERE key=?", (key,)).fetchone() is not None
 
 
 def save_settings(values: dict):

@@ -26,11 +26,20 @@ def _loop():
             control.mark_running(vid)
             try:
                 pipeline.process(vid)
+                # 步骤5：重跑成功（done）提交备份；其它终态统一回滚，绝不丢旧结果
+                if db.has_staging(vid):
+                    v2 = db.get(vid)
+                    if v2 and v2["status"] == "done":
+                        db.commit_staging(vid)
+                    else:
+                        db.rollback_staging(vid)
             except pipeline._Canceled:
                 pass                        # 任务被删除，正常退出
             finally:
                 control.unmark_running(vid)
         except Exception as e:
+            if db.has_staging(vid):
+                db.rollback_staging(vid)   # 异常也要恢复旧结果
             db.update(vid, status="failed", stage="异常终止",
                       error=f"{type(e).__name__}: {e}"[:800])
             events.publish(vid, {"type": "status", "status": "failed",

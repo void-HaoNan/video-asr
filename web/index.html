@@ -208,6 +208,8 @@ main{flex:1;min-height:0;display:grid;gap:0;padding:var(--s3);
 .job-act:disabled:hover{color:var(--text-2);border-color:var(--line)}
 .job-act.on{color:var(--accent);border-color:var(--accent);background:var(--accent-weak)}
 .job-act.paused{color:var(--warn);border-color:var(--warn);background:var(--warn-bg)}
+.job-act.reprocess{color:var(--accent);border-color:var(--accent)}
+.job-act.reprocess:hover{background:var(--accent-weak)}
 .job[data-status="paused"] .t{opacity:.65}
 .job[data-status="paused"] .bar>i{opacity:.45}
 .chip.paused{background:var(--warn-bg);color:var(--warn)}
@@ -550,7 +552,7 @@ $("#setSave").onclick=async()=>{
   const k=$("#setKey").value.trim(); if(k) values.api_key=k;
   const ak=$("#setAsrKey").value.trim(); if(ak) values.asr_doubao_key=ak;
   try{ await api("/api/settings",{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify({values})});
-    $("#setMsg").textContent="✓ 已保存，影响下次新建的任务（当前任务不受影响）";
+    $("#setMsg").textContent="✓ 已保存，影响下次新建的任务；当前任务可在任务行点「重识」应用";
     $("#setKey").value=""; $("#setAsrKey").value=""; loadSettings(); }
   catch(e){ $("#setMsg").textContent="保存失败："+e.message; }
 };
@@ -595,6 +597,22 @@ async function jobAction(act,id){
       const on=job&&job.querySelector('[data-act="ocr"]').getAttribute('aria-pressed')==='true';
       await api(`/api/videos/${id}/ocr`,{method:'POST',headers:{"Content-Type":"application/json"},
         body:JSON.stringify({enabled:!on})});
+    }else if(act==='reprocess'){
+      const choice=prompt('重新识别该视频（旧结果会保留，失败自动恢复）：\n输入 local=本地 / doubao=豆包云 / 留空=当前全局设置','doubao');
+      if(choice===null) return;
+      const backend=(choice||'').trim().toLowerCase();
+      if(backend && !['local','doubao'].includes(backend)){ alert('只能输入 local 或 doubao'); return; }
+      const r=await api(`/api/videos/${id}/reprocess`,{method:'POST',headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({backend:backend||null})});
+      if(current===id){
+        // 重跑后 idx 从 0 开始：必须清零守卫并重连 SSE，否则新段落被 lastIdx 吞掉
+        lastIdx=-1; lastSeq=0;
+        if(data) data.segments=[];
+        closeStream(); streamOn=false;
+        openStream(id,0,0); streamOn=true;
+        $("#stageText").textContent='重新识别中 · '+(r.backend||'当前设置');
+        $("#sumState").textContent='重新识别中…';
+      }
     }else if(act==='del'){
       if(!confirm(`确定删除任务「${name}」及其全部转写、画面文字与总结结果？此操作不可撤销。`)) return;
       const btn=job&&job.querySelector('[data-act="del"]'); if(btn) btn.disabled=true;
@@ -617,8 +635,12 @@ async function loadList(){
   box.innerHTML=d.items.map(v=>{
     const canPause=ACTIVE.includes(v.status), isPaused=v.status==='paused';
     const ocrOn=v.ocr_enabled!==0;   // NULL（旧任务）按全局默认视为开
+    const canReprocess=['done','failed','interrupted','awaiting_confirm'].includes(v.status);
     const actions=`
       <div class="job-acts">
+        ${canReprocess?`<button class="job-act reprocess" data-act="reprocess" data-id="${v.id}"
+          title="重新识别（可换引擎）" aria-label="重新识别">
+          <svg class="ico"><use href="#i-play"/></svg></button>`:''}
         <button class="job-act ${isPaused?'paused':''}" data-act="pause" data-id="${v.id}"
           title="${isPaused?'继续任务':'暂停任务'}" aria-label="${isPaused?'继续任务':'暂停任务'}"
           ${canPause||isPaused?'':'disabled'}>

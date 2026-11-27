@@ -321,7 +321,13 @@ def process(vid):
     _checkpoint(vid)                      # 排队中暂停：下载前停住
     db.update(vid, workdir=workdir, status="downloading", stage="下载", progress=10)
 
-    video, platform = download(v["source"], workdir, cfg)
+    # 步骤5：重识别时复用已下载的视频，避免为换 ASR 引擎重复下载整段
+    reused_video = v.get("video_path")
+    if v.get("skip_download") and reused_video and os.path.isfile(reused_video):
+        video, platform = reused_video, (v.get("platform") or detect_platform(v["source"]))
+        db.update(vid, stage="复用已下载视频", progress=20)
+    else:
+        video, platform = download(v["source"], workdir, cfg)
     _checkpoint(vid)                      # 下载阶段暂停在下一段生效
     duration = probe_duration(video)
     # 网络平台下载文件名是统一的 source.mp4，不能拿它当标题（会显示 "source"）；
@@ -356,6 +362,10 @@ def process(vid):
     db.clear_results(vid)
     # 用户设置覆盖 config.json：后端选择 / 云 Key / 开关均来自数据库
     asr_cfg = asr_config.resolve(cfg)
+    # 步骤5：任务级引擎覆盖（重新识别时选择，不污染全局设置）
+    override = (v.get("asr_backend_override") or "").strip()
+    if override in ("local", "doubao"):
+        asr_cfg["backend"] = override
     backend_actual = asr_config.effective_backend(asr_cfg)
     db.update(vid, stage=f"转写（{'本地' if backend_actual == 'local' else '豆包云'}）")
     events.publish(vid, {"type": "stage", "stage": f"转写（{'本地' if backend_actual == 'local' else '豆包云'}）", "progress": 40})

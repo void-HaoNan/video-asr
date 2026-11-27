@@ -146,6 +146,40 @@ def proceed(vid: str):
     return {"ok": True}
 
 
+class ReprocessReq(BaseModel):
+    backend: str | None = None       # local / doubao；None=用当前全局设置
+
+
+@app.post("/api/videos/{vid}/reprocess")
+def reprocess(vid: str, req: ReprocessReq):
+    """步骤5：对已有任务重新识别（scope=all）。
+
+    - 允许状态：done / failed / interrupted / awaiting_confirm
+    - 先整包备份旧结果，重跑成功才提交；失败/异常自动回滚，绝不丢旧数据
+    - backend 只覆盖本任务，不污染全局设置
+    - 复用已下载视频，避免为换引擎重复下载
+    """
+    v = db.get(vid)
+    if not v:
+        raise HTTPException(404, "任务不存在")
+    if v["status"] not in ("done", "failed", "interrupted", "awaiting_confirm"):
+        raise HTTPException(400, f"当前状态为 {v['status']}，无法重新识别")
+    backend = (req.backend or "").strip().lower()
+    if backend and backend not in ("local", "doubao"):
+        raise HTTPException(400, "backend 只能是 local 或 doubao")
+    # 若上次重跑中途服务重启，先回滚残留备份，恢复到完整旧结果再重新备份
+    if db.has_staging(vid):
+        db.rollback_staging(vid)
+    # 备份旧结果（含 summaries），清空主表；worker 会在终态提交/回滚
+    db.backup_results(vid)
+    db.update(vid, status="processing", stage="重新识别中" + (f" · {backend}" if backend else ""),
+              progress=10, error=None, force=1,
+              asr_backend_override=backend or None, skip_download=1)
+    events.publish(vid, {"type": "status", "status": "processing", "stage": "重新识别中"})
+    worker.submit(vid)
+    return {"ok": True, "id": vid, "backend": backend or "current"}
+
+
 class ControlReq(BaseModel):
     enabled: bool | None = None
 
@@ -189,7 +223,7 @@ def remove(vid: str):
         raise HTTPException(404, "任务不存在")
     with db.conn() as c:
         c.execute("DELETE FROM videos WHERE id=?", (vid,))
-        for t in ("segments", "ocr_blocks", "entities", "summaries"):
+        for t in ("segments", "ocr_blocks", "entities", "summaries", "result_backups"):
             c.execute(f"DELETE FROM {t} WHERE video_id=?", (vid,))
     events.publish(vid, {"type": "deleted"})
     events.clear(vid)

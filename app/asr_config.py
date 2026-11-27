@@ -43,6 +43,11 @@ def resolve(base_cfg):
     asr.setdefault("doubao", {})
 
     for key, path in _SETTING_MAP.items():
+        # 步骤5修复：仅当用户显式保存过该项才覆盖 config.json。
+        # 原实现 get_setting(key,None) 在无记录时返回 DEFAULT_SETTINGS 的值，
+        # 导致 config.json 的 backend/allow_fallback 被默认值静默覆盖。
+        if not db.has_setting(key):
+            continue
         val = db.get_setting(key, None)
         if val is None or val == "":
             continue
