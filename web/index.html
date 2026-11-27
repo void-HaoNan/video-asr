@@ -245,6 +245,9 @@ video{width:100%;aspect-ratio:16/9;display:block;background:#000;border-radius:v
      cursor:pointer;align-items:start;border-radius:8px;min-width:0}
 .row:hover{background:var(--surface-2)}
 .row.on{background:var(--accent-weak)}
+/* 步骤7b：搜索结果高亮 */
+mark{background:var(--accent-weak);color:var(--accent-deep,var(--accent));border-radius:3px;padding:0 2px}
+.search-row .ts{display:flex;flex-direction:column;gap:4px;align-items:flex-start}
 /* 实时新段入场：150ms 轻微位移淡入，仅提示不干扰阅读 */
 .row.live-in{animation:rowIn .18s var(--ease)}
 @keyframes rowIn{from{opacity:.25;transform:translateY(-4px)}to{opacity:1;transform:none}}
@@ -468,6 +471,8 @@ const $ = s => document.querySelector(s);
 let current = null, data = null, tab = "asr", timer = null, summary = null;
 // 实时流状态：es=EventSource, lastIdx=已收最大段号, lastSeq=已收最大事件号
 let es = null, lastIdx = -1, lastSeq = 0, reconnectTimer = null, streamOn = false;
+// 步骤7b：搜索模式——激活时 pane 显示搜索结果，实时渲染跳过覆盖
+let searchActive = false;
 let summaryTimer = null;   // 自动总结兜底轮询（SSE 断线时仍能自动呈现）
 const STATUS = {pending:"排队", downloading:"下载中", processing:"处理中", awaiting_confirm:"待确认",
                 paused:"已暂停", interrupted:"已中断", done:"完成", failed:"失败", canceled:"已取消"};
@@ -695,6 +700,7 @@ async function loadList(){
 async function select(id){
   closeStream(); streamOn=false;
   clearInterval(summaryTimer); summaryTimer=null;
+  searchActive=false; $("#search").value="";   // 切换任务退出搜索模式
   current=id; summary=null;
   $("#videoTags").hidden=true;
   $("#player").src=`/api/videos/${id}/stream`; $("#player").load();
@@ -723,6 +729,7 @@ function render(){
 
 function bindRows(){ $("#pane").querySelectorAll(".row").forEach(el=>el.onclick=()=>seek(+el.dataset.t)); }
 function renderPane(){
+  if(searchActive) return;              // 搜索结果占用 pane，不被实时事件覆盖
   const p=$("#pane");
   if(tab==="asr"){
     p.innerHTML=data.segments.length?data.segments.map((s,i)=>
@@ -959,11 +966,47 @@ $("#player").addEventListener("timeupdate",()=>{
 });
 function switchTab(el){
   document.querySelectorAll(".tab").forEach(t=>{t.classList.toggle("on",t===el);t.setAttribute("aria-selected",t===el);});
-  tab=el.dataset.tab; renderPane();
+  tab=el.dataset.tab;
+  searchActive=false;                    // 切换标签退出搜索模式
+  $("#search").value="";
+  renderPane();
 }
 $("#tabs").addEventListener("click",e=>{if(e.target.classList.contains("tab"))switchTab(e.target);});
 $("#tabs").addEventListener("keydown",e=>{if((e.key==="Enter"||e.key===" ")&&e.target.classList.contains("tab")){e.preventDefault();switchTab(e.target);}});
-$("#search").addEventListener("input",()=>{});
+/* ---- 步骤7b：转写/画面文字搜索 ---- */
+let searchTimer=null, searchSeq=0;
+async function doSearch(){
+  const q=$("#search").value.trim();
+  if(!q){ searchActive=false; renderPane(); return; }   // 清空：恢复原内容
+  const seq=++searchSeq;
+  try{
+    const url=`/api/search?q=${encodeURIComponent(q)}`+(current?`&vid=${encodeURIComponent(current)}`:'');
+    const d=await api(url);
+    if(seq!==searchSeq || $("#search").value.trim()!==q) return;  // 丢弃过期结果
+    searchActive=true;
+    const p=$("#pane");
+    const items=d.items||[];
+    const hq=esc(q);  // 高亮用转义后的词，避免注入
+    p.innerHTML=items.length?items.map(it=>{
+      const src=it.src==='ocr'?'画面':'转写';
+      const txt=esc(it.text||'').replace(new RegExp(hq.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'),'gi'),m=>`<mark>${m}</mark>`);
+      return `<div class="row search-row" data-t="${it.start}" data-v="${esc(it.video_id)}" data-src="${src}">
+        <div class="ts">${fmt(it.start)} <span class="chip">${src}</span></div><div class="txt">${txt}</div></div>`;
+    }).join(''):`<div class="empty">未找到“${hq}”</div>`;
+    p.querySelectorAll(".search-row").forEach(el=>el.onclick=()=>{
+      const vid=el.dataset.v, t=+el.dataset.t;
+      if(vid && vid!==current){ select(vid); setTimeout(()=>seek(t),300); }
+      else seek(t);
+    });
+    $("#sumState").textContent=`搜索“${q.slice(0,20)}” · ${items.length} 条结果`;
+  }catch(e){
+    if(seq===searchSeq){ searchActive=true; $("#pane").innerHTML=`<div class="empty">搜索失败：${esc(e.message)}</div>`; }
+  }
+}
+$("#search").addEventListener("input",()=>{
+  clearTimeout(searchTimer);
+  searchTimer=setTimeout(doSearch,300);   // 防抖
+});
 
 $("#go").onclick=async()=>{
   const url=$("#url").value.trim(); if(!url)return;
