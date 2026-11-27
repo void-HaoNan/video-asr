@@ -346,20 +346,60 @@ def cover(vid: str):
 
 
 @app.get("/api/search")
-def search(q: str, vid: str | None = None):
+def search(q: str, vid: str | None = None, src: str = "all"):
+    """按内容类型严格隔离搜索。src: asr | ocr | ent | all。
+    - asr：只搜转写 segments
+    - ocr：只搜画面文字 ocr_blocks
+    - ent：只搜 LLM 实体（与中间/右侧实体面板同源，五类词表）
+    - all：兼容旧调用，ASR+OCR（不含实体）
+    """
     q = (q or "").strip()
-    if len(q) < 1:
+    if len(q) < 1 or src not in ("asr", "ocr", "ent", "all"):
         return {"items": []}
+    needle = q.lower()
+
+    if src == "ent":
+        # 实体搜索：遍历 summaries.entities（LLM 五类），只匹配当前视频（或全部）
+        items = []
+        with db.conn() as c:
+            if vid:
+                rows = c.execute(
+                    "SELECT video_id, entities FROM summaries WHERE video_id=? AND entities!=''", (vid,)).fetchall()
+            else:
+                rows = c.execute("SELECT video_id, entities FROM summaries WHERE entities!=''").fetchall()
+        for r in rows:
+            try:
+                ents = json.loads(r["entities"])
+            except Exception:
+                continue
+            for e in ents:
+                if not isinstance(e, dict):
+                    continue
+                blob = " ".join(str(e.get(k) or "") for k in ("name", "context", "evidence", "type"))
+                if needle in blob.lower():
+                    items.append({"video_id": r["video_id"], "start": float(e.get("t") or 0),
+                                  "text": f"[{e.get('type','')}] {e.get('name','')}",
+                                  "src": "ent", "type": e.get("type", "")})
+        items.sort(key=lambda x: x["start"])
+        return {"items": items[:50]}
+
     like = f"%{q}%"
-    sql = ("SELECT video_id, start, text, 'asr' AS src FROM segments WHERE text LIKE ?"
-           + (" AND video_id=?" if vid else "")
-           + " UNION ALL SELECT video_id, start, text, 'ocr' FROM ocr_blocks WHERE text LIKE ?"
-           + (" AND video_id=?" if vid else "")
-           + " ORDER BY start LIMIT 50")
-    args = (like, vid, like, vid) if vid else (like, like)
+    if src == "asr":
+        sql = "SELECT video_id, start, text, 'asr' AS src FROM segments WHERE text LIKE ?"
+        args = (like,)
+    elif src == "ocr":
+        sql = "SELECT video_id, start, text, 'ocr' AS src FROM ocr_blocks WHERE text LIKE ?"
+        args = (like,)
+    else:  # all（兼容旧调用：ASR+OCR）
+        sql = ("SELECT video_id, start, text, 'asr' AS src FROM segments WHERE text LIKE ?"
+               " UNION ALL SELECT video_id, start, text, 'ocr' FROM ocr_blocks WHERE text LIKE ?")
+        args = (like, like)
     with db.conn() as c:
         rows = [dict(r) for r in c.execute(sql, args)]
-    return {"items": rows}
+    if vid:
+        rows = [r for r in rows if r["video_id"] == vid]
+    rows.sort(key=lambda x: x["start"])
+    return {"items": rows[:50]}
 
 
 # ------------------------------------------------------------------ 设置

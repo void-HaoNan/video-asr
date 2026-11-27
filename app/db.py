@@ -332,7 +332,18 @@ def get_timeline(vid):
             e["meta"] = json.loads(e["meta"] or "{}")
         except Exception:
             e["meta"] = {}
-    return {"segments": segs, "ocr": ocrs, "entities": ents}
+    # 步骤：统一实体数据源——中间「实体」面板与右侧「关键实体」共用 LLM 五类实体。
+    # 从 summaries.entities（JSON）读取；无总结时为空数组。
+    llm_ents = []
+    try:
+        row = c.execute("SELECT entities FROM summaries WHERE video_id=?", (vid,)).fetchone()
+        if row and row["entities"]:
+            parsed = json.loads(row["entities"])
+            if isinstance(parsed, list):
+                llm_ents = [x for x in parsed if isinstance(x, dict)]
+    except Exception:
+        pass
+    return {"segments": segs, "ocr": ocrs, "entities": ents, "llm_entities": llm_ents}
 
 
 # ------------------------------------------------------------------ 设置

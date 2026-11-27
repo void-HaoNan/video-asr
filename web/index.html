@@ -484,7 +484,19 @@ const fmt = t => { t = Math.max(0,t|0); const h=(t/3600)|0,m=((t%3600)/60)|0,s=t
 const esc = s => (s||"").replace(/[<>&"']/g,c=>({'<':'&lt;','>':'&gt;','&':'&amp;','"':'&quot;',"'":'&#39;'}[c]));
 // URL 白名单：只允许 http/https（及相对路径），拦截 javascript:/data:/vbscript: 等伪协议
 const safeUrl = u => { const s=String(u||'').trim(); return /^(https?:\/\/|\/|#)/i.test(s)?s:''; };
-const label = t => ({link:"链接",term:"术语",method:"方法",person:"人物",company:"公司",ai:"AI",tool:"工具"}[t]||t);
+// 步骤：统一实体分类体系——全站只认以下五类（与 LLM schema 对齐），一处定义处处使用
+const ENTITY_TYPES = ["person","company","ai","tool","term"];
+const ENTITY_LABELS = {person:"人物",company:"公司",ai:"AI",tool:"工具",term:"术语",
+                       link:"链接",method:"方法"};  // link/method 仅旧规则数据兼容
+const label = t => ENTITY_LABELS[t] || t;
+// 公共实体 chip 渲染：中间面板与右侧「关键实体」共用，保证分类/字段/样式完全一致
+function entityChip(e, cls){
+  const type=ENTITY_TYPES.includes(e.type)?e.type:'term';
+  const title=esc(e.context||'')+(e.evidence?'｜原文：'+esc(e.evidence):'');
+  return `<span class="ent-chip ent-${type} ${cls||''}" data-t="${e.t||0}" title="${title}">`+
+         `<span class="k">${label(type)}</span>${esc(e.name||e.value||'')}`+
+         `<span class="escore">${e.score||''}</span></span>`;
+}
 const api = async (p,o) => { const r=await fetch(p,o); if(!r.ok) throw new Error((await r.text()).slice(0,200)); return r.json(); };
 const seek = t => { const p=$("#player"); if(!p.src)return; p.currentTime=Math.max(0,t); p.play().catch(()=>{}); };
 
@@ -719,7 +731,7 @@ async function select(id){
 function render(){
   if(!data)return;
   const v=data.video;
-  $("#sumState").textContent = `分段 ${data.segments.length} · 实体 ${data.entities.length}`;
+  $("#sumState").textContent = `分段 ${data.segments.length} · 实体 ${(data.llm_entities||[]).length}`;
   const box=$("#videoTags");
   const tags=v.tags||[];
   box.hidden=!tags.length;
@@ -741,10 +753,22 @@ function renderPane(){
       `<div class="row" data-t="${b.start}"><div class="ts">${fmt(b.start)}</div><div class="txt">${esc(b.text)}</div></div>`).join("")
       :'<div class="empty">未识别到画面文字</div>';
   }else{
-    p.innerHTML=data.entities.length?data.entities.map(e=>
-      `<div class="row" data-t="${e.start||0}"><div class="ts">${e.start!=null?fmt(e.start):'—'}</div>
-       <div class="txt"><span class="chip">${label(e.type)}</span> ${esc(e.value)}</div></div>`).join("")
-      :'<div class="empty">未抽取到实体</div>';
+    // 统一数据源：与右侧「关键实体」同源（LLM 五类实体），分类/字段/样式完全一致
+    const ents=data.llm_entities||[];
+    if(ents.length){
+      let html='';
+      for(const type of ENTITY_TYPES){
+        const arr=ents.filter(e=>e.type===type); if(!arr.length)continue;
+        html+=`<div style="font-size:var(--fs-aux);color:var(--text-3);margin:var(--s3) 0 var(--s1)">${label(type)} · ${arr.length}</div>`;
+        html+=arr.map(e=>entityChip(e,'')).join("");
+      }
+      p.innerHTML=html;
+    }else{
+      p.innerHTML='<div class="empty">尚未生成 AI 实体，请先在右侧生成总结</div>';
+    }
+    // chip 点击跳转时间点
+    p.querySelectorAll(".ent-chip[data-t]").forEach(el=>el.onclick=()=>seek(+el.dataset.t));
+    return;   // 实体用 chip 而非 .row，不走 bindRows
   }
   bindRows();
 }
@@ -783,7 +807,7 @@ function onSegment(m){
     if(pos<0) data.segments.push(seg); else data.segments.splice(pos,0,seg);
   }
   lastIdx=Math.max(lastIdx,m.idx);
-  $("#sumState").textContent=`分段 ${data.segments.length} · 实体 ${data.entities.length}`;
+  $("#sumState").textContent=`分段 ${data.segments.length} · 实体 ${(data.llm_entities||[]).length}`;
   if(tab==='asr') appendSegmentRow(seg,m.idx);
   if(m.progress!=null) updateProgress(m.progress);
 }
@@ -803,7 +827,7 @@ function onSpeakers(m){
     if(s){ s.speaker=sp; const row=document.querySelector(`#pane .row[data-i="${i}"] .spk`);
       if(row) row.textContent=sp?`S${sp}`:''; }
   });
-  $("#sumState").textContent=`分段 ${data.segments.length} · 实体 ${data.entities.length}`;
+  $("#sumState").textContent=`分段 ${data.segments.length} · 实体 ${(data.llm_entities||[]).length}`;
 }
 async function onExtras(){
   if(!current)return;
@@ -834,6 +858,8 @@ function watchSummary(id){
     try{
       const s=await api(`/api/videos/${id}/summary`);
       if(s.status==='done'&&s.overview){ summary=s; renderSummary();
+        if(data){ data.llm_entities=s.entities||[];
+          if(tab==='ent'&&!searchActive) renderPane(); }
         clearInterval(summaryTimer);summaryTimer=null;closeStream();streamOn=false; }
       else if(s.status==='failed'){ showSummaryError(s.error);
         clearInterval(summaryTimer);summaryTimer=null;closeStream();streamOn=false; }
@@ -905,7 +931,13 @@ async function loadSummary(pending=false){
   if(!pending) $("#sumBody").innerHTML='<div class="empty">加载总结…</div>';
   try{
     const s=await api(`/api/videos/${current}/summary`);
-    if(s.status==="done"&&s.overview){ summary=s; renderSummary(); }
+    if(s.status==="done"&&s.overview){
+      summary=s; renderSummary();
+      // 同步中间「实体」tab 的数据源，保证两处实体分类一致
+      if(data){ data.llm_entities=s.entities||[];
+        $("#sumState").textContent=`分段 ${data.segments.length} · 实体 ${data.llm_entities.length}`;
+        if(tab==='ent'&&!searchActive) renderPane(); }
+    }
     else if(pending) showSummaryPending();
     else $("#sumBody").innerHTML='<div class="empty">尚未生成总结<br>点击右上角「生成」由大模型总结</div>';
   }catch(e){ $("#sumBody").innerHTML='<div class="empty">总结加载失败</div>'; }
@@ -924,13 +956,10 @@ function renderSummary(){
     `<div class="sum-chapter" data-t="${c.t||0}"><b><span class="t" style="color:var(--accent)">${fmt(c.t||0)}</span> ${esc(c.title||'')}</b>${scoreHtml(c.score||0)}<p>${esc(c.summary||'')}</p></div>`).join("")}</div>`;
   if(s.entities?.length){
     html+='<div class="sum-sec"><h4>关键实体</h4>';
-    const order=["person","company","ai","tool","term"];
-    for(const type of order){
+    for(const type of ENTITY_TYPES){
       const arr=s.entities.filter(e=>e.type===type); if(!arr.length)continue;
       html+=`<div style="font-size:var(--fs-aux);color:var(--text-3);margin:var(--s2) 0 var(--s1)">${label(type)} · ${arr.length}</div>`;
-      html+=arr.map(e=>`<span class="ent-chip ent-${type}" data-t="${e.t||0}"
-        title="${esc(e.context||'')}${e.evidence?'｜原文：'+esc(e.evidence):''}">
-        <span class="k">${label(type)}</span>${esc(e.name)}<span class="escore">${e.score||0}</span></span>`).join("");
+      html+=arr.map(e=>entityChip(e,'')).join("");
     }
     html+='</div>';
   }
@@ -980,19 +1009,22 @@ async function doSearch(){
   if(!q){ searchActive=false; renderPane(); return; }   // 清空：恢复原内容
   const seq=++searchSeq;
   try{
-    const url=`/api/search?q=${encodeURIComponent(q)}`+(current?`&vid=${encodeURIComponent(current)}`:'');
+    // 严格按当前 tab 隔离搜索范围：转写/画面文字/实体互不混入
+    const src=(tab==='asr'||tab==='ocr'||tab==='ent')?tab:'asr';
+    const url=`/api/search?q=${encodeURIComponent(q)}&src=${src}`+(current?`&vid=${encodeURIComponent(current)}`:'');
     const d=await api(url);
     if(seq!==searchSeq || $("#search").value.trim()!==q) return;  // 丢弃过期结果
     searchActive=true;
     const p=$("#pane");
     const items=d.items||[];
     const hq=esc(q);  // 高亮用转义后的词，避免注入
+    const srcName={asr:'转写',ocr:'画面',ent:'实体'};
     p.innerHTML=items.length?items.map(it=>{
-      const src=it.src==='ocr'?'画面':'转写';
+      const sname=srcName[it.src]||'结果';
       const txt=esc(it.text||'').replace(new RegExp(hq.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'),'gi'),m=>`<mark>${m}</mark>`);
-      return `<div class="row search-row" data-t="${it.start}" data-v="${esc(it.video_id)}" data-src="${src}">
-        <div class="ts">${fmt(it.start)} <span class="chip">${src}</span></div><div class="txt">${txt}</div></div>`;
-    }).join(''):`<div class="empty">未找到“${hq}”</div>`;
+      return `<div class="row search-row" data-t="${it.start}" data-v="${esc(it.video_id)}" data-src="${esc(it.src)}">
+        <div class="ts">${fmt(it.start)} <span class="chip">${sname}</span></div><div class="txt">${txt}</div></div>`;
+    }).join(''):`<div class="empty">在「${srcName[src]}」中未找到“${hq}”</div>`;
     p.querySelectorAll(".search-row").forEach(el=>el.onclick=()=>{
       const vid=el.dataset.v, t=+el.dataset.t;
       if(vid && vid!==current){ select(vid); setTimeout(()=>seek(t),300); }
