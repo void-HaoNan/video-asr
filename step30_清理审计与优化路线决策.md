@@ -160,7 +160,15 @@ step26 的 T1–T21 未收录以下项，若只按 T 清单执行会永久遗漏
 - **风险点**：历史密钥可能入库（已确认 config.json 中 api_key 为空、数据库不入库）；大文件误入库（由 .gitignore 拦截）。
 - **回滚方式**：`rm -rf .git` 即彻底移除版本控制，对项目零影响。
 
-### 步骤 1：清理残留物（本次审计产出）⏳ 待确认
+### 步骤 1：清理残留物（本次审计产出）✅ 已执行（隔离区软删除，待最终确认后物理删除）
+
+> **执行记录（2026-11-27 12:56）**：
+> - 归档：`video_pipeline.py`/`transcribe.py`/`extract_audio.py`/`eval_cer.py`/`cookies_json_to_netscape.py`/`ref/zh_sample.txt` → `archive/legacy/`；step24/25 文本证据 → `docs/evidence/` 两个 tar.gz（11K + 18K）。
+> - 隔离：697M 残留 → `archive/_trash_20261127/`（tmp 全部内容、26 个孤立 work 目录、output、font.ttc、web_preview*.png、t1/t2.txt、test_ocr.mp4、logs/、cookies/、models/.agent_harnesses.json）。
+> - 白名单保留：`work/873084583d2b`（DB 唯一引用）、`tmp/.gitkeep`、`work/.gitkeep`、`models/`、`data/app.db*`、`.venv/`、`browser_profile/`。
+> - **功能验证（实证）**：服务 `/`=200；`/api/videos` 1 任务 done；视频流=200/57MB；封面=200/1.6MB；`/timeline`=269 段转写+OCR+实体完整；`/summary`=200；`/api/settings` 18 项且密钥掩码正常；全部 Python 文件语法通过。
+> - **回滚**：`archive/_trash_20261127/` 内文件直接移回原位即完全恢复；归档脚本 `git checkout` 或移回。
+> - **下一步**：确认无影响后执行 `rm -rf archive/_trash_20261127` 释放 697M；该目录已加入 .gitignore 不入库。
 
 - **改动内容**：
   1. 创建 `archive/legacy/`，移入 5 个废弃脚本 + `ref/zh_sample.txt`；
