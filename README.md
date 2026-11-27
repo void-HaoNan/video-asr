@@ -136,7 +136,7 @@ python -m venv .venv
 
 - 代码在 `app/`（后端）和 `web/`（前端：`index.html` + `app.css` + `app.js`，原生加载、无构建）。
 - `archive/` 是废弃脚本归档，不用管。
-- `step*.md` 是历次改造的决策档案（不是使用文档，按时间编号）。**做决策前先读最新的 `step38_阶段C_V3收尾_独立holdout与关闭思考链.md`**。
+- `step*.md` 是历次改造的决策档案（不是使用文档，按时间编号）。**做决策前先读最新的 `step39_阶段C_P2设计评审_VLM纠错最小接入方案.md`**（技术结论看 step38）。
 - 服务只绑定 `127.0.0.1`，不要改成 `0.0.0.0`（没有鉴权，暴露到局域网有风险）。
 - 每次改代码前先确认服务已停；改完重启服务才生效（前端静态文件例外，刷新浏览器即可）。
 
@@ -191,7 +191,7 @@ set QWEN_API_KEY=<你的Key>
 
 `tests/vlm_correction_holdout.json` 是**完全自包含**的独立验证集：13 条全新样本、13 张原实验未用过的帧、来自重新识别后的新转写，ASR 上下文内嵌，实验不读生产库。单价表 `tests/vlm_model_prices.json` 取自[阿里云百炼官方《模型调用价格》](https://help.aliyun.com/zh/model-studio/model-pricing)（2026-11-27 核验，中国内地公开原价），成本按 `usage` 实测 token 估算，**不是账单实测值**。API Key 只从 `QWEN_API_KEY` / `DASHSCOPE_API_KEY` 环境变量读取，不写入文件与报告。
 
-**当前状态（step38）**：独立 holdout 证实 v3 属同集调参——step37 里唯一全达标的 `qwen3-omni-flash + v3` 准确率跌到 60%，该选型作废，**v3 弃用、回到 v2**。推荐组合 `qwen3.8-omni-flash + v2 + enable_thinking:false` 在独立样本上五项门槛全部达标（准确率 100%、误纠 0%、失败 0%、P99 3.576s、约 0.0013 元/帧）。技术门槛已具备，建议进入 P2 设计评审；**仍不接入生产**，P2 必须默认关闭、失败回退 RapidOCR、关闭后功能等价。
+**当前状态（step38）**：独立 holdout 证实 v3 属同集调参——step37 里唯一全达标的 `qwen3-omni-flash + v3` 准确率跌到 60%，该选型作废，**v3 弃用、回到 v2**。推荐组合 `qwen3.8-omni-flash + v2 + enable_thinking:false` 在独立样本上五项门槛全部达标（准确率 100%、误纠 0%、失败 0%、P99 3.576s、约 0.0013 元/帧）。技术门槛已具备；**P2 最小接入方案与 12 条验收清单见 step39，待确认后按 5 批实施，当前仍未接入生产**。P2 必须默认关闭、只展示建议不改写转写、失败回退 RapidOCR、关闭后功能等价。
 
 ---
 
