@@ -17,7 +17,17 @@ import re
 import sys
 
 BASE = os.path.dirname(os.path.abspath(__file__))
-COOKIE_JSON = r"C:\Users\21903\Desktop\抖音COOKIE .JSON"
+# 第2批-4：cookie 路径不再写死个人桌面；优先级：命令行 --cookie > 环境变量 > 项目内 cookies/douyin.json
+COOKIE_JSON = ""
+
+def resolve_cookie_path(cli_path=None):
+    if cli_path:
+        return cli_path
+    env = os.environ.get("DOUYIN_COOKIE_JSON", "").strip()
+    if env:
+        return env
+    return os.path.join(BASE, "cookies", "douyin.json")
+
 PROFILE = os.path.join(BASE, "browser_profile")
 OUT = os.path.join(BASE, "tmp", "media_urls.json")
 
@@ -58,7 +68,11 @@ async def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("url")
     ap.add_argument("--timeout", type=int, default=120)
+    ap.add_argument("--cookie", default="", help="抖音 cookie JSON 路径（可选）")
     args = ap.parse_args()
+
+    global COOKIE_JSON
+    COOKIE_JSON = resolve_cookie_path(args.cookie)
 
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
     hits = []

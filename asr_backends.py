@@ -18,6 +18,8 @@ import glob
 import json
 import os
 import sys
+
+BASE = os.path.dirname(os.path.abspath(__file__))
 import sysconfig
 import threading
 import time
@@ -70,6 +72,8 @@ def transcribe_local(audio_path, conf, models_dir, on_segment=None):
 
     hotwords = conf.get("hotwords") or ""
     term_file = conf.get("term_file")
+    if term_file and not os.path.isabs(term_file):
+        term_file = os.path.join(BASE, term_file)   # 第2批-4：相对路径基于项目根
     if term_file and os.path.isfile(term_file):
         with open(term_file, encoding="utf-8") as f:
             hotwords = " ".join([hotwords] + [ln.strip() for ln in f if ln.strip()]).strip()

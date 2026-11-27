@@ -1,47 +1,47 @@
 {
-  "asr": {
-    "backend": "local",
-    "allow_fallback": false,
-    "local": {
-      "model": "large-v3",
-      "device": "cuda",
-      "compute_type": "float16",
-      "language": "zh",
-      "beam_size": 5,
-      "vad": true,
-      "min_silence_ms": 500,
-      "term_file": "terms.example.txt"
-    },
-    "doubao": {
-      "api_key": "",
-      "resource_id": "volc.seedasr.auc",
-      "ssd_version": "300",
-      "language": "zh-CN",
-      "enable_itn": true,
-      "enable_punc": true,
-      "enable_ddc": false,
-      "audio_public_url": "",
-      "poll_interval": 5,
-      "timeout_sec": 1800
-    }
+ "asr": {
+  "backend": "local",
+  "allow_fallback": false,
+  "local": {
+   "model": "large-v3",
+   "device": "cuda",
+   "compute_type": "float16",
+   "language": "zh",
+   "beam_size": 5,
+   "vad": true,
+   "min_silence_ms": 500,
+   "term_file": "terms.example.txt"
   },
-  "download": {
-    "cookies_from_browser": "",
-    "format": "bv*+ba/b",
-    "max_height": 1080
-  },
-  "ocr": {
-    "enabled": true,
-    "fps": 0.2,
-    "max_frames": 400,
-    "min_confidence": 0.55,
-    "min_text_len": 2,
-    "similarity": 0.85,
-    "keep_frames": false
-  },
-  "paths": {
-    "workdir": "D:/video-asr/work",
-    "models": "D:/video-asr/models",
-    "output": "D:/video-asr/output"
+  "doubao": {
+   "api_key": "",
+   "resource_id": "volc.seedasr.auc",
+   "ssd_version": "300",
+   "language": "zh-CN",
+   "enable_itn": true,
+   "enable_punc": true,
+   "enable_ddc": false,
+   "audio_public_url": "",
+   "poll_interval": 5,
+   "timeout_sec": 1800
   }
+ },
+ "download": {
+  "cookies_from_browser": "",
+  "format": "bv*+ba/b",
+  "max_height": 1080
+ },
+ "ocr": {
+  "enabled": true,
+  "fps": 0.2,
+  "max_frames": 400,
+  "min_confidence": 0.55,
+  "min_text_len": 2,
+  "similarity": 0.85,
+  "keep_frames": false
+ },
+ "paths": {
+  "workdir": "work",
+  "models": "models",
+  "output": "output"
+ }
 }

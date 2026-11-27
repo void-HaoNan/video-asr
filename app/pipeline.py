@@ -97,7 +97,12 @@ def download_douyin(url, workdir, cfg):
     if os.path.exists(media_json):
         os.remove(media_json)
 
-    p = run([PY, grab, url, "--timeout", "90"], 300)
+    cmd = [PY, grab, url, "--timeout", "90"]
+    # 第2批-4：可选 cookie 路径来自配置；不填则 douyin_grab 用环境变量/项目内默认
+    ck = (cfg.get("download") or {}).get("douyin_cookie", "")
+    if ck:
+        cmd += ["--cookie", ck]
+    p = run(cmd, 300)
     if not os.path.exists(media_json):
         raise RuntimeError(f"抖音页面截获失败：{(p.stdout or '')[-300:]} {(p.stderr or '')[-300:]}")
 
@@ -370,7 +375,10 @@ def process(vid):
         events.publish(vid, {"type": "segment", "idx": idx, "segment": seg, "progress": pct})
 
     try:
-        asr = transcribe(audio, asr_cfg, cfg["paths"]["models"],
+        models_dir = cfg["paths"]["models"]
+        if not os.path.isabs(models_dir):
+            models_dir = os.path.join(BASE, models_dir)   # 第2批-4：相对路径基于项目根
+        asr = transcribe(audio, asr_cfg, models_dir,
                          on_segment=_on_segment, effective_backend=backend_actual)
     except (ASRConfigError, ASRError) as e:
         db.update(vid, status="failed", error=str(e)[:500], stage="转写失败")
