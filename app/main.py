@@ -423,8 +423,6 @@ def put_settings(req: SettingsReq):
     # asr_backend 白名单校验，避免写入非法值导致流水线报错
     if "asr_backend" in vals and vals["asr_backend"] not in ("local", "doubao"):
         raise HTTPException(400, "asr_backend 只能是 local 或 doubao")
-    if "asr_terms_mode" in vals and vals["asr_terms_mode"] not in ("local_only", "both"):
-        raise HTTPException(400, "asr_terms_mode 只能是 local_only 或 both")
     db.save_settings(vals)
     return db.get_settings()
 

@@ -363,8 +363,7 @@ DEFAULT_SETTINGS = {
     "asr_doubao_key": "",       # 豆包 API Key，加密存储（DPAPI）
     "asr_doubao_resource_id": "volc.seedasr.auc",
     "asr_doubao_boosting_id": "",   # 控制台热词表 ID（可选）
-    "asr_doubao_correct_id": "",    # 控制台替换词表 ID（可选，用于 Cloud Code→Claude Code）
-    "asr_terms_mode": "local_only",  # local_only=术语表仅本地用；both=同时作为云ASR替换词提示
+    "asr_doubao_correct_id": "",    # 控制台替换词表 ID（可选，用于纠正易错的专有名词）
 }
 
 # 需要加密存储的设置键（SecretBox / DPAPI）

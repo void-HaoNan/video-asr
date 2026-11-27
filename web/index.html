@@ -394,17 +394,10 @@ mark{background:var(--accent-weak);color:var(--accent-deep,var(--accent));border
     <div class="hintline" id="asrKeyHint"></div>
     <button class="btn ghost keyclear" id="setAsrKeyClear" type="button">清除豆包密钥，改用环境变量</button>
     <div class="field-row">
-      <div class="field"><label for="setAsrBoosting">热词表 ID（可选）</label><input id="setAsrBoosting" placeholder="boosting_table_id" /></div>
-      <div class="field"><label for="setAsrCorrect">替换词表 ID（可选）</label><input id="setAsrCorrect" placeholder="correct_table_id" /></div>
+      <div class="field"><label for="setAsrBoosting">热词表 ID（可选）</label><input id="setAsrBoosting" placeholder="在语音平台创建后填写" /></div>
+      <div class="field"><label for="setAsrCorrect">替换词表 ID（可选）</label><input id="setAsrCorrect" placeholder="在语音平台创建后填写" /></div>
     </div>
-    <div class="field">
-      <label for="setAsrTermsMode">术语表用法</label>
-      <select id="setAsrTermsMode">
-        <option value="local_only">仅本地 ASR 使用（推荐）</option>
-        <option value="both">同时用于云 ASR 结果提示</option>
-      </select>
-    </div>
-    <div class="hintline" style="margin-top:0">豆包热词需在火山控制台建表后填 ID；替换词表可纠 Cloud Code→Claude Code。本地术语表始终生效。</div>
+    <div class="hintline" style="margin-top:0">如需提升专有名词的识别准确率，可在语音平台创建热词表后填写 ID；普通视频无需设置。</div>
     <button class="btn ghost keyclear" id="setAsrTest" type="button">测试豆包连接</button>
 
     <div class="sec">外观主题</div>
@@ -558,7 +551,6 @@ async function loadSettings(){
     $("#setAsrFallback").checked=s.asr_fallback!==false;
     $("#setAsrBoosting").value=s.asr_doubao_boosting_id||"";
     $("#setAsrCorrect").value=s.asr_doubao_correct_id||"";
-    $("#setAsrTermsMode").value=s.asr_terms_mode||"local_only";
     $("#asrKeyHint").textContent = s.asr_doubao_key ? ("当前密钥："+s.asr_doubao_key) : "未配置豆包密钥，云 ASR 不可用";
   }catch(e){}
 }
@@ -568,8 +560,7 @@ $("#setSave").onclick=async()=>{
     asr_backend:$("#setAsrBackend").value, asr_cloud_enabled:$("#setAsrCloudOn").checked,
     asr_fallback:$("#setAsrFallback").checked,
     asr_doubao_boosting_id:$("#setAsrBoosting").value.trim(),
-    asr_doubao_correct_id:$("#setAsrCorrect").value.trim(),
-    asr_terms_mode:$("#setAsrTermsMode").value};
+    asr_doubao_correct_id:$("#setAsrCorrect").value.trim()};
   const k=$("#setKey").value.trim(); if(k) values.api_key=k;
   const ak=$("#setAsrKey").value.trim(); if(ak) values.asr_doubao_key=ak;
   try{ await api("/api/settings",{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify({values})});
