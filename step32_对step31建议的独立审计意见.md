@@ -196,3 +196,21 @@ step31 的表格里"步骤 3/4/5 插入"与"6（原3）T2 已并入步骤 5"并�
   - 生产库：测试任务已清理，备份表 0 残留，用户任务完整
   - 数据库备份：`data/app.db.bak_T5_20261127`（520K）
 - **回滚**：`cp data/app.db.bak_T5_20261127 data/app.db` + `git checkout 257fcd2^ -- app/ web/index.html`
+
+### 步骤 6：分层总结（commit 89967b8）✅ 已完成
+
+- **改动**：`llm_summary.py` 去掉 `segs[:600]`/`28000` 硬截断，改为 map-reduce 分层：
+  - 阈值：段数 >150 或字符 >20000 才分层（短视频仍单次调用，成本不变）
+  - `_split_chunks`：按字符预算（9000）切 N 片，覆盖开头/中间/结尾，片数上限 24
+  - `_map_chunks`：每片轻量 LLM 提取要点/实体/章节/摘要，单片失败静默跳过并计数
+  - 降级保护：成功片 < 一半时回退到 `_uniform_sample_text`（全量均匀采样，优于纯头部截断），`scoring.degraded=true`
+  - source_blob 仍用全量原文做实体 self-verification，证据校验覆盖完整
+  - 前端：分层总结显示"覆盖全部 N 段 + 降级提示"
+- **验收（全部实测通过）**：
+  - 分片：3000 段切 7 片，全覆盖、每片 4598~9494 字符、片数不超限
+  - 调度：mock 验证长视频 200 段 layered=true、短视频 1 次调用 layered=false、多片 map 调用数=片数+1
+  - 降级：map 全失败时仍能生成总结、degraded=true
+  - 真实 LLM：隔离库跑 73 段真实数据，done、9 实体、8 要点
+  - 缓存：`/summarize` 命中已有总结 0.3s 返回，不重复扣费
+  - JS 语法、生产数据完整
+- **回滚**：`git checkout 89967b8^ -- app/llm_summary.py web/index.html`
