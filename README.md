@@ -136,7 +136,7 @@ python -m venv .venv
 
 - 代码在 `app/`（后端）和 `web/`（前端：`index.html` + `app.css` + `app.js`，原生加载、无构建）。
 - `archive/` 是废弃脚本归档，不用管。
-- `step*.md` 是历次改造的决策档案（不是使用文档，按时间编号）。**做决策前先读最新的 `step35_阶段B总结质量验收与全文优先策略.md`**。
+- `step*.md` 是历次改造的决策档案（不是使用文档，按时间编号）。**做决策前先读最新的 `step36_阶段C_VLM画面纠错小样本实验报告.md`**。
 - 服务只绑定 `127.0.0.1`，不要改成 `0.0.0.0`（没有鉴权，暴露到局域网有风险）。
 - 每次改代码前先确认服务已停；改完重启服务才生效（前端静态文件例外，刷新浏览器即可）。
 
@@ -146,7 +146,7 @@ python -m venv .venv
 .venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-13 项测试统一使用隔离的临时 SQLite 和临时 `work/` 目录，覆盖重试二次失败回滚、成功提交、正常删除及磁盘清理异常、总结缓存/失败保留/并发锁/分片覆盖/降级边界、模型参数兼容。
+23 项测试统一使用隔离的临时 SQLite 和临时 `work/` 目录，覆盖重试二次失败回滚、成功提交、正常删除及磁盘清理异常、总结缓存/失败保留/并发锁/分片覆盖/降级边界、模型参数兼容，以及 VLM 纠错判定逻辑与样本自检。
 
 ### 总结质量验收（生产库只读副本）
 
@@ -160,6 +160,21 @@ python -m venv .venv
 
 两种模式都先对 `data/app.db` 做一致性副本，所有写入只落在副本，并在报告中记录生产总结前后的哈希以证明未改动。真实模式的报告含模型调用次数、耗时、缓存命中、首中尾覆盖与完整生成结果。
 
+### VLM 画面纠错实验（独立脚本，未接入流水线）
+
+```bash
+# 零费用自检：只校验样本与帧映射
+.venv\Scripts\python.exe tests\vlm_correction_experiment.py --offline
+
+# 真实小样本实验，会产生少量费用；只读生产库，只产出纠错建议
+.venv\Scripts\python.exe tests\vlm_correction_experiment.py --prompt-variant v2
+
+# 用统一判定逻辑重算已有报告，不重复调用模型
+.venv\Scripts\python.exe tests\vlm_correction_experiment.py --reanalyze <报告路径>
+```
+
+样本与人工标注基线在 `tests/vlm_correction_samples.json`，实验结论与门槛判定见 step36。**当前状态：方向验证通过，但延迟未达标、成本未校准，暂不接入生产。**
+
 ---
 
 ## 九、已知限制
@@ -169,3 +184,4 @@ python -m venv .venv
 - 云 ASR 是批处理，实时逐段显示降级为"结果返回后一次性灌入"。
 - SSE 连接每 5 分钟重连一次（功能正常，只是日志有噪音）。
 - 早期测试可能留下少量无主 `summaries` 记录（`data/app.db` 内），不影响界面与功能；当前删除逻辑已覆盖该表。历史残留需单独确认后再清理。
+- VLM 画面纠错仍处于独立实验阶段（`tests/` 下），没有 `ocr_provider` 抽象层、没有接入主流程、没有设置开关；转写结果不会被自动改写。
