@@ -228,3 +228,12 @@ step31 的表格里"步骤 3/4/5 插入"与"6（原3）T2 已并入步骤 5"并�
   - Playwright：任务卡片正常渲染、设置面板可见、0 JS 错误
   - 新生成的总结完整（8 实体、8 要点），已写入生产库
 - **回滚**：`git checkout 57bdcf1^ -- app/main.py app/llm_summary.py web/index.html`
+
+### 步骤 7b：搜索框接线（commit 0a51ac2）✅ 已完成
+
+- **改动**：前端空处理器 → 接 `GET /api/search?q=&vid=`：300ms 防抖；ASR/OCR 结果带来源标签+时间戳+关键词高亮；点击结果跳到对应时间点（跨任务则先 select 再 seek）；清空搜索框/切 tab/切任务恢复原内容。新增 `searchActive` 模式，`renderPane()` 在搜索激活时跳过覆盖（防 SSE 实时事件冲掉搜索结果）；高亮用词先 esc 再转义正则元字符，防注入。
+- **验收（全部实测通过）**：
+  - 后端：`/api/search?q=AI` 全局 8 条（ASR+OCR 混合）、限定 vid 8 条
+  - 前端：选中任务 73 段 → 搜索返回 8 行、8 处高亮、状态正确；点击跳转无错；清空恢复 73 段；0 JS 错误
+  - XSS：恶意查询词 `<img src=x onerror=alert(1)>` 转义后高亮，无裸标签
+- **回滚**：`git checkout 0a51ac2^ -- web/index.html`
