@@ -67,10 +67,3 @@ def effective_backend(asr_conf):
     return backend
 
 
-def backend_status(asr_conf):
-    """返回后端状态描述，供界面/日志展示。"""
-    want = (asr_conf.get("backend") or "local").lower()
-    actual = effective_backend(asr_conf)
-    if want == "doubao" and actual == "local":
-        return "doubao_disabled"
-    return actual

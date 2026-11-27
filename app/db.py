@@ -283,14 +283,6 @@ def rollback_staging(vid):
     return True
 
 
-def save_segments(vid, rows):
-    with conn() as c:
-        c.executemany(
-            "INSERT INTO segments(video_id,idx,start,end,text,speaker) VALUES(?,?,?,?,?,?)",
-            [(vid, i, r["start"], r["end"], r["text"], r.get("speaker")) for i, r in enumerate(rows)],
-        )
-
-
 def append_segment(vid, seg, idx, speaker=None):
     """流式转写：单段落库，立即可被其他连接读到。"""
     with conn() as c:

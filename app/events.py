@@ -72,6 +72,3 @@ def clear(vid):
         _seq.pop(vid, None)
 
 
-def subscriber_count(vid):
-    with _lock:
-        return len(_subs.get(vid, ()))

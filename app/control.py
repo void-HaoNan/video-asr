@@ -27,10 +27,6 @@ def _flag(vid):
         return f
 
 
-def is_paused(vid):
-    return _flag(vid).is_set()
-
-
 def is_running(vid):
     with _lock:
         return vid in _running

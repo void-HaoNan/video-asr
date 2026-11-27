@@ -468,11 +468,7 @@ def test_asr():
             w.writeframes(frames)
         # 只验证到 submit 成功；不轮询结果，避免占用额度与等待
         import asr_backends
-        try:
-            asr_backends.doubao_submit_probe(path, doubao)
-        except AttributeError:
-            # 兼容旧版：退化为完整调用（0.2s 音频，很快返回）
-            asr_backends.transcribe_doubao(path, doubao)
+        asr_backends.doubao_submit_probe(path, doubao)
         return {"ok": True, "message": "豆包 ASR 鉴权通过，已成功提交测试音频"}
     except Exception as e:
         return {"ok": False, "error": str(e)[:300]}

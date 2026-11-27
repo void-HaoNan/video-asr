@@ -181,8 +181,8 @@ class Diarizer:
         self.emb_model = emb_model
         self.threshold = threshold
 
-    def run(self, wav_path, timeout=7200, should_cancel=None, on_tick=None):
-        """在子进程执行分离。should_cancel/on_tick 为可选回调（轮询期间调用）。
+    def run(self, wav_path, timeout=7200, should_cancel=None):
+        """在子进程执行分离。should_cancel 为可选取消回调（轮询期间调用）。
         timeout 秒后终止子进程；取消时也终止并抛 RuntimeError。"""
         import tempfile
         fd, out_path = tempfile.mkstemp(suffix=".json", prefix="diar_")
@@ -206,8 +206,6 @@ class Diarizer:
                 if time.time() > deadline:
                     proc.kill()
                     raise RuntimeError(f"说话人分离超时（>{timeout}s）")
-                if on_tick:
-                    on_tick()
                 time.sleep(0.3)
             if proc.returncode != 0:
                 err = (proc.stderr.read() or b"").decode("utf-8", "ignore")[-500:] if proc.stderr else ""
@@ -429,10 +427,6 @@ def process(vid):
                        "score": sum(l["score"] for l in b["lines"]) / max(len(b["lines"]), 1)}
                       for b in ocr.get("blocks", [])])
     db.save_entities(vid, extract_entities(segments, ocr.get("blocks", [])))
-
-    with open(os.path.join(workdir, "result.json"), "w", encoding="utf-8") as f:
-        json.dump({"segments": segments, "ocr": ocr.get("blocks", []), "diarization": diar},
-                  f, ensure_ascii=False, indent=2)
 
     # 画面文字与实体就绪，通知前端一次性刷新这两块
     events.publish(vid, {"type": "extras", "progress": 96})
