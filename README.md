@@ -136,7 +136,7 @@ python -m venv .venv
 
 - 代码在 `app/`（后端）和 `web/`（前端：`index.html` + `app.css` + `app.js`，原生加载、无构建）。
 - `archive/` 是废弃脚本归档，不用管。
-- `step*.md` 是历次改造的决策档案（不是使用文档，按时间编号）。**做决策前先读最新的 `step37_阶段C_V3_多模型效果延迟成本横向验证.md`**。
+- `step*.md` 是历次改造的决策档案（不是使用文档，按时间编号）。**做决策前先读最新的 `step38_阶段C_V3收尾_独立holdout与关闭思考链.md`**。
 - 服务只绑定 `127.0.0.1`，不要改成 `0.0.0.0`（没有鉴权，暴露到局域网有风险）。
 - 每次改代码前先确认服务已停；改完重启服务才生效（前端静态文件例外，刷新浏览器即可）。
 
@@ -146,7 +146,7 @@ python -m venv .venv
 .venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-33 项测试统一使用隔离的临时 SQLite 和临时 `work/` 目录，覆盖重试二次失败回滚、成功提交、正常删除及磁盘清理异常、总结缓存/失败保留/并发锁/分片覆盖/降级边界、模型参数兼容，以及 VLM 纠错判定、v3 提示词约束、官方单价表与成本核算（含分模态计价）。
+40 项测试统一使用隔离的临时 SQLite 和临时 `work/` 目录，覆盖重试二次失败回滚、成功提交、正常删除及磁盘清理异常、总结缓存/失败保留/并发锁/分片覆盖/降级边界、模型参数兼容，以及 VLM 纠错判定、v3 提示词约束、官方单价表与成本核算（含分模态计价）、独立 holdout 样本自包含性（断言不读生产库）。
 
 ### 总结质量验收（生产库只读副本）
 
@@ -180,17 +180,18 @@ python -m venv .venv
 ```bash
 # 零费用自检，不需要 Key
 .venv\Scripts\python.exe tests\vlm_model_benchmark.py --offline
+.venv\Scripts\python.exe tests\vlm_model_benchmark.py --offline --samples tests\vlm_correction_holdout.json --models qwen3.8-omni-flash
 
 # 需通过环境变量提供 Key，切勿写进文件；会产生少量费用
 set QWEN_API_KEY=<你的Key>
 .venv\Scripts\python.exe tests\vlm_model_benchmark.py --phase quality --prompt-variant v2
-.venv\Scripts\python.exe tests\vlm_model_benchmark.py --phase quality --prompt-variant v3
-.venv\Scripts\python.exe tests\vlm_model_benchmark.py --phase latency --prompt-variant v3 --latency-models qwen3.8-omni-flash,qwen3-omni-flash,qwen3.5-ocr
+.venv\Scripts\python.exe tests\vlm_model_benchmark.py --phase quality --samples tests\vlm_correction_holdout.json --models qwen3.8-omni-flash --prompt-variant v2 --thinking off
+.venv\Scripts\python.exe tests\vlm_model_benchmark.py --phase latency --samples tests\vlm_correction_holdout.json --models qwen3.8-omni-flash --latency-models qwen3.8-omni-flash --latency-frames 50 --prompt-variant v3 --thinking off
 ```
 
-单价表 `tests/vlm_model_prices.json` 取自[阿里云百炼官方《模型调用价格》](https://help.aliyun.com/zh/model-studio/model-pricing)（2026-11-27 核验，中国内地公开原价），成本按 `usage` 实测 token 估算，**不是账单实测值**。API Key 只从 `QWEN_API_KEY` / `DASHSCOPE_API_KEY` 环境变量读取，不写入文件与报告。
+`tests/vlm_correction_holdout.json` 是**完全自包含**的独立验证集：13 条全新样本、13 张原实验未用过的帧、来自重新识别后的新转写，ASR 上下文内嵌，实验不读生产库。单价表 `tests/vlm_model_prices.json` 取自[阿里云百炼官方《模型调用价格》](https://help.aliyun.com/zh/model-studio/model-pricing)（2026-11-27 核验，中国内地公开原价），成本按 `usage` 实测 token 估算，**不是账单实测值**。API Key 只从 `QWEN_API_KEY` / `DASHSCOPE_API_KEY` 环境变量读取，不写入文件与报告。
 
-**当前状态（step37）**：成本门槛已补齐（0.0004–0.0045 元/帧，全部达标）；50 帧压测确认 `qwen3-omni-flash` P99 1.205s、`qwen3.5-ocr` 1.057s 达标，效果最好的 `qwen3.8-omni-flash` P99 7.77s 未达标。v2 提示词存在跨模型过拟合，v3 属同集调参。**仍不接入生产**，下一步补独立 holdout 样本与关闭思考链实验。
+**当前状态（step38）**：独立 holdout 证实 v3 属同集调参——step37 里唯一全达标的 `qwen3-omni-flash + v3` 准确率跌到 60%，该选型作废，**v3 弃用、回到 v2**。推荐组合 `qwen3.8-omni-flash + v2 + enable_thinking:false` 在独立样本上五项门槛全部达标（准确率 100%、误纠 0%、失败 0%、P99 3.576s、约 0.0013 元/帧）。技术门槛已具备，建议进入 P2 设计评审；**仍不接入生产**，P2 必须默认关闭、失败回退 RapidOCR、关闭后功能等价。
 
 ---
 
@@ -201,4 +202,4 @@ set QWEN_API_KEY=<你的Key>
 - 云 ASR 是批处理，实时逐段显示降级为"结果返回后一次性灌入"。
 - SSE 连接每 5 分钟重连一次（功能正常，只是日志有噪音）。
 - 早期测试可能留下少量无主 `summaries` 记录（`data/app.db` 内），不影响界面与功能；当前删除逻辑已覆盖该表。历史残留需单独确认后再清理。
-- VLM 画面纠错仍处于独立实验阶段（`tests/` 下），没有 `ocr_provider` 抽象层、没有接入主流程、没有设置开关；转写结果不会被自动改写。多模型验证显示成本不是障碍，卡点是模型保守性与思考模型的长尾延迟，详见 step37。
+- VLM 画面纠错仍处于独立实验阶段（`tests/` 下），没有 `ocr_provider` 抽象层、没有接入主流程、没有设置开关；转写结果不会被自动改写。多模型验证显示成本不是障碍，模型保守性差异靠选型解决，思考模型长尾延迟可用 `enable_thinking:false` 解决；仍未覆盖多题材视频、未测限流与失败回退，详见 step38。

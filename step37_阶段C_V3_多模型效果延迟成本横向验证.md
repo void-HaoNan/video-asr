@@ -180,3 +180,17 @@ set QWEN_API_KEY=<你的Key>
 ## 十一、回滚
 
 本轮**没有改动任何生产代码**（`app/`、`web/`、`data/` 零改动）。回滚只需删除新增的 `tests/vlm_model_prices.json`、`tests/vlm_model_benchmark.py`、`tests/test_vlm_model_benchmark.py`、对 `tests/vlm_correction_experiment.py` 的 v3 增量与本文；阶段 C 的其他成果不受影响。基线提交见 `git log`。
+
+---
+
+## 十二、后续更正（已由 step38 独立 holdout 验证）
+
+本文第七节把 `qwen3-omni-flash + v3` 列为「唯一五项门槛全过」，**该结论已被证伪**：
+
+- 在完全独立的新样本集上，该组合准确率从 83.33% 跌到 **60%**，跌破 80% 门槛，属于同集调参造成的假阳性。
+- v3 提示词应**弃用**，保留在脚本中仅作消融对照；默认回到最初的 v2。
+- `qwen3.8-omni-flash` 是唯一在原集/独立集、v2/v3 四种组合下都保持 100% 准确 / 0% 误纠的模型。
+- 其 P99 7.77s 的长尾已通过 `enable_thinking:false` 解决：50 帧 P99 降为 **3.576s**，五项门槛在独立样本上全部达标。
+- 推荐组合与完整证据见 `step38_阶段C_V3收尾_独立holdout与关闭思考链.md`。
+
+另需记录一个可复现性缺陷：本文的原样本集在实验时实时查生产库生成 ASR 上下文，随后用户重新识别使库内容改变，因此「原集」结果无法严格复现；step38 起所有新样本一律自包含。

@@ -10,10 +10,14 @@
 用法：
   set QWEN_API_KEY=...              # Windows；不要写进文件或命令行历史
   .venv\\Scripts\\python.exe tests\\vlm_model_benchmark.py --offline
-  .venv\\Scripts\\python.exe tests\\vlm_model_benchmark.py --phase quality
-  .venv\\Scripts\\python.exe tests\\vlm_model_benchmark.py --phase latency --latency-models qwen3-vl-plus,qwen3.5-ocr
+  .venv\\Scripts\\python.exe tests\\vlm_model_benchmark.py --phase quality --prompt-variant v2
+  .venv\\Scripts\\python.exe tests\\vlm_model_benchmark.py --phase quality --samples tests\\vlm_correction_holdout.json --thinking off
+  .venv\\Scripts\\python.exe tests\\vlm_model_benchmark.py --phase latency --samples tests\\vlm_correction_holdout.json --thinking off
   .venv\\Scripts\\python.exe tests\\vlm_model_benchmark.py --phase all
-报告：tmp/vlm_model_benchmark_<时间>.json
+报告：tmp/vlm_model_benchmark_<提示词>_<数据集>[_think-off]_<时间>.json
+
+--samples 指向 self_contained 数据集时，ASR 上下文取自样本内嵌字段，实验不读生产库。
+--thinking off 传 enable_thinking=false，用于消除思考模型的长尾延迟。
 """
 import argparse
 import base64
@@ -48,6 +52,59 @@ GATES = {
 def load_prices():
     with open(PRICES_PATH, "r", encoding="utf-8") as file:
         return json.load(file)
+
+
+def load_dataset(path):
+    """默认用 step36 的原始样本；--samples 可指向完全自包含的 holdout 集。"""
+    if not path:
+        return exp.load_samples()
+    with open(path, "r", encoding="utf-8") as file:
+        return json.load(file)
+
+
+def dataset_check(config):
+    """离线校验：帧存在、时间点容差、分组标注、自包含上下文与帧独立性。"""
+    frame_dir = os.path.join(ROOT, config["frame_dir"])
+    interval = config.get("frame_interval_seconds", 5.0)
+    tolerance = config.get("frame_tolerance_seconds", interval)
+    problems = []
+    for sample in config["samples"]:
+        path = os.path.join(frame_dir, sample["frame"])
+        if not os.path.isfile(path):
+            problems.append(f"{sample['id']}: 缺少帧 {sample['frame']}")
+            continue
+        frame_t = (int(sample["frame"][2:7]) - 1) * interval
+        if sample["group"] != "no_evidence" and abs(frame_t - sample["t"]) > tolerance:
+            problems.append(f"{sample['id']}: 帧时间点 {frame_t}s 与 ASR {sample['t']}s 偏差超过 {tolerance}s")
+        if sample["group"] == "no_evidence" and frame_t == round(sample["t"] / interval) * interval:
+            problems.append(f"{sample['id']}: 负对照不应使用目标时间点的帧")
+        if sample["group"] == "should_fix" and not sample.get("expected"):
+            problems.append(f"{sample['id']}: 应纠错样本缺少 expected")
+        if sample["group"] != "should_fix" and sample.get("expected"):
+            problems.append(f"{sample['id']}: 不应纠错样本不应有 expected")
+        if config.get("self_contained") and not sample.get("context"):
+            problems.append(f"{sample['id']}: 自包含数据集缺少内嵌 context")
+    if config.get("excluded_frames"):
+        used = set(config["excluded_frames"])
+        for sample in config["samples"]:
+            if sample["frame"] in used:
+                problems.append(f"{sample['id']}: 复用了原始样本帧 {sample['frame']}")
+    groups = {}
+    for sample in config["samples"]:
+        groups[sample["group"]] = groups.get(sample["group"], 0) + 1
+    return {"ok": not problems, "problems": problems, "groups": groups,
+            "total": len(config["samples"]),
+            "self_contained": bool(config.get("self_contained")),
+            "frame_tolerance_seconds": tolerance,
+            "distinct_frames": len({s["frame"] for s in config["samples"]})}
+
+
+def build_prompt(sample, config):
+    """自包含数据集直接用内嵌上下文，完全不读生产库。"""
+    if config.get("self_contained") and sample.get("context"):
+        return exp.USER_TEMPLATE.format(t=sample["t"], asr=sample["asr"],
+                                       context=sample["context"])
+    return exp.build_prompt(sample, config["video_id"])
 
 
 def cost_cny(usage, price):
@@ -85,7 +142,7 @@ def pct(values, q):
 # ---------------------------------------------------------------- 调用与样本
 
 def call_api(base, api_key, model, frame_path, system_prompt, user_text,
-             max_tokens=300, timeout=90):
+             max_tokens=300, timeout=90, extra_payload=None):
     with open(frame_path, "rb") as file:
         encoded = base64.b64encode(file.read()).decode("ascii")
     payload = {
@@ -100,6 +157,8 @@ def call_api(base, api_key, model, frame_path, system_prompt, user_text,
         "max_tokens": max_tokens,
         "temperature": 0,
     }
+    if extra_payload:
+        payload.update(extra_payload)
     request = urllib.request.Request(
         base + "/chat/completions",
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -135,13 +194,20 @@ def latency_probes(config, count):
         seen.add(name)
         t = (int(name[2:7]) - 1) * config["frame_interval_seconds"]
         picked.append((name, t))
+    # 自包含数据集：循环复用内嵌的 ASR + 上下文，不读生产库
+    if config.get("self_contained"):
+        pool = [(s["asr"], s.get("context", "")) for s in config["samples"]]
+        return [{"frame": name, "t": t,
+                 "text": exp.USER_TEMPLATE.format(t=t, asr=pool[i % len(pool)][0],
+                                                  context=pool[i % len(pool)][1])}
+                for i, (name, t) in enumerate(picked)]
     segments = load_segments(config["video_id"])
     # 每张帧用它自己时间点最近的 ASR 片段，保持输入规模与真实纠错请求一致
     probes = []
     for name, t in picked:
         nearest = min(segments, key=lambda row: abs(row[0] - t))[1] if segments else "（该时间点无转写）"
         sample = {"t": t, "asr": nearest}
-        probes.append({"frame": name, "t": t, "text": exp.build_prompt(sample, config["video_id"])})
+        probes.append({"frame": name, "t": t, "text": build_prompt(sample, config)})
     return probes
 
 
@@ -216,7 +282,7 @@ def model_gates(quality, latency):
 
 def offline_check(prices, config, models, latency_frames):
     problems = []
-    check = exp.check_frames(config)
+    check = dataset_check(config)
     if not check["ok"]:
         problems.extend(check["problems"])
     for model in models:
@@ -227,13 +293,13 @@ def offline_check(prices, config, models, latency_frames):
     if len(files) < latency_frames:
         problems.append(f"帧数 {len(files)} 少于延迟压测目标 {latency_frames}")
     return {"ok": not problems, "problems": problems, "models": models,
-            "sample_count": len(config["samples"]), "available_frames": len(files),
-            "latency_frames": latency_frames, "pricing_source": prices["_source"],
-            "pricing_verified_at": prices["_verified_at"],
+            "dataset_check": check, "sample_count": len(config["samples"]),
+            "available_frames": len(files), "latency_frames": latency_frames,
+            "pricing_source": prices["_source"], "pricing_verified_at": prices["_verified_at"],
             "network_calls": 0, "api_key_required": False}
 
 
-def run_quality(base, key, model, config, samples, price, system_prompt):
+def run_quality(base, key, model, config, samples, price, system_prompt, extra_payload=None):
     frame_dir = os.path.join(ROOT, config["frame_dir"])
     rows = []
     for sample in samples:
@@ -243,7 +309,8 @@ def run_quality(base, key, model, config, samples, price, system_prompt):
         try:
             raw, elapsed, usage = call_api(
                 base, key, model, os.path.join(frame_dir, sample["frame"]),
-                system_prompt, exp.build_prompt(sample, config["video_id"])
+                system_prompt, build_prompt(sample, config),
+                extra_payload=extra_payload
             )
             answer = exp.parse_answer(raw)
             row.update(raw=raw, elapsed=round(elapsed, 3), usage=usage,
@@ -257,7 +324,7 @@ def run_quality(base, key, model, config, samples, price, system_prompt):
     return rows
 
 
-def run_latency(base, key, model, config, probes, price, system_prompt):
+def run_latency(base, key, model, config, probes, price, system_prompt, extra_payload=None):
     frame_dir = os.path.join(ROOT, config["frame_dir"])
     rows = []
     for probe in probes:
@@ -266,7 +333,8 @@ def run_latency(base, key, model, config, probes, price, system_prompt):
         try:
             _, elapsed, usage = call_api(
                 base, key, model, os.path.join(frame_dir, probe["frame"]),
-                system_prompt, probe["text"], max_tokens=120
+                system_prompt, probe["text"], max_tokens=120,
+                extra_payload=extra_payload
             )
             row.update(elapsed=round(elapsed, 3), usage=usage, cost_cny=cost_cny(usage, price))
         except urllib.error.HTTPError as exc:
@@ -310,6 +378,11 @@ def main():
     parser.add_argument("--limit", type=int, default=0, help="质量实验每模型只跑前 N 条样本（调试用）")
     parser.add_argument("--prompt-variant", choices=("v2", "v3"), default="v2",
                         help="v3 收紧命令符号前缀、证据关联与不确定性边界；属同集调参，非泛化证明")
+    parser.add_argument("--samples", default="",
+                        help="样本集路径；默认 tests/vlm_correction_samples.json，可指定自包含 holdout 集")
+    parser.add_argument("--thinking", choices=("default", "off", "budget"), default="default",
+                        help="off 传 enable_thinking=false；budget 传 thinking_budget，用于测思考链长尾")
+    parser.add_argument("--thinking-budget", type=int, default=0, help="thinking=budget 时的 token 上限")
     parser.add_argument("--offline", action="store_true", help="只校验配置，不调用模型")
     parser.add_argument("--reanalyze", default="", help="用当前价格表重算已有报告成本，不调用模型")
     args = parser.parse_args()
@@ -319,7 +392,7 @@ def main():
         reanalyze(args.reanalyze, prices)
         return
 
-    config = exp.load_samples()
+    config = load_dataset(args.samples)
     models = [m.strip() for m in (args.models or ",".join(prices["default_models"])).split(",") if m.strip()]
     check = offline_check(prices, config, models, args.latency_frames)
     print(json.dumps({"offline_check": check}, ensure_ascii=False), flush=True)
@@ -334,14 +407,28 @@ def main():
         raise SystemExit("请通过环境变量 QWEN_API_KEY 提供密钥（勿写入文件）")
     base = os.environ.get("QWEN_API_BASE") or DEFAULT_BASE
     system_prompt = exp.PROMPT_VARIANTS[args.prompt_variant]
+    extra_payload = None
+    if args.thinking == "off":
+        extra_payload = {"enable_thinking": False}
+    elif args.thinking == "budget":
+        if args.thinking_budget <= 0:
+            raise SystemExit("thinking=budget 需要 --thinking-budget > 0")
+        extra_payload = {"enable_thinking": True, "thinking_budget": args.thinking_budget}
     samples = config["samples"][:args.limit] if args.limit else config["samples"]
     before = exp.production_digest()
+    dataset_tag = "holdout" if config.get("self_contained") else "base"
     report = {
         "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "video_id": config["video_id"], "api_base": base,
         "key_source": "environment_variable_only", "key_value_recorded": False,
         "prompt_variant": args.prompt_variant, "phase": args.phase,
         "system_prompt": system_prompt,
+        "samples_path": args.samples or "tests/vlm_correction_samples.json",
+        "dataset_tag": dataset_tag,
+        "self_contained": bool(config.get("self_contained")),
+        "asr_source": config.get("asr_source", "step36 原始样本所用生产转写"),
+        "thinking_mode": args.thinking, "thinking_budget": args.thinking_budget,
+        "extra_payload": extra_payload,
         "prices_snapshot": prices,
         "production_db_readonly": True, "production_before": before,
         "models": {},
@@ -350,7 +437,7 @@ def main():
     if args.phase in ("quality", "all"):
         for model in models:
             rows = run_quality(base, api_key, model, config, samples,
-                               prices["models"].get(model), system_prompt)
+                               prices["models"].get(model), system_prompt, extra_payload)
             summary = summarize_quality(rows, prices["models"].get(model))
             report["models"].setdefault(model, {})["quality"] = {"rows": rows, "summary": summary}
             print(json.dumps({"model": model, "phase": "quality",
@@ -380,7 +467,7 @@ def main():
                           "frames": len(probes)}, ensure_ascii=False), flush=True)
         for model in latency_models:
             rows = run_latency(base, api_key, model, config, probes,
-                               prices["models"].get(model), system_prompt)
+                               prices["models"].get(model), system_prompt, extra_payload)
             summary = summarize_latency(rows, prices["models"].get(model))
             report["models"].setdefault(model, {})["latency"] = {"rows": rows, "summary": summary}
             print(json.dumps({"model": model, "phase": "latency",
@@ -399,7 +486,9 @@ def main():
     report["production_after"] = after
     report["production_unchanged"] = before == after
     os.makedirs(os.path.join(ROOT, "tmp"), exist_ok=True)
+    thinking_tag = "" if args.thinking == "default" else "_think-" + args.thinking
     output = os.path.join(ROOT, "tmp", "vlm_model_benchmark_" + args.prompt_variant
+                          + "_" + dataset_tag + thinking_tag
                           + "_" + time.strftime("%Y%m%d_%H%M%S") + ".json")
     with open(output, "w", encoding="utf-8") as file:
         json.dump(report, file, ensure_ascii=False, indent=2)
