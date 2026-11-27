@@ -319,3 +319,13 @@ mark{background:var(--accent-weak);color:var(--accent-deep,var(--accent));border
   header h1{font-size:var(--fs-title)}
   .settings{left:var(--s4);right:var(--s4);width:auto}
 }
+
+/* 轻量提示条：不打断操作的短暂反馈（磁盘清理失败 / 重复提交复用等） */
+.toast{position:fixed;left:50%;bottom:28px;transform:translateX(-50%) translateY(12px);
+  max-width:min(560px,90vw);padding:10px 18px;border-radius:10px;z-index:9999;
+  background:var(--glass-solid);border:1px solid var(--line);box-shadow:0 8px 28px rgba(0,0,0,.18);
+  color:var(--text);font-size:var(--fs-small);line-height:1.5;text-align:center;
+  opacity:0;pointer-events:none;transition:opacity .2s,transform .2s}
+.toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+.toast.warn{border-color:var(--warn);background:var(--warn-bg);color:var(--warn)}
+.toast.ok{border-color:var(--ok);background:var(--ok-bg);color:var(--ok)}

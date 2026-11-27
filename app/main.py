@@ -235,22 +235,23 @@ def set_ocr(vid: str, req: ControlReq):
 
 
 def _safe_remove_workdir(vid):
-    """第3批-4：删任务时清理磁盘产物。双重校验防误删：
-    vid 必须是 12 位十六进制 id；目录必须位于项目 work/ 下。删除失败不影响主流程。
+    """删任务时清理磁盘产物（best-effort）。返回 (removed, error)。
+    双重校验防误删：vid 必须是 12 位十六进制；目录必须位于项目 work/ 下。
+    任何删除失败都只记原因返回，绝不抛出——磁盘清理失败不能阻断任务删除。
     """
     if not re.fullmatch(r"[0-9a-f]{12}", vid or ""):
-        return False
+        return False, "非法任务ID"
     work_root = os.path.realpath(os.path.join(BASE, "work"))
     target = os.path.realpath(os.path.join(work_root, vid))
     if os.path.commonpath([work_root, target]) != work_root or target == work_root:
-        return False
+        return False, "路径校验未通过"
     if not os.path.isdir(target):
-        return False
+        return False, ""
     try:
         shutil.rmtree(target)
-        return True
-    except OSError:
-        return False
+        return True, ""
+    except Exception as e:                       # 任何失败（权限/占用/安全软件/沙箱）都不阻断主流程
+        return False, f"{type(e).__name__}: {str(e)[:200]}"
 
 
 @app.delete("/api/videos/{vid}")
@@ -258,15 +259,17 @@ def remove(vid: str):
     v = db.get(vid)
     if not v:
         raise HTTPException(404, "任务不存在")
-    disk_removed = _safe_remove_workdir(vid)
+    # 先删数据库记录（用户可见的主流程，必达），再 best-effort 清磁盘
+    # 避免磁盘删除失败导致任务删不掉（step34 P1）
     with db.conn() as c:
         c.execute("DELETE FROM videos WHERE id=?", (vid,))
         for t in db.TASK_TABLES:
             c.execute(f"DELETE FROM {t} WHERE video_id=?", (vid,))
+    disk_removed, disk_error = _safe_remove_workdir(vid)
     events.publish(vid, {"type": "deleted"})
     events.clear(vid)
     control.forget(vid)
-    return {"ok": True, "disk_removed": disk_removed}
+    return {"ok": True, "disk_removed": disk_removed, "disk_error": disk_error}
 
 
 @app.get("/api/videos/{vid}/timeline")

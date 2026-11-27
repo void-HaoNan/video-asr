@@ -1,4 +1,14 @@
 const $ = s => document.querySelector(s);
+// 轻量提示条：短暂显示一条消息，不打断操作（P1 磁盘清理失败 / P5 重复提交复用）
+let toastTimer = null;
+function toast(msg, kind){
+  let el = $("#toast");
+  if(!el){ el=document.createElement("div"); el.id="toast"; el.className="toast"; document.body.appendChild(el); }
+  el.textContent = msg;
+  el.className = "toast show" + (kind ? " "+kind : "");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(()=>{ el.className = "toast"; }, 3200);
+}
 let current = null, data = null, tab = "asr", timer = null, summary = null;
 // 实时流状态：es=EventSource, lastIdx=已收最大段号, lastSeq=已收最大事件号
 let es = null, lastIdx = -1, lastSeq = 0, reconnectTimer = null, streamOn = false;
@@ -166,7 +176,9 @@ async function jobAction(act,id){
     }else if(act==='del'){
       if(!confirm(`确定删除任务「${name}」及其全部转写、画面文字与总结结果？此操作不可撤销。`)) return;
       const btn=job&&job.querySelector('[data-act="del"]'); if(btn) btn.disabled=true;
-      await api(`/api/videos/${id}`,{method:'DELETE'});
+      const delResult = await api(`/api/videos/${id}`,{method:'DELETE'});
+      // 任务已删成功；仅当磁盘产物清理失败时提示（P1：不能因磁盘失败就报整体失败）
+      if(delResult && delResult.disk_error) toast('任务已删除，但磁盘文件清理失败，可手动删除 work/'+id+' 目录','warn');
       if(current===id){ closeStream(); streamOn=false; current=null; data=null;
         $("#player").removeAttribute('src'); $("#stageText").textContent='任务已删除';
         $("#pane").innerHTML='<div class="empty">任务已删除</div>';
