@@ -76,6 +76,18 @@ class VlmJudgeTest(unittest.TestCase):
         self.assertTrue(summary["gates"]["p99_latency_le_5s"])
         self.assertTrue(summary["all_measured_gates_pass"])
 
+    def test_v3_prompt_tightens_prefix_evidence_and_uncertainty(self):
+        # v3 是为修掉跨模型误纠补的边界约束，必须保持这些硬规则不被后续改动稀释。
+        prompt = exp.PROMPT_VARIANTS["v3"]
+        self.assertIn("/compact", prompt)
+        self.assertIn("evidence 必须与 original", prompt)
+        self.assertIn("证据不够清晰", prompt)
+        self.assertIn("should_change=false，corrections=[]", prompt)
+        self.assertNotIn("无实质影响的大小写差异", prompt)
+        self.assertNotEqual(exp.PROMPT_VARIANTS["v2"], prompt)
+        # format 后 JSON 模板必须是合法的单层花括号，不能被 .format 吃掉
+        self.assertIn('{"should_change": true 或 false', prompt)
+
 
 if __name__ == "__main__":
     unittest.main()

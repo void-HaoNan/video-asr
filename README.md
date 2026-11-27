@@ -136,7 +136,7 @@ python -m venv .venv
 
 - 代码在 `app/`（后端）和 `web/`（前端：`index.html` + `app.css` + `app.js`，原生加载、无构建）。
 - `archive/` 是废弃脚本归档，不用管。
-- `step*.md` 是历次改造的决策档案（不是使用文档，按时间编号）。**做决策前先读最新的 `step36_阶段C_VLM画面纠错小样本实验报告.md`**。
+- `step*.md` 是历次改造的决策档案（不是使用文档，按时间编号）。**做决策前先读最新的 `step37_阶段C_V3_多模型效果延迟成本横向验证.md`**。
 - 服务只绑定 `127.0.0.1`，不要改成 `0.0.0.0`（没有鉴权，暴露到局域网有风险）。
 - 每次改代码前先确认服务已停；改完重启服务才生效（前端静态文件例外，刷新浏览器即可）。
 
@@ -146,7 +146,7 @@ python -m venv .venv
 .venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-23 项测试统一使用隔离的临时 SQLite 和临时 `work/` 目录，覆盖重试二次失败回滚、成功提交、正常删除及磁盘清理异常、总结缓存/失败保留/并发锁/分片覆盖/降级边界、模型参数兼容，以及 VLM 纠错判定逻辑与样本自检。
+33 项测试统一使用隔离的临时 SQLite 和临时 `work/` 目录，覆盖重试二次失败回滚、成功提交、正常删除及磁盘清理异常、总结缓存/失败保留/并发锁/分片覆盖/降级边界、模型参数兼容，以及 VLM 纠错判定、v3 提示词约束、官方单价表与成本核算（含分模态计价）。
 
 ### 总结质量验收（生产库只读副本）
 
@@ -173,7 +173,24 @@ python -m venv .venv
 .venv\Scripts\python.exe tests\vlm_correction_experiment.py --reanalyze <报告路径>
 ```
 
-样本与人工标注基线在 `tests/vlm_correction_samples.json`，实验结论与门槛判定见 step36。**当前状态：方向验证通过，但延迟未达标、成本未校准，暂不接入生产。**
+样本与人工标注基线在 `tests/vlm_correction_samples.json`，首轮结论见 step36。
+
+### 多模型效果 / 延迟 / 成本对比（V-3）
+
+```bash
+# 零费用自检，不需要 Key
+.venv\Scripts\python.exe tests\vlm_model_benchmark.py --offline
+
+# 需通过环境变量提供 Key，切勿写进文件；会产生少量费用
+set QWEN_API_KEY=<你的Key>
+.venv\Scripts\python.exe tests\vlm_model_benchmark.py --phase quality --prompt-variant v2
+.venv\Scripts\python.exe tests\vlm_model_benchmark.py --phase quality --prompt-variant v3
+.venv\Scripts\python.exe tests\vlm_model_benchmark.py --phase latency --prompt-variant v3 --latency-models qwen3.8-omni-flash,qwen3-omni-flash,qwen3.5-ocr
+```
+
+单价表 `tests/vlm_model_prices.json` 取自[阿里云百炼官方《模型调用价格》](https://help.aliyun.com/zh/model-studio/model-pricing)（2026-11-27 核验，中国内地公开原价），成本按 `usage` 实测 token 估算，**不是账单实测值**。API Key 只从 `QWEN_API_KEY` / `DASHSCOPE_API_KEY` 环境变量读取，不写入文件与报告。
+
+**当前状态（step37）**：成本门槛已补齐（0.0004–0.0045 元/帧，全部达标）；50 帧压测确认 `qwen3-omni-flash` P99 1.205s、`qwen3.5-ocr` 1.057s 达标，效果最好的 `qwen3.8-omni-flash` P99 7.77s 未达标。v2 提示词存在跨模型过拟合，v3 属同集调参。**仍不接入生产**，下一步补独立 holdout 样本与关闭思考链实验。
 
 ---
 
@@ -184,4 +201,4 @@ python -m venv .venv
 - 云 ASR 是批处理，实时逐段显示降级为"结果返回后一次性灌入"。
 - SSE 连接每 5 分钟重连一次（功能正常，只是日志有噪音）。
 - 早期测试可能留下少量无主 `summaries` 记录（`data/app.db` 内），不影响界面与功能；当前删除逻辑已覆盖该表。历史残留需单独确认后再清理。
-- VLM 画面纠错仍处于独立实验阶段（`tests/` 下），没有 `ocr_provider` 抽象层、没有接入主流程、没有设置开关；转写结果不会被自动改写。
+- VLM 画面纠错仍处于独立实验阶段（`tests/` 下），没有 `ocr_provider` 抽象层、没有接入主流程、没有设置开关；转写结果不会被自动改写。多模型验证显示成本不是障碍，卡点是模型保守性与思考模型的长尾延迟，详见 step37。

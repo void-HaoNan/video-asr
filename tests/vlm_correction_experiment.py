@@ -38,17 +38,31 @@ _BASE_RULES = """你是视频转写专名校对助手。你会收到一张视频
 4. evidence 必须逐字摘抄画面里可见的文字，不能编造、不能改写。
 5. 只输出严格 JSON，不要解释、不要 markdown 代码块：
 {{"should_change": true 或 false, "corrections": [{{"original": "ASR里的错误写法", "suggested": "画面里的正确写法", "evidence": "画面中可见的原文字"}}], "confidence": 0-100}}
-"""
+{extra}"""
+
+# v3 是在看过 v2 的跨模型误纠后补的边界约束。注意：这属于「同一批 13 条样本内调参」，
+# 只能证明这类误纠可被提示词修掉，不能当作泛化能力证明；需要独立 holdout 样本再验证。
+_V3_EXTRA = """6. 命令或路径的符号前缀（如 `/`、`$`、`./`）、标点、空格不属于专名写法差异，一律不改：画面写 `/compact` 而 ASR 写 `compact` 时保持原文。
+7. evidence 必须与 original、suggested 指向同一个专名；画面里出现的其他无关文字（哪怕在同一页）不能作为改动依据。
+8. suggested 必须确实是画面里那个专名的写法；不得把中文口播词改成英文，不得把整个短语替换成画面里的其他内容，也不得给出与 original 完全相同的建议。
+9. 证据不够清晰、或你不确定是否为同一个专名时，一律 should_change=false，corrections=[]。"""
 
 # v1 是首轮基线：把大小写差异一律判为「无实质影响」，事后发现会系统性压制
 # AGENTS.md / Sub-agent 这类专名纠错，因此保留为消融对照，不作为默认。
 PROMPT_VARIANTS = {
-    "v1": _BASE_RULES.format(rule2="口播口语化表达、省略命令符号前缀、同义词、无实质影响的大小写差异，都不算错误，不要改。"),
+    "v1": _BASE_RULES.format(
+        rule2="口播口语化表达、省略命令符号前缀、同义词、无实质影响的大小写差异，都不算错误，不要改。",
+        extra=""),
     "v2": _BASE_RULES.format(
         rule2="口播口语化表达、省略命令符号前缀、同义词不算错误，不要改；"
               "但文件名、产品名、技术术语的大小写和连字符若与画面文字不一致，属于需要纠正的写法差异"
-              "（例如画面写 AGENTS.md 而 ASR 写 agents.md，应以画面为准）。"
-    ),
+              "（例如画面写 AGENTS.md 而 ASR 写 agents.md，应以画面为准）。",
+        extra=""),
+    "v3": _BASE_RULES.format(
+        rule2="口播口语化表达、省略命令符号前缀、同义词不算错误，不要改；"
+              "但文件名、产品名、技术术语的大小写和连字符若与画面文字不一致，属于需要纠正的写法差异"
+              "（例如画面写 AGENTS.md 而 ASR 写 agents.md，应以画面为准）。",
+        extra=_V3_EXTRA),
 }
 
 USER_TEMPLATE = """【目标 ASR 片段（时间点 {t:.1f}s）】
