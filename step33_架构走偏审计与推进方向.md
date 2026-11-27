@@ -206,6 +206,24 @@
 
 ---
 
+## 九、第 1 批执行记录
+
+### 第 1 批-1：修 H1 重试清空（commit 1f2287d）✅ 已完成
+
+- **根因**：`continue` 接口直接 submit 无备份；pipeline 的 `clear_results` 无条件清空旧段落；二次失败就净丢失。worker 已有 commit/rollback 机制，只是 continue 没建立 staging。
+- **改动**：`continue` 接口在 submit 前先 `backup_results`（interrupted 与 awaiting_confirm 两个分支都加）；前端"可从断点继续"改为实话"将重新处理该视频；已生成的内容会先保留，失败时自动恢复"。
+- **验收（全部实测通过）**：
+  - 隔离库：10 段旧转写 + OCR + 总结 → 备份 → 写入 3 段新数据 + 二次失败 → rollback → 10 段旧数据完整恢复
+  - 边界：awaiting_confirm 无结果时备份返回 False 且无 staging（无害）；重试成功时 commit 保留新结果
+  - 端到端：interrupted 任务点重试 → 备份立即建立（1 条）→ 重试完成 → 备份自动清理（0 条）
+  - 语法、生产数据（用户任务完整）
+- **回滚**：`git checkout 1f2287d^ -- app/main.py web/index.html`
+
+### 下一步
+第 1 批-2：修 H2（总结失败原因不落库）——在 `save_summary` 的 cols 加 `error`，失败时不清空成功总结。
+
+---
+
 ## 八、方向确认（需要你拍板）
 
 1. **同意不做大重构、不拆服务、不上构建工具吗？**
