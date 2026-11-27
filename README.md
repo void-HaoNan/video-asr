@@ -136,7 +136,7 @@ python -m venv .venv
 
 - 代码在 `app/`（后端）和 `web/`（前端：`index.html` + `app.css` + `app.js`，原生加载、无构建）。
 - `archive/` 是废弃脚本归档，不用管。
-- `step*.md` 是历次改造的决策档案（不是使用文档，按时间编号）。**做决策前先读最新的 `step39_阶段C_P2设计评审_VLM纠错最小接入方案.md`**（技术结论看 step38）。
+- `step*.md` 是历次改造的决策档案（不是使用文档，按时间编号）。**做决策前先读最新的 `step40_阶段C方案再评估_双路径与互补纠错.md`**；P2 实施细节看 step39（已被 step40 修订），技术基线看 step38。
 - 服务只绑定 `127.0.0.1`，不要改成 `0.0.0.0`（没有鉴权，暴露到局域网有风险）。
 - 每次改代码前先确认服务已停；改完重启服务才生效（前端静态文件例外，刷新浏览器即可）。
 
@@ -146,7 +146,7 @@ python -m venv .venv
 .venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-40 项测试统一使用隔离的临时 SQLite 和临时 `work/` 目录，覆盖重试二次失败回滚、成功提交、正常删除及磁盘清理异常、总结缓存/失败保留/并发锁/分片覆盖/降级边界、模型参数兼容，以及 VLM 纠错判定、v3 提示词约束、官方单价表与成本核算（含分模态计价）、独立 holdout 样本自包含性（断言不读生产库）。
+45 项测试统一使用隔离的临时 SQLite 和临时 `work/` 目录，覆盖重试二次失败回滚、成功提交、正常删除及磁盘清理异常、总结缓存/失败保留/并发锁/分片覆盖/降级边界、模型参数兼容，以及 VLM 纠错判定、v3 提示词约束、官方单价表与成本核算（含分模态计价）、独立 holdout 样本自包含性（断言不读生产库）、云端 OCR 评估的严格判定回归。
 
 ### 总结质量验收（生产库只读副本）
 
@@ -191,7 +191,18 @@ set QWEN_API_KEY=<你的Key>
 
 `tests/vlm_correction_holdout.json` 是**完全自包含**的独立验证集：13 条全新样本、13 张原实验未用过的帧、来自重新识别后的新转写，ASR 上下文内嵌，实验不读生产库。单价表 `tests/vlm_model_prices.json` 取自[阿里云百炼官方《模型调用价格》](https://help.aliyun.com/zh/model-studio/model-pricing)（2026-11-27 核验，中国内地公开原价），成本按 `usage` 实测 token 估算，**不是账单实测值**。API Key 只从 `QWEN_API_KEY` / `DASHSCOPE_API_KEY` 环境变量读取，不写入文件与报告。
 
-**当前状态（step38）**：独立 holdout 证实 v3 属同集调参——step37 里唯一全达标的 `qwen3-omni-flash + v3` 准确率跌到 60%，该选型作废，**v3 弃用、回到 v2**。推荐组合 `qwen3.8-omni-flash + v2 + enable_thinking:false` 在独立样本上五项门槛全部达标（准确率 100%、误纠 0%、失败 0%、P99 3.576s、约 0.0013 元/帧）。技术门槛已具备；**P2 最小接入方案与 12 条验收清单见 step39，待确认后按 5 批实施，当前仍未接入生产**。P2 必须默认关闭、只展示建议不改写转写、失败回退 RapidOCR、关闭后功能等价。
+**当前状态（step38）**：独立 holdout 证实 v3 属同集调参——step37 里唯一全达标的 `qwen3-omni-flash + v3` 准确率跌到 60%，该选型作废，**v3 弃用、回到 v2**。推荐组合 `qwen3.8-omni-flash + v2 + enable_thinking:false` 在独立样本上五项门槛全部达标（准确率 100%、误纠 0%、失败 0%、P99 3.576s、约 0.0013 元/帧）。技术门槛已具备；**P2 方案以 step39 + step40 修订为准（本地/云端双路径），待确认后按修订后的分批实施，当前仍未接入生产**。P2 必须默认关闭、只展示建议不改写转写、云端失败回退本地 RapidOCR、关闭后功能等价。
+
+### 云端 OCR 与互补纠错评估（独立脚本，未接入流水线）
+
+```bash
+.venv\Scripts\python.exe tests\cloud_ocr_benchmark.py --offline       # 零费用
+set QWEN_API_KEY=<你的Key>
+.venv\Scripts\python.exe tests\cloud_ocr_benchmark.py --phase all      # 少量费用
+.venv\Scripts\python.exe tests\cloud_ocr_benchmark.py --reanalyze <报告路径>
+```
+
+实测结论：`qwen3.5-ocr` 27/27 关键专名命中、P50 0.951s、约 0.00065 元/帧，优于本地 RapidOCR；`qwen-vl-ocr` 只返回坐标框、0/11 帧产出文字，不可用作文字识别。ASR+OCR 文本互补纠错准确率 80%、**误纠率 12.5% 未达标**，因此不默认改写转写、不默认喂给总结。详见 step40。
 
 ---
 
