@@ -174,3 +174,11 @@ set QWEN_API_KEY=<你的Key>
 ## 十、回滚
 
 本轮**没有改动任何生产代码**。回滚只需删除 `tests/vlm_correction_holdout.json`、`tests/test_vlm_holdout.py` 与本文，并撤掉 `tests/vlm_model_benchmark.py` 的 `--samples` / `--thinking` / 自包含增量；`app/`、`web/`、`data/` 均不受影响。
+
+---
+
+## 十一、后续方向修正（step41）
+
+本文第八节建议「进入 P2 设计评审、做纠错建议旁路」，该方向已被用户纠正：**核心目标只是更好地总结视频内容**，`qwen3.8-omni-flash + v2 + enable_thinking:false` 这组验证结果不应被用在「纠错建议层」，而应直接用于**生成画面理解、喂给总结**。step41 的 A/B 实测显示：把它作为唯一画面通道时，总结覆盖率 0.667，高于 OCR 通道 0.600 与仅 ASR 0.533。
+
+本文的**实验数据继续有效**（独立 holdout、v3 过拟合证伪、关闭思考链的延迟改善），但 P2 落地方式以 `step41_最终方向_总结质量优先的单通道决策.md` 为准。
