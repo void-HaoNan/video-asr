@@ -38,7 +38,7 @@ function entityChip(e, cls){
          `<span class="k">${label(type)}</span>${esc(e.name||e.value||'')}`+
          `<span class="escore">${e.score||''}</span></span>`;
 }
-const api = async (p,o) => { const r=await fetch(p,o); if(!r.ok) throw new Error((await r.text()).slice(0,200)); return r.json(); };
+const api = async (p,o) => { const r=await fetch(p,o); if(!r.ok){ const msg=(await r.text()).slice(0,200); const er=new Error(msg); er.status=r.status; throw er; } return r.json(); };
 const seek = t => { const p=$("#player"); if(!p.src)return; p.currentTime=Math.max(0,t); p.play().catch(()=>{}); };
 
 /* ---- 主题 ---- */
@@ -387,9 +387,20 @@ function showSummaryPending(){
   $("#sumModel").textContent='生成中…';
   $("#sumBody").innerHTML='<div class="empty">视频分析完成，AI 正在生成总结…<br>（通常 10–40 秒，完成后自动显示）</div>';
 }
+// step34 P2：错误文案拆分——主消息友好显示，技术详情折叠，不让英文 JSON 糊满界面
+function errDetail(msg){
+  const m=String(msg||'');
+  const i=m.indexOf('｜详情：');
+  return i<0 ? {main:m||'未知错误', detail:''}
+             : {main:m.slice(0,i), detail:m.slice(i+4)};
+}
+function errHtml(msg){
+  const {main,detail}=errDetail(msg);
+  return `<div>${esc(main)}</div>`+(detail?`<details class="err-detail"><summary>查看详情</summary><pre>${esc(detail)}</pre></details>`:'');
+}
 function showSummaryError(msg){
   $("#sumModel").textContent='生成失败';
-  $("#sumBody").innerHTML=`<div class="empty">AI 总结生成失败：${esc(msg||'未知错误')}<br>可点击右上角「重新生成」重试</div>`;
+  $("#sumBody").innerHTML=`<div class="empty">${errHtml(msg)}<br>可点击右上角「重新生成」重试</div>`;
 }
 function watchSummary(id){
   clearInterval(summaryTimer);
@@ -490,7 +501,7 @@ function renderSummary(){
   $("#sumModel").textContent=(s.model||"大模型")+" · AI 生成";
   let html='<div class="sum-body">';
   // 第1批-2：上次生成失败但保留了旧总结时，给出提示（不阻断查看旧结果）
-  if(s.error && s.overview) html+=`<div class="sum-note" style="color:var(--warn)">上次生成失败：${esc(s.error)}（下方为之前成功的结果）</div>`;
+  if(s.error && s.overview) html+=`<div class="sum-note" style="color:var(--warn)">上次生成失败：${errHtml(s.error)}（下方为之前成功的结果）</div>`;
   if(s.overview) html+=`<div class="sum-sec"><h4>全文概要</h4><div class="sum-overview">${esc(s.overview)}</div></div>`;
   if(s.highlights?.length) html+=`<div class="sum-sec"><h4>要点速览</h4>${s.highlights.map(h=>{
     const o=typeof h==='string'?{text:h,t:0,score:0}:h;
@@ -526,7 +537,15 @@ refreshBtn.onclick=async()=>{
   refreshBtn.disabled=true; refreshBtn.innerHTML='生成中…';
   $("#sumBody").innerHTML='<div class="empty">大模型正在分析，请稍候…<br>（通常 10–40 秒）</div>';
   try{ const s=await api(`/api/videos/${current}/summarize`,{method:"POST"}); summary=s; renderSummary(); }
-  catch(e){ $("#sumBody").innerHTML=`<div class="empty">生成失败：${esc(e.message)}</div>`; }
+  catch(e){
+    // step34 P4：409=正在生成中（正常并发保护），不当成失败吓唬用户
+    if(e.status===409 || /正在生成中/.test(e.message||'')){
+      $("#sumBody").innerHTML='<div class="empty">总结正在生成中，请稍候…<br>完成后会自动显示，无需重复点击</div>';
+      watchSummary(current);
+    }else{
+      $("#sumBody").innerHTML=`<div class="empty">${errHtml(e.message)}</div>`;
+    }
+  }
   finally{ refreshBtn.disabled=false; refreshBtn.innerHTML=refreshHTML; }
 };
 

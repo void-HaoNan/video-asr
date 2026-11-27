@@ -551,7 +551,10 @@ def summarize(vid: str):
     try:
         return llm_summary.summarize(vid)
     except Exception as e:
-        raise HTTPException(500, str(e)[:400])
+        msg = llm_summary.friendly_error(e)
+        # 手动生成失败也落库（与自动总结一致），刷新后仍能看到失败原因（step34 P2）
+        db.save_summary(vid, {"status": "failed", "error": msg, "model": "", "provider": ""})
+        raise HTTPException(500, msg)
     finally:
         lock.release()
 

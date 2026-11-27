@@ -329,3 +329,9 @@ mark{background:var(--accent-weak);color:var(--accent-deep,var(--accent));border
 .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
 .toast.warn{border-color:var(--warn);background:var(--warn-bg);color:var(--warn)}
 .toast.ok{border-color:var(--ok);background:var(--ok-bg);color:var(--ok)}
+
+/* 错误信息折叠详情：主消息友好、技术细节按需展开 */
+.err-detail{margin-top:var(--s2);font-size:var(--fs-aux);text-align:left}
+.err-detail summary{cursor:pointer;color:var(--text-3);user-select:none}
+.err-detail pre{margin:var(--s2) 0 0;padding:var(--s2);white-space:pre-wrap;word-break:break-all;
+  max-height:120px;overflow:auto;background:var(--bg-soft,transparent);border-radius:6px;color:var(--text-3)}

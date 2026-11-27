@@ -55,6 +55,25 @@ class SummarizeError(Exception):
     pass
 
 
+# step34 P2：把大模型原始错误映射成用户看得懂的中文。
+# 常见错误识别原因并给操作建议；未知错误给统一友好文案 + 可折叠详情。
+def friendly_error(raw):
+    s = str(raw or "")
+    low = s.lower()
+    if any(k in low for k in ("insufficient_balance", "insufficient balance", "余额不足", "insufficient_quota")):
+        return "API 余额不足，请充值或更换 Key 后重试｜详情：" + s[:300]
+    if any(k in low for k in ("invalid_api_key", "invalid api key", "authentication", "unauthorized",
+                              "incorrect api key", "401")):
+        return "API Key 无效或已过期，请在设置中检查｜详情：" + s[:300]
+    if any(k in low for k in ("rate_limit", "rate limit", "too many requests", "429")):
+        return "调用过于频繁，请稍后再试｜详情：" + s[:300]
+    if any(k in low for k in ("timeout", "timed out", "超时")):
+        return "请求超时，请稍后重试｜详情：" + s[:300]
+    if "未配置 API Key" in s:
+        return s
+    return "生成失败，请检查 API 配置或稍后重试｜详情：" + s[:300]
+
+
 SYSTEM_PROMPT = """你是一位严谨的视频内容分析师。你会收到视频标题、标签、转写全文、画面文字、规则抽取的候选实体，以及可选的联网检索资料。请生成一份结构化中文纪要。
 
 铁律：
@@ -497,7 +516,7 @@ def summarize_async(vid):
     try:
         return summarize(vid)
     except Exception as e:
-        db.save_summary(vid, {"status": "failed", "error": str(e)[:400], "model": "", "provider": ""})
+        db.save_summary(vid, {"status": "failed", "error": friendly_error(e), "model": "", "provider": ""})
         return None
     finally:
         lock.release()
