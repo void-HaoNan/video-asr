@@ -237,3 +237,18 @@ step31 的表格里"步骤 3/4/5 插入"与"6（原3）T2 已并入步骤 5"并�
   - 前端：选中任务 73 段 → 搜索返回 8 行、8 处高亮、状态正确；点击跳转无错；清空恢复 73 段；0 JS 错误
   - XSS：恶意查询词 `<img src=x onerror=alert(1)>` 转义后高亮，无裸标签
 - **回滚**：`git checkout 0a51ac2^ -- web/index.html`
+
+### 补充修复：搜索隔离 + 实体分类统一（commit 92d2653）✅ 已完成
+
+- **问题根因**：
+  1. 搜索：步骤7b 的 `/api/search` 返回 ASR+OCR 混合，前端不传当前 tab，导致选「转写」仍混入画面文字/无法搜实体。
+  2. 实体分类：两个面板数据源完全不同——中间「实体」= `entities` 表（规则抽取 `{link,term,method}`，无 company）；右侧「关键实体」= `summaries.entities`（LLM 五类 `{person,company,ai,term,tool}`）。实证 `DeepSeek` 规则侧判 term、LLM 侧判 company。
+- **改动**：
+  - 后端 `/api/search` 加 `src` 参数（asr/ocr/ent/all）严格隔离；`src=ent` 搜 LLM 实体（与面板同源）
+  - `db.get_timeline` 新增 `llm_entities` 字段（读 summaries.entities）
+  - 前端：搜索按当前 tab 传 src；中间「实体」tab 改用 `llm_entities` + 公共 `entityChip()` 渲染；抽 `ENTITY_TYPES`/`ENTITY_LABELS` 全站统一五类词表；右侧「关键实体」也用公共渲染；实体计数改为 LLM 实体数；总结生成后同步刷新中间面板
+- **验收（全部实测通过）**：
+  - 搜索隔离：src=asr→2条全asr、src=ocr→13条全ocr、src=ent→1条`[company] DeepSeek`、src=all→15条asr+ocr
+  - 实体一致性：右侧公司chip 1 个 = 中间面板公司chip 1 个；中间类型 class 仅 `ent-company`/`ent-term`（与右侧同套）；旧规则类型 link/method 数量 0
+  - Playwright：转写tab搜索只出asr、画面tab只出ocr、实体tab只出ent，0 JS 错误
+- **回滚**：`git checkout 92d2653^ -- app/db.py app/main.py web/index.html`
