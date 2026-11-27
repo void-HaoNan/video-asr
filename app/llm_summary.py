@@ -11,10 +11,24 @@
 import json
 import os
 import re
+import threading
 import urllib.request
 
 import db
 import websearch
+
+# 步骤7：总结并发锁——同一视频同时只允许一次总结（手动+自动共用），防重复扣费
+_summary_locks = {}
+_summary_locks_guard = threading.Lock()
+
+
+def summary_lock(vid):
+    with _summary_locks_guard:
+        lock = _summary_locks.get(vid)
+        if lock is None:
+            lock = threading.Lock()
+            _summary_locks[vid] = lock
+        return lock
 
 MIN_ENTITY_SCORE = 50
 MIN_HIGHLIGHT_SCORE = 45
@@ -474,9 +488,16 @@ def summarize(vid, save=True):
 
 
 def summarize_async(vid):
-    """供流水线调用：失败只记录，不抛异常阻断任务完成。"""
+    """供流水线调用：失败只记录，不抛异常阻断任务完成。
+    步骤7：若手动总结正在进行（拿到锁失败），跳过自动总结，避免重复扣费。
+    """
+    lock = summary_lock(vid)
+    if not lock.acquire(blocking=False):
+        return None
     try:
         return summarize(vid)
     except Exception as e:
         db.save_summary(vid, {"status": "failed", "error": str(e)[:400], "model": "", "provider": ""})
         return None
+    finally:
+        lock.release()

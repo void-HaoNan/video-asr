@@ -474,7 +474,11 @@ const STATUS = {pending:"排队", downloading:"下载中", processing:"处理中
 const ACTIVE = ["pending","downloading","processing"];
 const fmt = t => { t = Math.max(0,t|0); const h=(t/3600)|0,m=((t%3600)/60)|0,s=t%60;
   return h?`${h}:${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}`:`${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}`; };
-const esc = s => (s||"").replace(/[<>&]/g,c=>({'<':'&lt;','>':'&gt;','&':'&amp;'}[c]));
+// 步骤7：补引号转义——esc 也被用在双引号属性里（title/href/aria-label），
+// 不转义引号会导致属性注入。补上 " 和 ' 的实体编码。
+const esc = s => (s||"").replace(/[<>&"']/g,c=>({'<':'&lt;','>':'&gt;','&':'&amp;','"':'&quot;',"'":'&#39;'}[c]));
+// URL 白名单：只允许 http/https（及相对路径），拦截 javascript:/data:/vbscript: 等伪协议
+const safeUrl = u => { const s=String(u||'').trim(); return /^(https?:\/\/|\/|#)/i.test(s)?s:''; };
 const label = t => ({link:"链接",term:"术语",method:"方法",person:"人物",company:"公司",ai:"AI",tool:"工具"}[t]||t);
 const api = async (p,o) => { const r=await fetch(p,o); if(!r.ok) throw new Error((await r.text()).slice(0,200)); return r.json(); };
 const seek = t => { const p=$("#player"); if(!p.src)return; p.currentTime=Math.max(0,t); p.play().catch(()=>{}); };
@@ -928,7 +932,7 @@ function renderSummary(){
   if(s.takeaways?.length) html+=`<div class="sum-sec"><h4>结论与行动项</h4>${s.takeaways.map(t=>
     `<div class="takeaway">${esc(t)}</div>`).join("")}</div>`;
   if(s.sources?.length) html+=`<div class="sum-sec"><h4>联网参考来源</h4>${s.sources.map(src=>
-    `<a class="src-link" href="${esc(src.url)}" target="_blank" rel="noopener">↗ ${esc(src.title||src.url)}</a>`).join("")}</div>`;
+    `<a class="src-link" href="${esc(safeUrl(src.url))}" target="_blank" rel="noopener">↗ ${esc(src.title||src.url)}</a>`).join("")}</div>`;
   const sc=s.scoring||{};
   html+=`<div class="sum-note">重要度 0–100（实体≥${sc.min_entity||50}、要点≥${sc.min_highlight||45}）：≥85 核心 · 70–84 重点 · 50–69 提及；未通过原文验证的结果已隐藏。</div>`;
   if(sc.layered) html+=`<div class="sum-note">已对全部 ${sc.segments_total||0} 段做分层总结（覆盖开头/中间/结尾）${sc.degraded?'；部分分段分析失败，已自动降级为均匀采样':'；耗时与调用次数高于短视频'}。</div>`;

@@ -462,14 +462,23 @@ def summarize(vid: str):
         raise HTTPException(404, "任务不存在")
     if v["status"] != "done":
         raise HTTPException(400, "任务尚未完成，无法总结")
-    # 已成功且有内容时，直接返回缓存
+    # 已成功且有内容时，直接返回缓存；但转写段数变化则缓存失效（防旧总结配新转写）
     s = db.get_summary(vid)
     if s and s.get("status") == "done" and s.get("overview"):
-        return s
+        cached_n = (s.get("scoring") or {}).get("segments_total")
+        cur_n = len(db.get_timeline(vid)["segments"])
+        if cached_n is None or cached_n == cur_n:
+            return s
+    # 并发保护：同一 vid 正在生成时不再发起第二次 LLM 调用
+    lock = llm_summary.summary_lock(vid)
+    if not lock.acquire(blocking=False):
+        raise HTTPException(409, "该视频的总结正在生成中，请稍候刷新")
     try:
         return llm_summary.summarize(vid)
     except Exception as e:
         raise HTTPException(500, str(e)[:400])
+    finally:
+        lock.release()
 
 
 @app.delete("/api/videos/{vid}/summary")
