@@ -170,3 +170,28 @@
 **回归验证**：JS/Python 语法通过；Playwright 验证播放器就绪判断、重复提交 toast、无效输入提示、错误折叠展示，全程 0 JS 错误、无 `/stream` 404。服务 HTTP 200，生产数据完整。
 
 **回滚**：`git checkout 0afeb66 -- app/main.py app/llm_summary.py web/`（回到报告提交前状态）。
+
+---
+
+## 六、可靠性回归与 M7 连接关闭（2026-11-27 17:10）
+
+### 交付
+
+- 新增 `tests/test_reliability.py`，使用临时 SQLite 与临时 `work/`，不读写生产任务。
+- 通过一次性内存队列驱动真实 `worker._loop`，覆盖完整提交与终态处理：
+  1. 中断任务重试后二次失败：旧 ASR / OCR / 实体 / 总结逐字段恢复，备份无残留。
+  2. 重试成功：只保留新结果，无重复段，备份自动清理。
+  3. 正常删除：数据库、备份和任务目录全部清理。
+  4. 处理中删除且磁盘抛出异常：接口仍成功，数据库清理，worker 取消后不回写，磁盘失败如实返回。
+- 同步更新 README 的测试入口，以及前端拆分、播放器占位和删除磁盘清理的过时描述。
+
+### 测试暴露并修复的真实缺陷（M7）
+
+首轮 4 个测试的业务断言通过，但 Windows 无法清理临时库：`sqlite3.Connection` 的 `with` 只提交/回滚，并不会关闭连接。`db.conn()` 现已改为真正的上下文管理器，退出时 commit/rollback 并始终 close；同时将 `get_timeline()` 对 `summaries.entities` 的读取移入连接作用域，避免关闭连接后实体查询失效。
+
+### 验证与回滚
+
+- 命令：`.venv\Scripts\python.exe -m unittest discover -s tests -v`
+- 结果：**4/4 通过**，临时目录可正常删除；Python compileall 与 `git diff --check` 通过。
+- 生产只读冒烟：主页、CSS、JS 均 200；4 个现有任务时间线可读，段数分别为 340/34/21/1，后三个任务分别返回 5/6/2 个 LLM 实体；未创建、重跑或删除生产任务。
+- 回滚：以 `14c0ad8` 为基线恢复 `app/db.py`、README 与本文，并移除新增的 `tests/test_reliability.py`。

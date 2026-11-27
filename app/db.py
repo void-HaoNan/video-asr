@@ -5,6 +5,7 @@ import os
 import sqlite3
 import time
 import uuid
+from contextlib import contextmanager
 
 import secretbox
 
@@ -107,12 +108,21 @@ def now():
     return time.strftime("%Y-%m-%d %H:%M:%S")
 
 
+@contextmanager
 def conn():
+    """短连接上下文：提交/回滚后始终关闭，避免 Windows 文件占用与连接泄漏。"""
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
     c = sqlite3.connect(DB_PATH, timeout=30)
     c.row_factory = sqlite3.Row
     c.execute("PRAGMA journal_mode=WAL")
-    return c
+    try:
+        yield c
+        c.commit()
+    except Exception:
+        c.rollback()
+        raise
+    finally:
+        c.close()
 
 
 def init():
@@ -325,26 +335,26 @@ def save_entities(vid, ents):
 
 
 def get_timeline(vid):
+    llm_ents = []
     with conn() as c:
         segs = [dict(r) for r in c.execute("SELECT idx,start,end,text,speaker FROM segments WHERE video_id=? ORDER BY idx", (vid,))]
         ocrs = [dict(r) for r in c.execute("SELECT start,end,text,score FROM ocr_blocks WHERE video_id=? ORDER BY start", (vid,))]
         ents = [dict(r) for r in c.execute("SELECT type,value,start,meta FROM entities WHERE video_id=? ORDER BY start", (vid,))]
+        # 中间「实体」面板与右侧「关键实体」共用 summaries.entities 的 LLM 五类实体。
+        # 必须在连接关闭前读取，不能依赖 sqlite3.Connection 上下文本不关闭连接的旧行为。
+        row = c.execute("SELECT entities FROM summaries WHERE video_id=?", (vid,)).fetchone()
+        if row and row["entities"]:
+            try:
+                parsed = json.loads(row["entities"])
+                if isinstance(parsed, list):
+                    llm_ents = [x for x in parsed if isinstance(x, dict)]
+            except (TypeError, ValueError):
+                pass
     for e in ents:
         try:
             e["meta"] = json.loads(e["meta"] or "{}")
         except Exception:
             e["meta"] = {}
-    # 步骤：统一实体数据源——中间「实体」面板与右侧「关键实体」共用 LLM 五类实体。
-    # 从 summaries.entities（JSON）读取；无总结时为空数组。
-    llm_ents = []
-    try:
-        row = c.execute("SELECT entities FROM summaries WHERE video_id=?", (vid,)).fetchone()
-        if row and row["entities"]:
-            parsed = json.loads(row["entities"])
-            if isinstance(parsed, list):
-                llm_ents = [x for x in parsed if isinstance(x, dict)]
-    except Exception:
-        pass
     return {"segments": segs, "ocr": ocrs, "entities": ents, "llm_entities": llm_ents}
 
 
