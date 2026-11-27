@@ -178,7 +178,9 @@ def rebuild_video(vid, platform, workdir=None):
             c.execute(f"DELETE FROM {tbl} WHERE video_id=?", (vid,))
         c.execute(
             "UPDATE videos SET platform=?, status='pending', stage='排队中', progress=0, "
-            "error=NULL, video_path=NULL, duration=0, title=NULL, updated_at=? WHERE id=?",
+            "error=NULL, video_path=NULL, duration=0, title=NULL, "
+            "asr_backend_override=NULL, skip_download=0, backend=NULL, force=0, "  # 第3批-3：重置全部任务级执行字段
+            "updated_at=? WHERE id=?",
             (platform, ts, vid),
         )
     # 清理旧产物文件，避免抖音 part 文件/旧音频在重建时被误用
