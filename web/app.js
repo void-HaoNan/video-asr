@@ -217,7 +217,8 @@ async function loadList(){
       </div>`;
     return `<div class="job ${v.id===current?'active':''}" data-id="${v.id}" data-status="${v.status}" role="button" tabindex="0"
          aria-label="打开任务 ${esc(v.title||v.source)}">
-      <div class="job-cover"><img src="/api/videos/${v.id}/cover" alt="" loading="lazy" /></div>
+      <div class="job-cover"><img src="/api/videos/${v.id}/cover" alt="" loading="lazy"
+        onerror="this.style.display='none'" /></div>
       <div class="job-main">
         <div class="t" title="${esc(v.title||v.source)}">${esc(v.title||v.source)}</div>
         <div class="m"><span class="chip ${v.status}">${STATUS[v.status]||v.status}</span>
@@ -250,13 +251,22 @@ async function loadList(){
   if(!busy&&timer){clearInterval(timer);timer=null;}
 }
 
+// step34 P3：视频/封面未就绪时的占位控制
+function showPlayerPh(text){
+  const ph=$("#playerPh");
+  if(!ph)return;
+  if(text){ $("#playerPhText").textContent=text; ph.hidden=false; }
+  else ph.hidden=true;
+}
 async function select(id){
   closeStream(); streamOn=false;
   clearInterval(summaryTimer); summaryTimer=null;
   searchActive=false; $("#search").value="";   // 切换任务退出搜索模式
   current=id; summary=null;
   $("#videoTags").hidden=true;
-  $("#player").src=`/api/videos/${id}/stream`; $("#player").load();
+  // 先不盲目加载视频流：任务刚建好时还没有 video_path，加载会 404 黑屏（step34 P3）
+  $("#player").removeAttribute("src"); $("#player").load();
+  showPlayerPh("视频准备中…");
   data=await api(`/api/videos/${id}/timeline`);
   // 断点位置：已有段的最后 idx；实时流从这里之后补发，不重复
   lastIdx=data.segments.length
@@ -264,6 +274,12 @@ async function select(id){
   lastSeq=0;
   render(); loadList(); loadSummary();
   const st=data.video.status;
+  // 视频文件已就绪才加载播放器；否则等 SSE ready 事件（onReady 会加载并隐藏占位）
+  if(data.video && data.video.video_path){
+    $("#player").src=`/api/videos/${id}/stream`; $("#player").load(); showPlayerPh(null);
+  }else{
+    showPlayerPh(ACTIVE.includes(st)?'视频下载中，完成后自动播放':'视频尚未就绪');
+  }
   if(ACTIVE.includes(st)||st==='paused'){
     streamOn=true; openStream(id, lastIdx+1, 0);
   }
@@ -357,8 +373,8 @@ function onReady(id){
   const p=$("#player");
   // 步骤3：SSE 补发可能重放 ready；若播放器已指向本任务则不再重载，避免视频回到 0 秒
   const want=`/api/videos/${id}/stream`;
-  if(p.src && p.src.indexOf(want)>=0 && p.readyState>0) return;
-  p.src=want; p.load();
+  if(p.src && p.src.indexOf(want)>=0 && p.readyState>0){ showPlayerPh(null); return; }
+  p.src=want; p.load(); showPlayerPh(null);   // ready=视频文件已就绪，撤掉占位层
 }
 function onSpeakers(m){
   if(!data)return;
@@ -607,7 +623,9 @@ $("#go").onclick=async()=>{
   const url=$("#url").value.trim(); if(!url)return;
   $("#go").disabled=true;
   try{ const r=await api("/api/videos",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({url})});
-    $("#url").value=""; await loadList(); await select(r.id); }
+    $("#url").value=""; await loadList(); await select(r.id);
+    // step34 P5：重复提交时后端返回 message，明确告知用户是复用而非失败
+    if(r.reused && r.message) toast(r.message,'ok'); }
   catch(e){ alert("创建失败："+e.message); }
   finally{ $("#go").disabled=false; }
 };
@@ -616,7 +634,15 @@ $("#url").addEventListener("keydown",e=>{if(e.key==="Enter")$("#go").click();});
 let previewSeq=0;
 async function previewLink(){
   const raw=$("#url").value.trim(); const seq=++previewSeq;
-  if(!raw||/^[A-Za-z]:[\\/]/.test(raw))return;
+  if(!raw)return;
+  // 本地文件路径：不做联网解析（也避免把 D:\... 误判为无效链接）
+  if(/^[A-Za-z]:[\\/]/.test(raw)||raw.startsWith('/')||raw.startsWith('file:'))return;
+  // step34 P7：明显不是链接/分享文案的纯文本，直接给提示，不叫后端（后端 parse 会原文回显导致误报"已识别"）
+  const looksLikeLink=/https?:\/\/|\bwww\.|b23\.tv|youtu\.be|\.com\/|\.cn\//i.test(raw);
+  if(!looksLikeLink){
+    $("#url").placeholder='未识别为视频链接，请粘贴抖音/B站/YouTube 链接或本地文件路径';
+    return;
+  }
   try{
     const m=await api("/api/parse",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({url:raw})});
     if(seq!==previewSeq||$("#url").value.trim()!==raw)return;
@@ -624,7 +650,11 @@ async function previewLink(){
     const tags=m.tags?.length?' · #'+m.tags.slice(0,2).join(' #'):'';
     $("#url").placeholder=m.title?`已识别：${m.title.slice(0,56)}${tags}`:'粘贴视频链接（抖音 / B站 / YouTube），或本地文件路径';
     $("#url").title=m.title?`标题：${m.title}\n标签：${(m.tags||[]).join('、')||'无'}`:'';
-  }catch(e){}
+  }catch(e){
+    // step34 P7：解析失败给温和提示，不静默。不覆盖已输入内容，用户可直接点导入由后端兜底报错。
+    if(seq===previewSeq && $("#url").value.trim()===raw)
+      $("#url").placeholder='未识别为视频链接，可仍点「导入」尝试，或改填本地文件路径';
+  }
 }
 $("#url").addEventListener("paste",()=>setTimeout(previewLink,80));
 $("#url").addEventListener("change",previewLink);

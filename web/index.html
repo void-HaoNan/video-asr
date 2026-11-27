@@ -114,7 +114,10 @@
   <div class="split s1" id="s1" role="separator" aria-label="调整任务列表宽度" aria-orientation="vertical"></div>
 
   <section class="panel center glass-panel" aria-label="视频与结果">
-    <video id="player" controls preload="metadata" aria-label="视频播放器"></video>
+    <div class="player-wrap">
+      <video id="player" controls preload="metadata" aria-label="视频播放器"></video>
+      <div class="player-ph" id="playerPh" hidden><div class="ph-spin"></div><div id="playerPhText">视频准备中…</div></div>
+    </div>
     <div id="stage"><span id="stageText">未选择视频</span><span class="live-badge" id="liveBadge" data-state="off" hidden>实时</span></div>
     <div class="video-tags" id="videoTags" hidden></div>
     <div class="tabs" id="tabs" role="tablist">

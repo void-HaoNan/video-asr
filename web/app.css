@@ -215,6 +215,15 @@ main{flex:1;min-height:0;display:grid;gap:0;padding:var(--s3);
 
 /* 播放器与标签 */
 video{width:100%;aspect-ratio:16/9;display:block;background:#000;border-radius:var(--radius-lg) var(--radius-lg) 0 0;flex-shrink:0}
+/* step34 P3：视频未就绪时的占位层，避免黑屏+404 误导用户 */
+.player-wrap{position:relative;flex-shrink:0}
+.player-ph{position:absolute;inset:0 0 auto 0;aspect-ratio:16/9;display:flex;flex-direction:column;
+  align-items:center;justify-content:center;gap:var(--s3);background:#111;color:#d8d8d8;
+  border-radius:var(--radius-lg) var(--radius-lg) 0 0;font-size:var(--fs-small);z-index:2}
+.player-ph[hidden]{display:none}
+.ph-spin{width:28px;height:28px;border:3px solid rgba(255,255,255,.25);border-top-color:#fff;
+  border-radius:50%;animation:spin .8s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
 #stage{font-size:var(--fs-small);color:var(--text-2);padding:var(--s2) var(--s4);border-bottom:1px solid var(--line);
        display:flex;align-items:center;gap:var(--s2);min-width:0;flex-shrink:0}
 #stageText{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
