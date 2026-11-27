@@ -94,6 +94,14 @@ CREATE INDEX IF NOT EXISTS idx_ocr_video ON ocr_blocks(video_id);
 CREATE INDEX IF NOT EXISTS idx_ent_video ON entities(video_id);
 """
 
+# 第2批-1：表名清单集中定义。三档语义不同，别合并成一个：
+# - RESULT_TABLES：只清内容结果，保留总结（clear_results 用）
+# - ALL_RESULT_TABLES：全部结果含总结（重建/迁移/备份用）
+# - TASK_TABLES：连备份一起删（删任务用）
+RESULT_TABLES = ("segments", "ocr_blocks", "entities")
+ALL_RESULT_TABLES = RESULT_TABLES + ("summaries",)
+TASK_TABLES = ALL_RESULT_TABLES + ("result_backups",)
+
 
 def now():
     return time.strftime("%Y-%m-%d %H:%M:%S")
@@ -132,7 +140,7 @@ def init():
                 "SELECT id FROM videos WHERE source=? ORDER BY created_at DESC", (src,)
             ).fetchall()]
             for old in ids[1:]:                       # 保留最新，删其余
-                for tbl in ("segments", "ocr_blocks", "entities", "summaries"):
+                for tbl in ALL_RESULT_TABLES:
                     c.execute(f"DELETE FROM {tbl} WHERE video_id=?", (old,))
                 c.execute("DELETE FROM videos WHERE id=?", (old,))
         c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_videos_source ON videos(source)")
@@ -166,7 +174,7 @@ def rebuild_video(vid, platform, workdir=None):
     """T1：强制重建——复用同一 vid（保持 source 唯一），清空旧结果与产物记录，重置为 pending。"""
     ts = now()
     with conn() as c:
-        for tbl in ("segments", "ocr_blocks", "entities", "summaries"):
+        for tbl in ALL_RESULT_TABLES:
             c.execute(f"DELETE FROM {tbl} WHERE video_id=?", (vid,))
         c.execute(
             "UPDATE videos SET platform=?, status='pending', stage='排队中', progress=0, "
@@ -217,12 +225,12 @@ def list_videos(limit=50):
 
 def clear_results(vid):
     with conn() as c:
-        for t in ("segments", "ocr_blocks", "entities"):
+        for t in RESULT_TABLES:
             c.execute(f"DELETE FROM {t} WHERE video_id=?", (vid,))
 
 
 # ------------------------------------------------------------------ 结果备份（重跑不丢数据）
-_STAGING_TABLES = ("segments", "ocr_blocks", "entities", "summaries")
+_STAGING_TABLES = ALL_RESULT_TABLES   # 兼容既有引用
 
 
 def backup_results(vid):

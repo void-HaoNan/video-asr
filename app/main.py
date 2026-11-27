@@ -229,7 +229,7 @@ def remove(vid: str):
         raise HTTPException(404, "任务不存在")
     with db.conn() as c:
         c.execute("DELETE FROM videos WHERE id=?", (vid,))
-        for t in ("segments", "ocr_blocks", "entities", "summaries", "result_backups"):
+        for t in db.TASK_TABLES:
             c.execute(f"DELETE FROM {t} WHERE video_id=?", (vid,))
     events.publish(vid, {"type": "deleted"})
     events.clear(vid)
