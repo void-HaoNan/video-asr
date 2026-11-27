@@ -219,8 +219,15 @@
   - 语法、生产数据（用户任务完整）
 - **回滚**：`git checkout 1f2287d^ -- app/main.py web/index.html`
 
+### 第 1 批-2：修 H2 失败原因不落库（commit 5dba626）✅ 已完成
+
+- **根因**：`save_summary` 的 cols 漏了 `error`（表里有该列），失败原因被静默丢弃；且 `INSERT OR REPLACE` 用同主键，失败记录会覆盖掉上一次成功的总结。
+- **改动**：`save_summary` 补 `error` 字段；失败且已有成功总结时只更新 error 列、保留成功内容；前端 renderSummary 在有 error 且有 overview 时显示"上次生成失败"提示，loadSummary 在首次失败时显示真实原因。
+- **验收（隔离库）**：首次失败→error 落库；成功后→error 清空；二次失败→旧总结保留且 error 记录。生产总结完整、前端 0 JS 错误。
+- **回滚**：`git checkout 5dba626^ -- app/db.py web/index.html`
+
 ### 下一步
-第 1 批-2：修 H2（总结失败原因不落库）——在 `save_summary` 的 cols 加 `error`，失败时不清空成功总结。
+第 1 批-3：修 H3（依赖清单装完启动不了）——按实际 import 补齐 `requirements.lock.txt`，`一键启动.bat` 增加外部命令自检。
 
 ---
 
