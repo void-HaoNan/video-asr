@@ -108,4 +108,4 @@
 ## 七、回滚
 
 本轮之前的基线提交：`13d69da`（阶段 A 回归固化）。
-回滚本轮：`git revert <本轮提交>`；若只想撤掉策略改动，可 `git checkout 13d69da -- app/llm_summary.py README.md`，并删除新增的两个测试文件。临时报告都在 `tmp/`（已忽略），删除不影响代码。
+本轮提交：`36bf220`。回滚本轮：`git revert 36bf220`；若只想撤掉策略改动，可 `git checkout 13d69da -- app/llm_summary.py README.md`，并删除新增的两个测试文件。临时报告都在 `tmp/`（已忽略），删除不影响代码。
