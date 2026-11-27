@@ -171,3 +171,28 @@ step31 的表格里"步骤 3/4/5 插入"与"6（原3）T2 已并入步骤 5"并�
   - 端到端：本地测试视频全流水线跑通，状态 done，转写段带说话人标签
   - JS 语法通过、服务重启后生产数据完整
 - **回滚**：`git checkout 4a839a7^ -- app/pipeline.py web/index.html` + 删除 `app/diarize_cli.py`
+
+### 步骤 4：设置面板保存按钮 sticky（commit 5cd6b58）✅ 已完成
+
+- **改动**：`.set-actions` 移到面板末尾并包进 `.set-sticky`（position:sticky;bottom:0，负 margin 铺满、玻璃背景+顶边框）；保存反馈改为"影响下次新建的任务"。配置 bug 按审计意见延后到步骤 5。
+- **验收**：Playwright 实测 1440/768 两档、滚动顶部/中间/底部，保存按钮 y 坐标恒定可见；保存反馈正确；无横向溢出；0 JS 错误。
+- **回滚**：`git checkout 5cd6b58^ -- web/index.html`
+- **备注**：前端静态文件，改动后无需重启服务即生效。
+
+### 步骤 5：重新识别入口 + T2 staging（commit 257fcd2）✅ 已完成
+
+- **改动**：
+  - 数据层：`videos` 增 `asr_backend_override`（任务级引擎覆盖）/`skip_download`（重跑复用视频）字段；新增 `result_backups` 备份表 + `backup_results/commit_staging/rollback_staging/has_staging`。
+  - 接口层：`POST /api/videos/{vid}/reprocess`（scope=all，backend 可选 local/doubao，允许 done/failed/interrupted/awaiting_confirm）；delete 时清理备份。
+  - 流水线：worker 在 pipeline 终态统一 commit（done）/rollback（其它/异常）；pipeline 应用任务级引擎覆盖 + 复用已下载视频。
+  - 配置 bug：`asr_config.resolve` 改用 `db.has_setting()` 判断是否覆盖 config.json，修复默认值静默覆盖问题。
+  - 前端：done/failed/interrupted/awaiting_confirm 任务行加「重识」按钮（prompt 选引擎）；重跑前重置 lastIdx/lastSeq 并重连 SSE。
+- **验收（全部实测通过）**：
+  - 隔离库：备份→清空、回滚恢复旧段+OCR+总结、提交保留新段、唯一索引不变
+  - 隔离库：配置 bug 修复（无保存记录时 config 生效）、旧库迁移新增两列+备份表
+  - 端到端：测试视频重跑成功，reprocess 后备份立即建立、完成后自动清理、结果完整、backend=local、override 生效
+  - failed 状态可 reprocess 并恢复 done
+  - 前端：2 个 done 任务显示重识按钮、保存反馈正确、0 JS 错误
+  - 生产库：测试任务已清理，备份表 0 残留，用户任务完整
+  - 数据库备份：`data/app.db.bak_T5_20261127`（520K）
+- **回滚**：`cp data/app.db.bak_T5_20261127 data/app.db` + `git checkout 257fcd2^ -- app/ web/index.html`
