@@ -5,6 +5,7 @@ import json
 import os
 import queue
 import re
+import shutil
 import sqlite3
 import sys
 import time
@@ -222,11 +223,31 @@ def set_ocr(vid: str, req: ControlReq):
     return {"ok": True, "ocr_enabled": bool(req.enabled)}
 
 
+def _safe_remove_workdir(vid):
+    """第3批-4：删任务时清理磁盘产物。双重校验防误删：
+    vid 必须是 12 位十六进制 id；目录必须位于项目 work/ 下。删除失败不影响主流程。
+    """
+    if not re.fullmatch(r"[0-9a-f]{12}", vid or ""):
+        return False
+    work_root = os.path.realpath(os.path.join(BASE, "work"))
+    target = os.path.realpath(os.path.join(work_root, vid))
+    if os.path.commonpath([work_root, target]) != work_root or target == work_root:
+        return False
+    if not os.path.isdir(target):
+        return False
+    try:
+        shutil.rmtree(target)
+        return True
+    except OSError:
+        return False
+
+
 @app.delete("/api/videos/{vid}")
 def remove(vid: str):
     v = db.get(vid)
     if not v:
         raise HTTPException(404, "任务不存在")
+    disk_removed = _safe_remove_workdir(vid)
     with db.conn() as c:
         c.execute("DELETE FROM videos WHERE id=?", (vid,))
         for t in db.TASK_TABLES:
@@ -234,7 +255,7 @@ def remove(vid: str):
     events.publish(vid, {"type": "deleted"})
     events.clear(vid)
     control.forget(vid)
-    return {"ok": True}
+    return {"ok": True, "disk_removed": disk_removed}
 
 
 @app.get("/api/videos/{vid}/timeline")
