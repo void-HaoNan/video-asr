@@ -281,8 +281,28 @@ H1 重试清空、H2 失败原因不落库、H3 依赖清单、README 四项均�
 
 **代码量**：从 3472 行降至 3451 行（净减 21 行）——符合"收敛应让代码变少"的目标。
 
-### 下一步：第 3 批（配置与状态清晰度）
-收敛配置层文档化、修 M3（运行中改 OCR 被覆盖）、修 M6（重建不彻底）、修 M8（删任务留磁盘文件）。
+### 第 3 批执行记录（全部完成）
+
+#### 3-1 配置层文档化（bb320ff）✅
+- README 明确三层模型（config.json 技术默认值 < 设置面板用户设置 < 任务级覆盖），asr_config 注释同步；删 4 个死配置键（max_height/keep_frames/paths.output/paths.workdir）；config.example.json 补齐 diarization 块（此前照模板配置会静默关闭说话人分离）。
+- 验证：load_config/asr 解析正常；config 与 example 结构一致。
+
+#### 3-2 修 M3 运行中改 OCR 被覆盖（bfbdb91）✅
+- 根因：pipeline 用启动时快照判 OCR，且把旧值写回 DB，覆盖用户运行中改的值。
+- 改动：判断点改为实时 `db.get(vid)`，删掉写回。
+- 验证：任务提交时 OCR=关，运行中切为开 → 最终 ocr_enabled=1 未被覆盖，OCR 块=2（真的执行了）。
+
+#### 3-3 修 M6 重建不彻底（b0edef0）✅
+- 根因：rebuild_video 只重置部分字段，残留 asr_backend_override/skip_download/backend/force，导致重建后偷偷沿用旧引擎。
+- 改动：重置 4 个任务级执行字段；保留用户 OCR 选择与元数据（title 按既有设计清空待重抓）。
+- 验证：模拟豆包重识别过的任务重建后 4 字段归零、状态 pending。
+
+#### 3-4 修 M8 删任务留磁盘文件（c9aa816）✅
+- 改动：删任务时同步 `shutil.rmtree(work/<vid>)`；双重安全校验（vid 必须 12 位十六进制、目录必须在项目 work/ 下）；删除失败不阻断主流程。
+- 验证：单测确认路径穿越/非法 vid 被拒绝；端到端删除后目录消失、用户任务目录完好。
+
+### 下一步：第 4 批（结构拆分，可选）
+拆 `web/index.html` 为 index.html + app.css + app.js（浏览器原生加载，不引入构建工具）；必要时拆 main.py 路由。此批纯结构、不改行为，按需执行。
 
 ---
 
