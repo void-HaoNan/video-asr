@@ -33,9 +33,10 @@ def summary_lock(vid):
 MIN_ENTITY_SCORE = 50
 MIN_HIGHLIGHT_SCORE = 45
 
-# 步骤6：分层总结阈值与分片预算
-LAYER_SEG_THRESHOLD = 150        # 段数超过此值启用分层
-LAYER_CHAR_THRESHOLD = 20000     # 转写字符数超过此值启用分层
+# 全文能放入单次请求时不做 Map，避免短句很多但实际字数很少的视频被无谓压缩。
+# 600 与 _build_prompt 的单次全量段数上限一致；超出段数或字符预算才真正分层。
+LAYER_SEG_THRESHOLD = 600
+LAYER_CHAR_THRESHOLD = 20000     # 留出系统提示词、OCR 与输出空间
 CHUNK_CHARS = 9000               # 单片转写字符预算（保守，避免超上下文）
 MAX_CHUNKS = 24                  # 片数上限，防止超长视频调用次数失控
 
@@ -69,6 +70,8 @@ def friendly_error(raw):
         return "调用过于频繁，请稍后再试｜详情：" + s[:300]
     if any(k in low for k in ("timeout", "timed out", "超时")):
         return "请求超时，请稍后重试｜详情：" + s[:300]
+    if any(k in low for k in ("model does not exist", "model_not_found", "unknown model", "模型不存在")):
+        return "模型名不存在或当前服务商不支持，请在设置中更换有效的模型 ID｜详情：" + s[:300]
     if "未配置 API Key" in s:
         return s
     return "生成失败，请检查 API 配置或稍后重试｜详情：" + s[:300]
@@ -118,7 +121,8 @@ def _call_llm(messages, timeout=180, json_mode=True):
     payload = {
         "model": model,
         "messages": messages,
-        "temperature": 0.2,
+        # kimi-k3.1-pro 只接受 temperature=1；其他兼容接口保持原有低随机性默认值。
+        "temperature": 1 if model.strip().lower() == "kimi-k3.1-pro" else 0.2,
         "max_tokens": 8000,
     }
     # DeepSeek 要求 json_object 模式下 prompt 必须含 "json" 字样，否则 400
@@ -191,19 +195,34 @@ def _split_chunks(segs, ocrs):
 
 
 def _uniform_sample_text(segs):
-    """降级路径：从全部段落均匀取样（首尾必含），控制在预算内，覆盖开头/中间/结尾。"""
+    """降级路径：按字符预算均匀降低采样密度，首尾必含，不再硬切掉结尾。"""
     if not segs:
         return ""
-    max_lines = 600
-    step = max(1, len(segs) // max_lines)
-    picked = segs[::step]
-    if picked[-1] is not segs[-1]:
-        picked.append(segs[-1])           # 保证结尾一定在
-    lines = [f"[{int(s['start'])}s] {s.get('text','')}" for s in picked]
-    text = "\n".join(lines)
-    if len(text) > 28000:
-        text = text[:28000] + "\n…（降级采样，已截断）"
-    return text
+    max_chars = 28000
+    marker = "\n…（降级采样，已截断）"
+
+    def render(max_lines):
+        # 向上取整，保证不会因 floor 导致实际行数大幅超过 max_lines。
+        step = max(1, (len(segs) + max_lines - 1) // max_lines)
+        picked = segs[::step]
+        if picked[-1] is not segs[-1]:
+            picked.append(segs[-1])
+        return "\n".join(f"[{int(s['start'])}s] {s.get('text','')}" for s in picked)
+
+    max_lines = min(600, len(segs))
+    text = render(max_lines)
+    if len(text) <= max_chars:
+        return text
+    # 逐轮减少 20%，保持全时间轴均匀覆盖；marker 也计入总字符预算。
+    while max_lines > 2 and len(text) + len(marker) > max_chars:
+        max_lines = max(2, int(max_lines * 0.8))
+        text = render(max_lines)
+    if len(text) + len(marker) <= max_chars:
+        return text + marker
+    # 极端情况下首尾两条本身就超预算：分别保留开头与结尾，仍不得丢尾段。
+    budget = max_chars - len(marker) - 1
+    half = budget // 2
+    return text[:half] + "\n" + text[-(budget - half):] + marker
 
 
 def _map_chunks(chunks):
