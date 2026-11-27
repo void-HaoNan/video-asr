@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import wave
 
 import numpy as np
@@ -174,25 +175,62 @@ def extract_audio(video, workdir):
 
 
 # ------------------------------------------------------------------ 说话人分离
-class Diarizer:
-    def __init__(self, seg_model, emb_model, threshold=0.5):
-        import sherpa_onnx as so
-        cfg = so.OfflineSpeakerDiarizationConfig(
-            segmentation=so.OfflineSpeakerSegmentationModelConfig(
-                pyannote=so.OfflineSpeakerSegmentationPyannoteModelConfig(model=seg_model)),
-            embedding=so.SpeakerEmbeddingExtractorConfig(model=emb_model),
-            clustering=so.FastClusteringConfig(num_clusters=-1, threshold=threshold),
-            min_duration_on=0.3, min_duration_off=0.5)
-        self.sd = so.OfflineSpeakerDiarization(cfg)
+DIARIZE_CLI = os.path.join(os.path.dirname(os.path.abspath(__file__)), "diarize_cli.py")
+_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)   # Windows 下不弹黑窗
 
-    def run(self, wav_path):
-        with wave.open(wav_path) as w:
-            sr = w.getframerate()
-            data = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
-        if sr != self.sd.sample_rate:
-            raise RuntimeError(f"采样率不匹配：{sr} vs {self.sd.sample_rate}")
-        res = self.sd.process(data).sort_by_start_time()
-        return [{"start": r.start, "end": r.end, "speaker": str(r.speaker)} for r in res]
+
+class Diarizer:
+    """说话人分离代理：把持 GIL 的重活放进独立子进程。
+
+    步骤3 根治卡顿：原来的 sd.process() 是单次 C++ 调用，全程持有 GIL，
+    会把单进程 uvicorn 的事件循环冻住（6 分钟音频约 46 秒，2 小时约 16 分钟），
+    期间视频流和所有 API 全部挂起。改由独立 CLI 进程执行，主进程轮询等待，
+    GIL 不被占用，播放与服务照常响应。
+    """
+
+    def __init__(self, seg_model, emb_model, threshold=0.5):
+        self.seg_model = seg_model
+        self.emb_model = emb_model
+        self.threshold = threshold
+
+    def run(self, wav_path, timeout=7200, should_cancel=None, on_tick=None):
+        """在子进程执行分离。should_cancel/on_tick 为可选回调（轮询期间调用）。
+        timeout 秒后终止子进程；取消时也终止并抛 RuntimeError。"""
+        import tempfile
+        fd, out_path = tempfile.mkstemp(suffix=".json", prefix="diar_")
+        os.close(fd)
+        try:
+            cmd = [PY, DIARIZE_CLI, wav_path, self.seg_model, self.emb_model,
+                   str(self.threshold), out_path]
+            popen_kw = {"stdout": subprocess.DEVNULL, "stderr": subprocess.PIPE}
+            if os.name == "nt":
+                popen_kw["creationflags"] = _CREATE_NO_WINDOW
+            proc = subprocess.Popen(cmd, **popen_kw)
+            deadline = time.time() + timeout
+            while proc.poll() is None:
+                if should_cancel and should_cancel():
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                    raise RuntimeError("说话人分离已取消")
+                if time.time() > deadline:
+                    proc.kill()
+                    raise RuntimeError(f"说话人分离超时（>{timeout}s）")
+                if on_tick:
+                    on_tick()
+                time.sleep(0.3)
+            if proc.returncode != 0:
+                err = (proc.stderr.read() or b"").decode("utf-8", "ignore")[-500:] if proc.stderr else ""
+                raise RuntimeError(f"分离子进程退出码 {proc.returncode}：{err}")
+            with open(out_path, encoding="utf-8") as f:
+                return json.load(f)
+        finally:
+            try:
+                os.remove(out_path)
+            except OSError:
+                pass
 
 
 def assign_speakers(segments, diar):
@@ -356,9 +394,14 @@ def process(vid):
             d = Diarizer(os.path.join(BASE, dcfg["segmentation_model"]),
                          os.path.join(BASE, dcfg["embedding_model"]),
                          float(dcfg.get("threshold", 0.5)))
-            diar = d.run(audio)
+            # 子进程执行，轮询期间检测任务删除；失败降级为"跳过分离"而非整任务失败
+            diar = d.run(audio, should_cancel=lambda: not db.get(vid))
         except Exception as e:
+            if not db.get(vid):
+                return                      # 任务在分离期间被删除，安全退出
             db.update(vid, error=f"说话人分离失败（已跳过）：{e}"[:300])
+    if not db.get(vid):
+        return
     _checkpoint(vid)
     segments = assign_speakers(segments, diar)
     db.update_speakers(vid, segments)

@@ -745,12 +745,20 @@ function onSegment(m){
 function onReady(id){
   if(current!==id)return;
   const p=$("#player");
-  p.src=`/api/videos/${id}/stream?v=${Date.now()}`; p.load();
+  // 步骤3：SSE 补发可能重放 ready；若播放器已指向本任务则不再重载，避免视频回到 0 秒
+  const want=`/api/videos/${id}/stream`;
+  if(p.src && p.src.indexOf(want)>=0 && p.readyState>0) return;
+  p.src=want; p.load();
 }
 function onSpeakers(m){
   if(!data)return;
-  (m.speakers||[]).forEach((sp,i)=>{const s=data.segments.find(x=>x.idx===i); if(s)s.speaker=sp;});
-  if(tab==='asr') renderPane();
+  // 契约：数组下标 = 段落 idx。只改数据 + 就地更新标签，不做全量 innerHTML 重绘
+  (m.speakers||[]).forEach((sp,i)=>{
+    const s=data.segments.find(x=>x.idx===i);
+    if(s){ s.speaker=sp; const row=document.querySelector(`#pane .row[data-i="${i}"] .spk`);
+      if(row) row.textContent=sp?`S${sp}`:''; }
+  });
+  $("#sumState").textContent=`分段 ${data.segments.length} · 实体 ${data.entities.length}`;
 }
 async function onExtras(){
   if(!current)return;
