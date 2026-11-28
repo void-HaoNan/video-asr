@@ -310,7 +310,8 @@ def process(vid):
     workdir = os.path.join(BASE, "work", vid)
     os.makedirs(workdir, exist_ok=True)
     _checkpoint(vid)                      # 排队中暂停：下载前停住
-    db.update(vid, workdir=workdir, status="downloading", stage="下载", progress=10)
+    db.update(vid, workdir=workdir, status="downloading", stage="下载", progress=10,
+              started_at=db.now())
 
     # 步骤5：重识别时复用已下载的视频，避免为换 ASR 引擎重复下载整段
     reused_video = v.get("video_path")
@@ -381,7 +382,8 @@ def process(vid):
         asr = transcribe(audio, asr_cfg, models_dir,
                          on_segment=_on_segment, effective_backend=backend_actual)
     except (ASRConfigError, ASRError) as e:
-        db.update(vid, status="failed", error=str(e)[:500], stage="转写失败")
+        db.update(vid, status="failed", error=str(e)[:500], stage="转写失败",
+                  finished_at=db.now())
         events.publish(vid, {"type": "status", "status": "failed", "error": str(e)[:300]})
         return
     if canceled["v"] or not db.get(vid):   # 任务可能在转写期间被删除
@@ -438,11 +440,13 @@ def process(vid):
 
     # 画面文字与实体就绪，通知前端一次性刷新这两块
     events.publish(vid, {"type": "extras", "progress": 96})
-    db.update(vid, status="done", stage="整理结果", progress=96)
+    db.update(vid, status="done", stage="整理结果", progress=96,
+              finished_at=db.now())
 
     # 自动总结：任务完成即触发，在后台线程执行；结果通过 SSE 通知前端自动呈现
     auto = bool(cfg.get("summary", {}).get("auto", True)) and bool(db.get_setting("auto_summarize", True))
-    db.update(vid, status="done", stage="", progress=100)
+    db.update(vid, status="done", stage="", progress=100,
+              finished_at=db.now())
     events.publish(vid, {"type": "done", "segments": len(segments)})
 
     if auto:

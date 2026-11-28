@@ -50,7 +50,8 @@ def _startup():
     with db.conn() as c:
         c.execute(
             "UPDATE videos SET status='interrupted', stage='服务重启，任务中断', "
-            "error='进程已重启，请点击重试' WHERE status IN ('downloading','processing','pending')"
+            "finished_at=?, error='进程已重启，请点击重试' WHERE status IN ('downloading','processing','pending')",
+            (db.now(),)
         )
     worker.start()
 

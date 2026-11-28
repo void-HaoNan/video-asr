@@ -134,7 +134,8 @@ def init():
             c.execute("ALTER TABLE videos ADD COLUMN ocr_enabled INTEGER")
         for col, decl in (("thumbnail_url", "TEXT"), ("cover_path", "TEXT"),
                           ("tags", "TEXT"), ("author", "TEXT"),
-                          ("asr_backend_override", "TEXT"), ("skip_download", "INTEGER")):
+                          ("asr_backend_override", "TEXT"), ("skip_download", "INTEGER"),
+                          ("started_at", "TEXT"), ("finished_at", "TEXT")):
             if col not in cols:
                 c.execute(f"ALTER TABLE videos ADD COLUMN {col} {decl}")
         sum_cols = {r["name"] for r in c.execute("PRAGMA table_info(summaries)")}

@@ -20,6 +20,21 @@ const STATUS = {pending:"排队", downloading:"下载中", processing:"处理中
 const ACTIVE = ["pending","downloading","processing"];
 const fmt = t => { t = Math.max(0,t|0); const h=(t/3600)|0,m=((t%3600)/60)|0,s=t%60;
   return h?`${h}:${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}`:`${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}`; };
+// 处理时长：started_at/finished_at 由后端在状态流转时写入；进行中的用每秒本地计时
+const _parseTs = s => s ? new Date(String(s).replace(" ","T")) : null;
+const fmtElapsed = ms => { const t=Math.max(0,(ms/1000)|0);
+  return t>=3600?`${(t/3600)|0}小时${((t%3600)/60)|0}分`:t>=60?`${(t/60)|0}分${t%60}秒`:`${t}秒`; };
+const elapsedChip = v => {
+  const st=_parseTs(v.started_at); if(!st) return "";
+  const active=["downloading","processing"].includes(v.status);
+  if(active) return `<span class="chip-elapsed live" data-start="${esc(v.started_at)}">⏱ …</span>`;
+  const fin=_parseTs(v.finished_at); if(!fin) return "";
+  const ms=fin-st; return ms>0?`<span class="chip-elapsed" title="本次处理总耗时">⏱ ${fmtElapsed(ms)}</span>`:"";
+};
+// 每秒刷新进行中任务的时长显示（只改文本，不触发列表刷新）
+setInterval(()=>{ document.querySelectorAll(".chip-elapsed.live").forEach(el=>{
+  const st=_parseTs(el.dataset.start); if(!st) return;
+  el.textContent=`⏱ ${fmtElapsed(Date.now()-st)}`; }); },1000);
 // 步骤7：补引号转义——esc 也被用在双引号属性里（title/href/aria-label），
 // 不转义引号会导致属性注入。补上 " 和 ' 的实体编码。
 const esc = s => (s||"").replace(/[<>&"']/g,c=>({'<':'&lt;','>':'&gt;','&':'&amp;','"':'&quot;',"'":'&#39;'}[c]));
@@ -222,7 +237,7 @@ async function loadList(){
       <div class="job-main">
         <div class="t" title="${esc(v.title||v.source)}">${esc(v.title||v.source)}</div>
         <div class="m"><span class="chip ${v.status}">${STATUS[v.status]||v.status}</span>
-          <span>${v.platform||''}</span><span>${v.duration?fmt(v.duration):''}</span></div>
+          <span>${v.platform||''}</span><span>${v.duration?fmt(v.duration):''}</span>${elapsedChip(v)}</div>
         ${v.status==='done'?'':`<div class="bar"><i style="width:${v.progress||0}%"></i></div>`}
         ${actions}
       </div>
@@ -239,7 +254,8 @@ async function loadList(){
   const v=d.items.find(x=>x.id===current);
   if(v){
     const stage=(v.stage&&v.stage!==STATUS[v.status])?` · ${v.stage}`:"";
-    $("#stageText").textContent=`${STATUS[v.status]||v.status}${stage}${v.backend?' · '+v.backend:''}`+(v.error?` · ${v.error}`:"");
+    const elText=elapsedChip(v).replace(/<[^>]+>/g,"");
+    $("#stageText").textContent=`${STATUS[v.status]||v.status}${stage}${v.backend?' · '+v.backend:''}${elText?' · '+elText:""}${v.error?` · ${v.error}`:""}`;
     const waiting=v.status==="awaiting_confirm", broken=v.status==="interrupted";
     $("#banner").classList.toggle("show",waiting||broken);
     $("#bannerText").textContent=waiting?`该视频时长 ${(v.duration/3600).toFixed(1)} 小时，超过 2 小时提醒线。`:broken?"上次处理因服务重启中断。":"";

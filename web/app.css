@@ -210,6 +210,9 @@ main{flex:1;min-height:0;display:grid;gap:0;padding:var(--s3);
 .chip.failed{background:var(--err-bg);color:var(--err)}
 .chip.awaiting_confirm,.chip.interrupted{background:var(--warn-bg);color:var(--warn)}
 .chip.downloading,.chip.processing,.chip.pending{background:var(--accent-weak);color:var(--accent)}
+/* 处理时长徽标：完成任务显示总耗时，进行中任务每秒跳动 */
+.chip-elapsed{font-size:var(--fs-aux);color:var(--text-2);white-space:nowrap}
+.chip-elapsed.live{color:var(--accent);font-variant-numeric:tabular-nums}
 .bar{height:3px;background:var(--surface-2);border-radius:2px;margin-top:var(--s2);overflow:hidden}
 .bar>i{display:block;height:100%;background:var(--accent);transition:width .4s}
 

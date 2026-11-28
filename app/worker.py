@@ -41,7 +41,8 @@ def _loop():
             if db.has_staging(vid):
                 db.rollback_staging(vid)   # 异常也要恢复旧结果
             db.update(vid, status="failed", stage="异常终止",
-                      error=f"{type(e).__name__}: {e}"[:800])
+                      error=f"{type(e).__name__}: {e}"[:800],
+                      finished_at=db.now())
             events.publish(vid, {"type": "status", "status": "failed",
                                  "error": f"{type(e).__name__}: {e}"[:300]})
             traceback.print_exc()

@@ -3,14 +3,14 @@
   "backend": "local",
   "allow_fallback": false,
   "local": {
-   "model": "large-v3",
+   "model": "large-v3-turbo",
    "device": "cuda",
    "compute_type": "float16",
    "language": "zh",
    "beam_size": 5,
    "vad": true,
    "min_silence_ms": 500,
-   "term_file": "terms.example.txt"
+   "term_file": "terms.txt"
   },
   "doubao": {
    "api_key": "",
