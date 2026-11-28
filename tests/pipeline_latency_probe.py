@@ -41,6 +41,7 @@ def main():
     parser.add_argument("--audio", default=DEFAULT_AUDIO)
     parser.add_argument("--seconds", type=int, default=60)
     parser.add_argument("--beams", default="5,1")
+    parser.add_argument("--model", default="", help="覆盖 config.json 里的 ASR 模型 ID")
     parser.add_argument("--offline", action="store_true", help="只校验素材，不加载模型")
     args = parser.parse_args()
 
@@ -61,6 +62,8 @@ def main():
     import asr_backends
     with open(os.path.join(BASE, "config.json"), "r", encoding="utf-8") as file:
         conf = json.load(file)["asr"]["local"]
+    if args.model:
+        conf["model"] = args.model
 
     results = []
     for beam in [int(x) for x in args.beams.split(",") if x.strip()]:
