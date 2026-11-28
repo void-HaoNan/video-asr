@@ -40,21 +40,30 @@ class OcrStatusTest(unittest.TestCase):
         db.DB_PATH = self.old_db
         pipeline.BASE = self.old_base
 
-    def _run(self, ocr_result=None, ocr_error=None, enabled=True):
+    def _run(self, ocr_result=None, ocr_error=None, enabled=True, asr_result=None):
+        if enabled and ocr_result is None and ocr_error is None:
+            ocr_result = {"status": "ok", "blocks": [], "error": None}
         self.cfg["ocr"]["enabled"] = enabled
         ocr_patch = mock.patch.object(pipeline.ocr_frames, "run_ocr",
                                       side_effect=ocr_error) if ocr_error else mock.patch.object(
             pipeline.ocr_frames, "run_ocr", return_value=ocr_result)
+        asr_value = asr_result or {
+            "backend": "local", "segments": [{"start": 0.0, "end": 1.0, "text": "hello"}],
+            "fallback_from": "doubao", "fallback_reason": "cloud timeout"
+        }
+
+        def run_asr(*args, on_segment=None, **kwargs):
+            for index, segment in enumerate(asr_value["segments"]):
+                on_segment(segment, index)
+            return asr_value
+
         with mock.patch.object(pipeline, "load_config", return_value=self.cfg), \
                 mock.patch.object(pipeline, "probe_duration", return_value=60.0), \
                 mock.patch.object(pipeline.metadata, "cover_from_video", return_value=None), \
                 mock.patch.object(pipeline, "extract_audio", return_value="audio.wav"), \
                 mock.patch.object(pipeline.asr_config, "resolve", return_value={"backend": "local"}), \
-                mock.patch.object(pipeline.asr_config, "effective_backend", return_value="local"), \
-                mock.patch.object(pipeline, "transcribe", return_value={
-                    "backend": "local", "segments": [{"start": 0.0, "end": 1.0, "text": "hello"}],
-                    "fallback_from": "doubao", "fallback_reason": "cloud timeout"
-                }), ocr_patch, mock.patch.object(pipeline.threading, "Thread"):
+                mock.patch.object(pipeline, "transcribe", side_effect=run_asr), \
+                ocr_patch, mock.patch.object(pipeline.threading, "Thread"):
             pipeline.process(self.vid)
         return db.get(self.vid), events.recent(self.vid)
 
@@ -73,6 +82,26 @@ class OcrStatusTest(unittest.TestCase):
         self.assertEqual(row["ocr_status"], "failed")
         self.assertIn("OCR exploded", row["ocr_error"])
         self.assertIn("cloud timeout", row["error"])
+
+    def test_cloud_speakers_are_not_saved_or_emitted_when_disabled(self):
+        db.save_settings({"diarization_enabled": False})
+        row, emitted = self._run(asr_result={
+            "backend": "doubao",
+            "segments": [{"start": 0.0, "end": 1.0, "text": "hello", "speaker": "1"}],
+        })
+        self.assertIsNone(db.get_timeline(self.vid)["segments"][0]["speaker"])
+        self.assertFalse(any(e.get("type") == "speakers" for e in emitted))
+
+    def test_enabled_cloud_speakers_do_not_run_local_diarization(self):
+        db.save_settings({"diarization_enabled": True})
+        self.cfg["diarization"] = {"segmentation_model": "seg", "embedding_model": "emb"}
+        with mock.patch.object(pipeline, "Diarizer") as diarizer:
+            self._run(asr_result={
+                "backend": "doubao",
+                "segments": [{"start": 0.0, "end": 1.0, "text": "hello", "speaker": "1"}],
+            })
+        diarizer.assert_not_called()
+        self.assertEqual(db.get_timeline(self.vid)["segments"][0]["speaker"], "1")
 
     def test_disabled_ocr_is_explicitly_skipped(self):
         row, emitted = self._run(enabled=False)

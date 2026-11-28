@@ -18,9 +18,11 @@ let es = null, lastIdx = -1, lastSeq = 0, reconnectTimer = null, streamOn = fals
 let resumeWaitId = null;
 // 步骤7b：搜索模式——激活时 pane 显示搜索结果，实时渲染跳过覆盖
 let searchActive = false;
+let lastActiveIdx = null, followEnabled = true, followSuppressedUntil = 0, followScroll = false;
+let listSeq = 0;
 let summaryTimer = null, summaryWatch = 0;   // 自动总结兜底轮询（SSE 断线时仍能自动呈现）
 const STATUS = {pending:"排队", downloading:"下载中", processing:"处理中", awaiting_confirm:"待确认",
-                paused:"已暂停", interrupted:"已中断", done:"完成", failed:"失败", canceled:"已取消"};
+                paused:"已暂停", interrupted:"已中断", done:"完成", failed:"失败"};
 const ACTIVE = ["pending","downloading","processing"];
 const fmt = t => { t = Math.max(0,t|0); const h=(t/3600)|0,m=((t%3600)/60)|0,s=t%60;
   return h?`${h}:${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}`:`${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}`; };
@@ -37,15 +39,22 @@ function stageTimingSummary(v, all=false){
 }
 const elapsedChip = v => {
   const st=_parseTs(v.started_at); if(!st) return "";
-  const active=["downloading","processing"].includes(v.status);
-  if(active) return `<span class="chip-elapsed live" data-start="${esc(v.started_at)}">⏱ …</span>`;
+  const active=["downloading","processing","paused","awaiting_confirm"].includes(v.status);
+  if(active) return `<span class="chip-elapsed live" data-start="${esc(v.started_at)}">⏱ ${fmtElapsed(Date.now()-st)}</span>`;
   const fin=_parseTs(v.finished_at); if(!fin) return "";
   const ms=fin-st; return ms>0?`<span class="chip-elapsed" title="本次处理总耗时">⏱ ${fmtElapsed(ms)}</span>`:"";
 };
-// 每秒刷新进行中任务的时长显示（只改文本，不触发列表刷新）
-setInterval(()=>{ document.querySelectorAll(".chip-elapsed.live").forEach(el=>{
-  const st=_parseTs(el.dataset.start); if(!st) return;
-  el.textContent=`⏱ ${fmtElapsed(Date.now()-st)}`; }); },1000);
+let elapsedTimer=null;
+function tickElapsed(){
+  clearTimeout(elapsedTimer);
+  document.querySelectorAll(".chip-elapsed.live").forEach(el=>{
+    const st=_parseTs(el.dataset.start); if(!st)return;
+    el.textContent=`⏱ ${fmtElapsed(Date.now()-st)}`;
+  });
+  elapsedTimer=setTimeout(tickElapsed,1000-(Date.now()%1000)+20);
+}
+document.addEventListener("visibilitychange",()=>{if(!document.hidden)tickElapsed();});
+tickElapsed();
 // 步骤7：补引号转义——esc 也被用在双引号属性里（title/href/aria-label），
 // 不转义引号会导致属性注入。补上 " 和 ' 的实体编码。
 const esc = s => (s||"").replace(/[<>&"']/g,c=>({'<':'&lt;','>':'&gt;','&':'&amp;','"':'&quot;',"'":'&#39;'}[c]));
@@ -98,33 +107,134 @@ applyTheme();
   if(savedL) root.style.setProperty("--w-left",savedL+"px");
   if(savedR) root.style.setProperty("--w-right",savedR+"px");
   function bind(el,which,min,max,invert){
-    el.addEventListener("mousedown",e=>{
-      e.preventDefault(); el.classList.add("drag"); document.body.style.cursor="col-resize";
-      const main=$("main").getBoundingClientRect();
-      const move=ev=>{
-        let v=invert ? main.right-ev.clientX : ev.clientX-main.left;
-        v=Math.max(min,Math.min(max,v));
-        root.style.setProperty(which==="left"?"--w-left":"--w-right",v+"px");
-      };
-      const up=()=>{document.removeEventListener("mousemove",move);document.removeEventListener("mouseup",up);
-        el.classList.remove("drag");document.body.style.cursor="";
-        const val=parseInt(getComputedStyle(root).getPropertyValue(which==="left"?"--w-left":"--w-right"));
-        localStorage.setItem(which==="left"?"wLeft":"wRight",val);};
-      document.addEventListener("mousemove",move);document.addEventListener("mouseup",up);
+    const prop=which==="left"?"--w-left":"--w-right";
+    const storage=which==="left"?"wLeft":"wRight";
+    let pointerId=null;
+    el.tabIndex=0; el.setAttribute("aria-valuemin",min); el.setAttribute("aria-valuemax",max);
+    function current(){return parseFloat(getComputedStyle(root).getPropertyValue(prop))||min;}
+    function persist(){localStorage.setItem(storage,Math.round(current()));}
+    function setValue(value){
+      const rect=$("main").getBoundingClientRect();
+      const other=parseFloat(getComputedStyle(root).getPropertyValue(
+        which==="left"?"--w-right":"--w-left"))||0;
+      const dynamicMax=Math.max(min,Math.min(max,rect.width-other-360-24));
+      const valueClamped=Math.max(min,Math.min(dynamicMax,value));
+      root.style.setProperty(prop,valueClamped+"px");
+      el.setAttribute("aria-valuenow",Math.round(valueClamped));
+    }
+    el.setAttribute("aria-valuenow",Math.round(current()));
+    el.addEventListener("pointerdown",e=>{
+      if(e.button!==0)return;
+      e.preventDefault(); pointerId=e.pointerId; el.setPointerCapture(pointerId);
+      el.classList.add("drag"); document.body.style.cursor="col-resize";
+    });
+    el.addEventListener("pointermove",e=>{
+      if(e.pointerId!==pointerId)return;
+      setValue(invert?$("main").getBoundingClientRect().right-e.clientX:
+        e.clientX-$("main").getBoundingClientRect().left);
+    });
+    function finish(e){
+      if(e.pointerId!==pointerId)return;
+      if(el.hasPointerCapture(pointerId))el.releasePointerCapture(pointerId);
+      pointerId=null; el.classList.remove("drag"); document.body.style.cursor=""; persist();
+    }
+    el.addEventListener("pointerup",finish);
+    el.addEventListener("pointercancel",finish);
+    el.addEventListener("keydown",e=>{
+      if(e.key!=="ArrowLeft"&&e.key!=="ArrowRight")return;
+      e.preventDefault();
+      const delta=(e.key==="ArrowRight"?10:-10)*(invert?-1:1);
+      setValue(current()+delta); persist();
     });
   }
   bind($("#s1"),"left",190,460,false);
   bind($("#s2"),"right",260,620,true);
 })();
 
+/* ---- 视频/字幕停靠卡片的垂直分隔 ---- */
+(function initStackSplit(){
+  const el=$("#stackSplit"), root=document.documentElement;
+  const saved=localStorage.getItem("hVideo");
+  if(saved) root.style.setProperty("--h-video",saved+"px");
+  let pointerId=null;
+  el.setAttribute("aria-valuemin","160");
+  function current(){return $(".video-card").getBoundingClientRect().height;}
+  function setValue(value){
+    const rect=$(".center-stack").getBoundingClientRect();
+    const max=Math.max(160,rect.height-310);
+    const next=Math.max(160,Math.min(max,value));
+    root.style.setProperty("--h-video",next+"px");
+    el.setAttribute("aria-valuemax",Math.round(max));
+    el.setAttribute("aria-valuenow",Math.round(next));
+  }
+  function persist(){localStorage.setItem("hVideo",Math.round(current()));}
+  el.addEventListener("pointerdown",e=>{
+    if(e.button!==0)return;
+    e.preventDefault(); pointerId=e.pointerId; el.setPointerCapture(pointerId); el.classList.add("drag");
+  });
+  el.addEventListener("pointermove",e=>{
+    if(e.pointerId!==pointerId)return;
+    const rect=$(".center-stack").getBoundingClientRect();
+    setValue(e.clientY-rect.top);
+  });
+  function finish(e){
+    if(e.pointerId!==pointerId)return;
+    if(el.hasPointerCapture(pointerId))el.releasePointerCapture(pointerId);
+    pointerId=null; el.classList.remove("drag"); persist();
+  }
+  el.addEventListener("pointerup",finish); el.addEventListener("pointercancel",finish);
+  el.addEventListener("keydown",e=>{
+    if(e.key!=="ArrowUp"&&e.key!=="ArrowDown")return;
+    e.preventDefault(); setValue(current()+(e.key==="ArrowDown"?10:-10)); persist();
+  });
+  el.setAttribute("aria-valuenow",Math.round(current()));
+})();
+
 /* ---- 设置面板 ---- */
-$("#settingsBtn").onclick=()=>$("#settings").classList.toggle("show");
-$("#settingsClose").onclick=()=>$("#settings").classList.remove("show");
+function setSettingsOpen(open,restoreFocus=true){
+  const panel=$("#settings"), trigger=$("#settingsBtn");
+  panel.classList.toggle("show",open);
+  trigger.setAttribute("aria-expanded",String(open));
+  if(open) $("#setProvider").focus();
+  else if(restoreFocus) trigger.focus();
+}
+$("#settingsBtn").onclick=()=>setSettingsOpen(!$("#settings").classList.contains("show"));
+$("#settingsClose").onclick=()=>setSettingsOpen(false);
 document.addEventListener("click",e=>{
   const panel=$("#settings");
-  if(panel.classList.contains("show") && !panel.contains(e.target) && e.target!==$("#settingsBtn")
-     && !e.target.closest("#settingsBtn")) panel.classList.remove("show");
+  if(panel.classList.contains("show") && !panel.contains(e.target) && !e.target.closest("#settingsBtn"))
+    setSettingsOpen(false,false);
 });
+document.addEventListener("keydown",e=>{
+  if(e.key!=="Escape")return;
+  const openTip=document.querySelector(".hint-icon.tip-open, .hint-icon:hover, .hint-icon:focus");
+  if(openTip){openTip.classList.remove("tip-open");openTip.classList.add("tip-dismissed");openTip.blur();return;}
+  if($("#settings").classList.contains("show")) setSettingsOpen(false);
+});
+document.querySelectorAll(".hint-icon").forEach(button=>{
+  button.addEventListener("mouseenter",()=>button.classList.remove("tip-dismissed"));
+  button.onclick=e=>{
+    e.stopPropagation(); button.classList.remove("tip-dismissed");
+    const open=!button.classList.contains("tip-open");
+    document.querySelectorAll(".hint-icon.tip-open").forEach(el=>el.classList.remove("tip-open"));
+    button.classList.toggle("tip-open",open);
+  };
+});
+document.addEventListener("click",e=>{
+  if(!e.target.closest(".hint-icon"))
+    document.querySelectorAll(".hint-icon.tip-open").forEach(el=>el.classList.remove("tip-open"));
+});
+function summaryDraft(){
+  return {provider:$("#setProvider").value,model:$("#setModel").value.trim(),
+    api_base:$("#setBase").value.trim()};
+}
+function asrDraft(){
+  const values={asr_backend:$("#setAsrBackend").value,
+    asr_doubao_boosting_id:$("#setAsrBoosting").value.trim(),
+    asr_doubao_correct_id:$("#setAsrCorrect").value.trim()};
+  const key=$("#setAsrKey").value.trim(); if(key)values.asr_doubao_key=key;
+  return values;
+}
 async function loadSettings(){
   try{
     const s=await api("/api/settings");
@@ -132,12 +242,13 @@ async function loadSettings(){
     $("#setModel").value=s.model||""; $("#setBase").value=s.api_base||"";
     $("#setWeb").checked=!!s.web_search;
     $("#setOcr").checked=s.ocr_enabled!==false;
-    $("#keyHint").textContent = s.api_key ? ("当前密钥："+s.api_key) : "未配置密钥，总结将失败";
+    $("#setDiarization").checked=!!s.diarization_enabled;
+    $("#keyHint").dataset.tip = s.api_key ? ("当前密钥："+s.api_key) : "未配置密钥，总结将失败";
     // ASR 配置（step44：无云开关/回退开关，引擎选择 + Key + 进阶词表）
     $("#setAsrBackend").value=s.asr_backend||"local";
     $("#setAsrBoosting").value=s.asr_doubao_boosting_id||"";
     $("#setAsrCorrect").value=s.asr_doubao_correct_id||"";
-    $("#asrKeyHint").textContent = s.asr_doubao_key ? ("当前密钥："+s.asr_doubao_key) : "未配置豆包密钥，云 ASR 不可用";
+    $("#asrKeyHint").dataset.tip = s.asr_doubao_key ? ("当前密钥："+s.asr_doubao_key) : "未配置豆包密钥，云 ASR 不可用";
     updateAsrCloudBox();
   }catch(e){}
 }
@@ -148,11 +259,9 @@ function updateAsrCloudBox(){
 }
 $("#setAsrBackend").addEventListener("change", updateAsrCloudBox);
 $("#setSave").onclick=async()=>{
-  const values={provider:$("#setProvider").value,model:$("#setModel").value.trim(),api_base:$("#setBase").value.trim(),
+  const values={...summaryDraft(),...asrDraft(),
     web_search:$("#setWeb").checked,ocr_enabled:$("#setOcr").checked,
-    asr_backend:$("#setAsrBackend").value,
-    asr_doubao_boosting_id:$("#setAsrBoosting").value.trim(),
-    asr_doubao_correct_id:$("#setAsrCorrect").value.trim()};
+    diarization_enabled:$("#setDiarization").checked};
   const k=$("#setKey").value.trim(); if(k) values.api_key=k;
   const ak=$("#setAsrKey").value.trim(); if(ak) values.asr_doubao_key=ak;
   try{ await api("/api/settings",{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify({values})});
@@ -167,10 +276,11 @@ $("#setAsrKeyClear").onclick=async()=>{
   catch(e){ $("#setMsg").textContent="清除失败："+e.message; }
 };
 $("#setAsrTest").onclick=async()=>{
-  $("#setMsg").textContent="测试豆包连接中…";
-  try{ const r=await api("/api/settings/test-asr",{method:"POST"});
-    $("#setMsg").textContent = r.ok ? ("✓ "+r.message) : ("✗ "+r.error); }
-  catch(e){ $("#setMsg").textContent="✗ "+e.message; }
+  $("#asrTestMsg").textContent="测试中…";
+  try{ const r=await api("/api/settings/test-asr",{method:"POST",headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({values:asrDraft()})});
+    $("#asrTestMsg").textContent = r.ok ? ("✓ "+r.message) : ("✗ "+r.error); }
+  catch(e){ $("#asrTestMsg").textContent="✗ "+e.message; }
 };
 $("#setKeyClear").onclick=async()=>{
   try{ await api("/api/settings",{method:"PUT",headers:{"Content-Type":"application/json"},
@@ -179,10 +289,11 @@ $("#setKeyClear").onclick=async()=>{
   catch(e){ $("#setMsg").textContent="清除失败："+e.message; }
 };
 $("#setTest").onclick=async()=>{
-  $("#setMsg").textContent="测试中…";
-  try{ const r=await api("/api/settings/test",{method:"POST"});
-    $("#setMsg").textContent = r.ok ? ("✓ 连接成功："+r.model+" → "+r.reply) : ("✗ "+r.error); }
-  catch(e){ $("#setMsg").textContent="✗ "+e.message; }
+  $("#sumTestMsg").textContent="测试中…";
+  try{ const r=await api("/api/settings/test",{method:"POST",headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({values:summaryDraft()})});
+    $("#sumTestMsg").textContent = r.ok ? ("✓ 连接成功："+r.model+" → "+r.reply) : ("✗ "+r.error); }
+  catch(e){ $("#sumTestMsg").textContent="✗ "+e.message; }
 };
 
 /* ---- 任务操作：暂停/继续、OCR 开关、删除 ---- */
@@ -214,7 +325,7 @@ async function jobAction(act,id){
       if(current===id){
         // 重跑后 idx 从 0 开始：必须清零守卫并重连 SSE，否则新段落被 lastIdx 吞掉
         lastIdx=-1; lastSeq=0; resumeWaitId=null;
-        if(data){ data.segments=[]; data.ocr=[]; data.entities=[]; data.llm_entities=[]; }
+        if(data){ data.segments=[]; data.ocr=[]; data.llm_entities=[]; }
         render();   // 清空旧段落/OCR/实体，避免新段与旧行交错
         $("#sumBody").innerHTML='<div class="empty">重新识别中…</div>';
         $("#sumModel").textContent='';
@@ -240,11 +351,41 @@ async function jobAction(act,id){
 }
 
 /* ---- 列表 ---- */
+let taskPlatform="all", taskStatus="all", taskQuery="", taskFilterTimer=null;
+function syncTaskFilters(items){
+  const select=$("#platformFilter");
+  const platforms=[...new Set(items.map(v=>v.platform).filter(Boolean))].sort();
+  if(taskPlatform!=="all"&&!platforms.includes(taskPlatform))taskPlatform="all";
+  const options=["all",...platforms];
+  select.innerHTML=options.map(p=>`<option value="${esc(p)}">${p==="all"?"全部平台":esc(p)}</option>`).join("");
+  select.value=taskPlatform;
+}
 async function loadList(){
-  const d=await api("/api/videos"); const box=$("#list");
-  $("#taskCount").textContent=d.items.length+" 条";
+  const seq=++listSeq;
+  const d=await api("/api/videos");
+  if(seq!==listSeq)return;
+  syncTaskFilters(d.items);
+  const total=d.items.length;
+  d.items=d.items.filter(v=>(taskPlatform==="all"||v.platform===taskPlatform)&&
+    (taskStatus==="all"||(taskStatus==="active"?ACTIVE.includes(v.status):v.status===taskStatus))&&
+    (!taskQuery||(v.title||v.source||"").toLowerCase().includes(taskQuery)));
+  const box=$("#list");
+  $("#taskCount").textContent=d.items.length===total?`${total} 条`:`${d.items.length}/${total} 条`;
   if(!d.items.length){ box.innerHTML='<div class="empty">暂无任务</div>'; return; }
-  box.innerHTML=d.items.map(v=>{
+  const existing=[...box.querySelectorAll(".job")];
+  const canPatch=existing.length===d.items.length&&d.items.every((v,i)=>{
+    const el=existing[i];
+    return el&&el.dataset.id===v.id&&el.dataset.status===v.status&&
+      el.querySelector('[data-act="ocr"]')?.getAttribute('aria-pressed')===String(v.ocr_enabled!==0);
+  });
+  if(canPatch){
+    d.items.forEach((v,i)=>{
+      const el=existing[i];
+      const chip=el.querySelector('.chip-elapsed');
+      if(chip)chip.outerHTML=elapsedChip(v);
+      const bar=el.querySelector('.bar i'); if(bar)bar.style.width=`${v.progress||0}%`;
+    });
+  }else box.innerHTML=d.items.map(v=>{
     const canPause=ACTIVE.includes(v.status), isPaused=v.status==='paused';
     const ocrOn=v.ocr_enabled!==0;   // NULL（旧任务）按全局默认视为开
     const canReprocess=['done','failed','interrupted','awaiting_confirm'].includes(v.status);
@@ -252,7 +393,7 @@ async function loadList(){
       <div class="job-acts">
         ${canReprocess?`<button class="job-act reprocess" data-act="reprocess" data-id="${v.id}"
           title="重新识别（可换引擎）" aria-label="重新识别">
-          <svg class="ico"><use href="#i-play"/></svg></button>`:''}
+          <svg class="ico"><use href="#i-refresh"/></svg></button>`:''}
         <button class="job-act ${isPaused?'paused':''}" data-act="pause" data-id="${v.id}"
           title="${isPaused?'继续任务':'暂停任务'}" aria-label="${isPaused?'继续任务':'暂停任务'}"
           ${canPause||isPaused?'':'disabled'}>
@@ -280,7 +421,7 @@ async function loadList(){
   }).join("");
   box.querySelectorAll(".job").forEach(el=>{
     el.onclick=()=>select(el.dataset.id);
-    el.onkeydown=e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();select(el.dataset.id);}};
+    el.onkeydown=e=>{if(e.target!==el)return;if(e.key==="Enter"||e.key===" "){e.preventDefault();select(el.dataset.id);}};
   });
   // 操作按钮：阻止冒泡，避免触发行选中
   box.querySelectorAll(".job-act").forEach(btn=>{
@@ -316,7 +457,8 @@ async function select(id){
   closeStream(); streamOn=false;
   stopSummaryWatch();
   searchActive=false; $("#search").value="";   // 切换任务退出搜索模式
-  current=id; summary=null;
+  current=id; summary=null; lastActiveIdx=null; followEnabled=true; followSuppressedUntil=0;
+  $("#followCurrent").hidden=true;
   $("#videoTags").hidden=true;
   // 先不盲目加载视频流：任务刚建好时还没有 video_path，加载会 404 黑屏（step34 P3）
   $("#player").removeAttribute("src"); $("#player").load();
@@ -470,7 +612,7 @@ async function onExtras(){
   try{
     const d=await api(`/api/videos/${id}/timeline`);
     if(current!==id||!data||data.video.id!==id)return;
-    data.ocr=d.ocr; data.entities=d.entities; render();
+    data.ocr=d.ocr; render();
   }catch(e){}
 }
 function onStatus(m){
@@ -481,6 +623,7 @@ function onStatus(m){
   else if(m.stage==='继续处理'){ $("#stageText").textContent='继续处理中…'; loadList(); }
 }
 function showSummaryPending(){
+  $("#stageText").textContent='生成总结中';
   $("#sumModel").textContent='生成中…';
   $("#sumBody").innerHTML='<div class="empty">视频分析完成，AI 正在生成总结…<br>（通常 10–40 秒，完成后自动显示）</div>';
 }
@@ -566,7 +709,7 @@ function openStream(id, since, after){
     switch(m.type){
       case 'segment': onSegment(m); break;
       case 'ready': onReady(id); break;
-      case 'stage': $("#stageText").textContent='处理中 · '+(m.stage||'');
+      case 'stage': $("#stageText").textContent=m.stage||'处理中';
                     if(m.progress!=null) updateProgress(m.progress); break;
       case 'speakers': onSpeakers(m); break;
       case 'extras': onExtras(); break;
@@ -649,6 +792,7 @@ function renderSummary(){
     `<a class="src-link" href="${esc(safeUrl(src.url))}" target="_blank" rel="noopener">↗ ${esc(src.title||src.url)}</a>`).join("")}</div>`;
   const sc=s.scoring||{};
   html+=`<div class="sum-note">重要度 0–100（实体≥${sc.min_entity||50}、要点≥${sc.min_highlight||45}）：≥85 核心 · 70–84 重点 · 50–69 提及；未通过原文验证的结果已隐藏。</div>`;
+  if(Number.isFinite(sc.total_ms)) html+=`<div class="sum-note">总结耗时 ${(sc.total_ms/1000).toFixed(1)}s · 检索 ${(sc.search_ms/1000).toFixed(1)}s · 分段 ${(sc.map_ms/1000).toFixed(1)}s · 汇总 ${(sc.reduce_ms/1000).toFixed(1)}s</div>`;
   if(sc.layered) html+=`<div class="sum-note">已对全部 ${sc.segments_total||0} 段做分层总结（覆盖开头/中间/结尾）${sc.degraded?'；部分分段分析失败，已自动降级为均匀采样':'；耗时与调用次数高于短视频'}。</div>`;
   html+='</div>';
   $("#sumBody").innerHTML=html;
@@ -680,22 +824,55 @@ refreshBtn.onclick=async()=>{
   finally{ refreshBtn.disabled=false; refreshBtn.innerHTML=refreshHTML; }
 };
 
+function centerActiveSubtitle(){
+  const pane=$("#pane"), on=pane.querySelector(".row.on");
+  if(!on)return;
+  const rowRect=on.getBoundingClientRect(), paneRect=pane.getBoundingClientRect();
+  const top=pane.scrollTop+rowRect.top-paneRect.top+rowRect.height/2-pane.clientHeight/2;
+  followScroll=true;
+  pane.scrollTo({top,behavior:"auto"});
+  requestAnimationFrame(()=>{followScroll=false;});
+}
+$("#player").addEventListener("seeking",()=>{followSuppressedUntil=Number.POSITIVE_INFINITY;});
+$("#player").addEventListener("seeked",()=>{followSuppressedUntil=performance.now()+1000;});
 $("#player").addEventListener("timeupdate",()=>{
-  if(tab!=="asr"||!data)return;
-  const t=$("#player").currentTime; let idx=-1;
-  data.segments.forEach((s,i)=>{if(s.start<=t&&t<=s.end+0.3)idx=i;});
-  document.querySelectorAll("#pane .row").forEach((el,i)=>el.classList.toggle("on",i===idx));
-  const on=document.querySelector("#pane .row.on"); if(on)on.scrollIntoView({block:"nearest"});
+  const player=$("#player");
+  if(tab!=="asr"||!data||searchActive)return;
+  const t=player.currentTime; let activeIdx=null;
+  data.segments.forEach((s,i)=>{if(s.start<=t&&t<=s.end+0.3)activeIdx=s.idx??i;});
+  document.querySelectorAll("#pane .row").forEach(el=>
+    el.classList.toggle("on",Number(el.dataset.i)===activeIdx));
+  if(player.paused||player.seeking||!followEnabled||
+     performance.now()<followSuppressedUntil||activeIdx===lastActiveIdx)return;
+  lastActiveIdx=activeIdx;
+  centerActiveSubtitle();
 });
+$("#pane").addEventListener("scroll",()=>{
+  if(followScroll)return;
+  followEnabled=false; $("#followCurrent").hidden=false;
+});
+$("#followCurrent").onclick=()=>{
+  followEnabled=true; $("#followCurrent").hidden=true; lastActiveIdx=null;
+  centerActiveSubtitle();
+};
 function switchTab(el){
-  document.querySelectorAll(".tab").forEach(t=>{t.classList.toggle("on",t===el);t.setAttribute("aria-selected",t===el);});
-  tab=el.dataset.tab;
+  document.querySelectorAll(".tab").forEach(t=>{t.classList.toggle("on",t===el);t.setAttribute("aria-selected",t===el);t.tabIndex=t===el?0:-1;});
+  tab=el.dataset.tab; lastActiveIdx=null;
   searchActive=false;                    // 切换标签退出搜索模式
   $("#search").value="";
   renderPane();
 }
 $("#tabs").addEventListener("click",e=>{if(e.target.classList.contains("tab"))switchTab(e.target);});
-$("#tabs").addEventListener("keydown",e=>{if((e.key==="Enter"||e.key===" ")&&e.target.classList.contains("tab")){e.preventDefault();switchTab(e.target);}});
+$("#tabs").addEventListener("keydown",e=>{
+  if(!e.target.classList.contains("tab"))return;
+  const tabs=[...document.querySelectorAll(".tab")];
+  const currentTab=tabs.indexOf(e.target);
+  if(e.key==="ArrowLeft"||e.key==="ArrowRight"){
+    e.preventDefault();
+    const next=tabs[(currentTab+(e.key==="ArrowRight"?1:-1)+tabs.length)%tabs.length];
+    switchTab(next); next.focus();
+  }else if(e.key==="Enter"||e.key===" "){e.preventDefault();switchTab(e.target);}
+});
 /* ---- 步骤7b：转写/画面文字搜索 ---- */
 let searchTimer=null, searchSeq=0;
 async function doSearch(){
@@ -786,7 +963,7 @@ $("#continueBtn").onclick=async()=>{
   if(current!==id) return;   // 请求期间已切走：不得改动当前任务
   // 后台从头重跑（旧结果已备份、主表清空）：游标必须清零并重连 SSE
   lastIdx=-1; lastSeq=0; resumeWaitId=null;
-  if(data){ data.segments=[]; data.ocr=[]; data.entities=[]; data.llm_entities=[]; }
+  if(data){ data.segments=[]; data.ocr=[]; data.llm_entities=[]; }
   render();   // 清空旧段落/OCR/实体，避免新段与旧行交错
   $("#sumBody").innerHTML='<div class="empty">继续处理中…</div>';
   $("#sumModel").textContent='';
@@ -797,5 +974,10 @@ $("#continueBtn").onclick=async()=>{
   $("#sumState").textContent='继续处理中…';
   loadList();
 };
+$("#taskSearch").addEventListener("input",()=>{
+  clearTimeout(taskFilterTimer);
+  taskFilterTimer=setTimeout(()=>{taskQuery=$("#taskSearch").value.trim().toLowerCase();loadList();},200);
+});
+$("#platformFilter").addEventListener("change",e=>{taskPlatform=e.target.value;loadList();});
+$("#statusFilter").addEventListener("change",e=>{taskStatus=e.target.value;loadList();});
 loadList(); loadSettings();
-setInterval(()=>{if(current&&data)loadList();},4000);

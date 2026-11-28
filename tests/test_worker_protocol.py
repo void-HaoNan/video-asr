@@ -72,7 +72,6 @@ class WorkerProtocolTest(unittest.TestCase):
         with control._lock:
             control._flags.clear()
             control._prev_status.clear()
-            control._running.clear()
         self.addCleanup(self._restore_module_state)
         db.init()
         self.vids = []
@@ -301,13 +300,6 @@ class WorkerProtocolTest(unittest.TestCase):
             self.assertFalse(control.resume(vid))
         self.assertEqual(db.get(vid)["status"], "done")
 
-    def test_worker_resume_submits_even_when_still_marked_running(self):
-        vid = self._task("paused")
-        control.mark_running(vid)       # 模拟让出后尚未 unmark_running 的竞态窗口
-        self.assertTrue(worker.resume(vid))
-        self.assertEqual(worker._q.items, [vid])
-        self.assertEqual(db.get(vid)["status"], "processing")
-
     def test_checkpoint_still_cancels_deleted_task(self):
         vid = self._task("processing")
         with db.conn() as conn:
@@ -386,7 +378,6 @@ class WorkerProtocolTest(unittest.TestCase):
         self.assertEqual(calls, [paused, following])
         self.assertEqual(db.get(paused)["status"], "paused")
         self.assertIsNone(db.get(paused)["error"])
-        self.assertFalse(control.is_running(paused))
 
     def test_pause_after_entry_preserves_staging_for_resume(self):
         vid = self._task("processing")
@@ -479,7 +470,6 @@ class WorkerProtocolTest(unittest.TestCase):
                 mock.patch.object(pipeline, "extract_audio",
                                   return_value=os.path.join(self.temp.name, "work", vid, "audio.wav")), \
                 mock.patch.object(pipeline.asr_config, "resolve", return_value={"backend": "local"}), \
-                mock.patch.object(pipeline.asr_config, "effective_backend", return_value="local"), \
                 mock.patch.object(pipeline, "transcribe",
                                   return_value={"segments": [{"start": 0.0, "end": 1.0, "text": "hi"}],
                                                 "backend": "local"}), \
@@ -526,7 +516,6 @@ class WorkerProtocolTest(unittest.TestCase):
                 mock.patch.object(pipeline, "extract_audio",
                                   return_value=os.path.join(self.temp.name, "work", vid, "audio.wav")), \
                 mock.patch.object(pipeline.asr_config, "resolve", return_value={"backend": "local"}), \
-                mock.patch.object(pipeline.asr_config, "effective_backend", return_value="local"), \
                 mock.patch.object(pipeline, "transcribe",
                                   return_value={"segments": [{"start": 0.0, "end": 1.0, "text": "hi"}],
                                                 "backend": "local"}), \
@@ -541,7 +530,6 @@ class WorkerProtocolTest(unittest.TestCase):
         # 暂停命中最终 done 前：保持 paused，worker 按让出处理，不标 failed
         self.assertEqual(db.get(vid)["status"], "paused")
         self.assertIsNone(db.get(vid)["error"])
-        self.assertFalse(control.is_running(vid))
 
         # resume 后重新入队，可从头重跑
         self.assertTrue(worker.resume(vid))
@@ -573,7 +561,6 @@ class WorkerProtocolTest(unittest.TestCase):
                 mock.patch.object(pipeline, "extract_audio",
                                   return_value=os.path.join(self.temp.name, "work", vid, "audio.wav")), \
                 mock.patch.object(pipeline.asr_config, "resolve", return_value={"backend": "local"}), \
-                mock.patch.object(pipeline.asr_config, "effective_backend", return_value="local"), \
                 mock.patch.object(pipeline, "transcribe", side_effect=transcribe_then_fail):
             with self.assertRaises(pipeline._Paused):
                 pipeline.process(vid)
@@ -604,7 +591,6 @@ class WorkerProtocolTest(unittest.TestCase):
                 mock.patch.object(pipeline, "extract_audio",
                                   return_value=os.path.join(self.temp.name, "work", vid, "audio.wav")), \
                 mock.patch.object(pipeline.asr_config, "resolve", return_value={"backend": "local"}), \
-                mock.patch.object(pipeline.asr_config, "effective_backend", return_value="local"), \
                 mock.patch.object(pipeline, "transcribe",
                                   side_effect=pipeline.ASRError("模拟转写失败")):
             pipeline.process(vid)

@@ -44,7 +44,6 @@ def _handle(vid):
     # 不可运行状态：排队期间被暂停/完成/失败，取出后直接跳过
     if v["status"] not in db.RUNNABLE_STATUSES:
         return
-    control.mark_running(vid)
     try:
         try:
             pipeline.process(vid)
@@ -67,7 +66,6 @@ def _handle(vid):
     except Exception as e:
         _fail(vid, e)
     finally:
-        control.unmark_running(vid)
         _clear_finished_pause(vid)
 
 
@@ -143,8 +141,7 @@ def pause(vid):
 def resume(vid):
     """继续：清标志；只要回到可运行状态就无条件重新入队（submit 内部去重）。
 
-    不依赖 is_running：让出后到 unmark_running 之前存在竞态窗口，此时
-    resume 若判断 is_running 而跳过入队，任务会卡在 processing 无人处理。
+    让出与 resume 的任何交错都通过队列去重收口，不额外维护运行集合。
     """
     ok = control.resume(vid)
     if ok:

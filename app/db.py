@@ -438,6 +438,7 @@ DEFAULT_SETTINGS = {
     "ocr_enabled": True,
     # ---- 语音转文字（ASR）配置 ----
     "asr_backend": "local",     # local=本地 faster-whisper；doubao=豆包云 ASR（失败自动回退本地）
+    "diarization_enabled": False,
     "asr_doubao_key": "",       # 豆包 API Key，加密存储（DPAPI）
     "asr_doubao_resource_id": "volc.seedasr.auc",
     "asr_doubao_boosting_id": "",   # 控制台热词表 ID（可选）

@@ -393,5 +393,19 @@ class CancellationTest(_DispatchTestBase):
         self.assertFalse(holder["model"].iterable.closed)
 
 
+class CloudSpeakerSettingTest(_DispatchTestBase):
+    def test_enable_speaker_info_follows_configuration(self):
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                body = self._doubao_result_body([])
+                with mock.patch.object(asr_backends, "_post",
+                                       side_effect=self._post_sequence(body)) as post, \
+                        mock.patch.object(asr_backends.time, "sleep"):
+                    asr_backends.transcribe_doubao(self.audio, self._doubao_conf(
+                        enable_speaker_info=enabled))
+                payload = post.call_args_list[0].args[1]
+                self.assertIs(payload["request"]["enable_speaker_info"], enabled)
+
+
 if __name__ == "__main__":
     unittest.main()

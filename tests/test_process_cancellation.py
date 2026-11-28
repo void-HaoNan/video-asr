@@ -157,7 +157,6 @@ class PipelineProcessCancellationTest(unittest.TestCase):
         with control._lock:
             control._flags.clear()
             control._prev_status.clear()
-            control._running.clear()
         self.addCleanup(self._restore)
         db.init()
         self.vids = []
@@ -197,7 +196,6 @@ class PipelineProcessCancellationTest(unittest.TestCase):
             mock.patch.object(pipeline, "extract_audio",
                               return_value=os.path.join(self.temp.name, "work", vid, "audio.wav")),
             mock.patch.object(pipeline.asr_config, "resolve", return_value={"backend": "local"}),
-            mock.patch.object(pipeline.asr_config, "effective_backend", return_value="local"),
         ]
 
     def test_asr_cancelled_when_paused_yields_and_keeps_paused(self):
@@ -241,6 +239,22 @@ class PipelineProcessCancellationTest(unittest.TestCase):
                 pipeline.process(vid)
 
         self.assertIsNone(db.get(vid))
+
+    def test_deleted_segment_callback_raises_canceled_immediately(self):
+        vid, video = self._task()
+
+        def transcribe_delete(audio, asr_cfg, models_dir, on_segment=None, **kwargs):
+            with db.conn() as conn:
+                conn.execute("DELETE FROM videos WHERE id=?", (vid,))
+            on_segment({"start": 0.0, "end": 1.0, "text": "deleted"}, 0)
+
+        with contextlib.ExitStack() as stack:
+            for patch in self._common_patches(self._cfg(), vid):
+                stack.enter_context(patch)
+            stack.enter_context(mock.patch.object(pipeline, "transcribe",
+                                                  side_effect=transcribe_delete))
+            with self.assertRaises(pipeline._Canceled):
+                pipeline.process(vid)
 
     def test_ocr_cancelled_skips_persistence_and_yields(self):
         vid, video = self._task()

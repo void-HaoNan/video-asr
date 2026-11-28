@@ -6,7 +6,6 @@ import os
 import queue
 import re
 import shutil
-import sqlite3
 import sys
 import time
 from urllib.parse import urlsplit
@@ -29,7 +28,6 @@ import pipeline
 import worker
 import llm_summary
 import metadata
-import websearch
 import asr_config
 
 app = FastAPI(title="视频信息提取", docs_url="/api/docs")
@@ -55,7 +53,7 @@ MEDIA_EXTENSIONS = VIDEO_EXTENSIONS | AUDIO_EXTENSIONS
 MAX_SETTING_STR_LEN = 512
 
 # 需要布尔类型的设置键；其余非密钥字符串键在 PUT 时强制为 str。
-BOOL_SETTING_KEYS = {"web_search", "ocr_enabled"}
+BOOL_SETTING_KEYS = {"web_search", "ocr_enabled", "diarization_enabled"}
 
 # Origin / Sec-Fetch-Site 防护只作用于会改变状态的方法，GET/SSE 不受影响。
 STATE_CHANGING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
@@ -678,26 +676,31 @@ def put_settings(req: SettingsReq):
 
 
 @app.post("/api/settings/test")
-def test_settings():
+def test_settings(req: SettingsReq | None = None):
     try:
+        values = req.values if req else None
+        if values is not None:
+            _validate_settings(values)
         content, model, provider = llm_summary._call_llm([
             {"role": "user", "content": "只回复两个字：可用"}
-        ], timeout=30, json_mode=False)
+        ], timeout=30, json_mode=False, config=values)
         return {"ok": True, "model": model, "reply": content[:40]}
     except Exception as e:
         return {"ok": False, "error": str(e)[:300]}
 
 
-def _asr_conf_from_settings():
-    """读取当前生效的 ASR 配置（数据库设置覆盖 config.json）。"""
+def _asr_conf_from_settings(overrides=None):
+    """读取当前生效的 ASR 配置；测试时可使用未保存的草稿。"""
     cfg = pipeline.load_config()
-    return asr_config.resolve(cfg)
+    return asr_config.resolve(cfg, overrides=overrides)
 
 
 @app.post("/api/settings/test-asr")
-def test_asr():
+def test_asr(req: SettingsReq | None = None):
     """测试豆包 ASR 配置是否可用：仅做鉴权与提交探测，不等待完整转写。"""
-    conf = _asr_conf_from_settings()
+    if req is not None:
+        _validate_settings(req.values)
+    conf = _asr_conf_from_settings(req.values if req else None)
     doubao = conf.get("doubao") or {}
     key = (doubao.get("api_key") or "").strip()
     if not key:
@@ -721,13 +724,6 @@ def test_asr():
             os.remove(path)
         except Exception:
             pass
-
-
-# ------------------------------------------------------------------ 联网搜索
-@app.get("/api/search/web")
-def web_search(q: str, limit: int = 5):
-    results = websearch.search(q, min(max(limit, 1), 10))
-    return {"items": results, "query": q, "source": "cn.bing.com"}
 
 
 # ------------------------------------------------------------------ 总结
@@ -768,10 +764,3 @@ def summarize(vid: str, force: bool = False):
         raise HTTPException(500, msg)
     finally:
         lock.release()
-
-
-@app.delete("/api/videos/{vid}/summary")
-def reset_summary(vid: str):
-    with db.conn() as c:
-        c.execute("DELETE FROM summaries WHERE video_id=?", (vid,))
-    return {"ok": True}

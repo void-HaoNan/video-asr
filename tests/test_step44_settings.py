@@ -90,10 +90,9 @@ class ForcedFallbackTest(unittest.TestCase):
             with self.assertRaises(asr_backends.ASRError):
                 asr_backends.transcribe("dummy.wav", {"backend": "local", "local": {}}, "models")
 
-    def test_effective_backend_ignores_retired_switch(self):
-        # 老配置里残留 cloud_enabled=False 也不再影响实际后端
-        self.assertEqual(asr_config.effective_backend(
-            {"backend": "doubao", "cloud_enabled": False}), "doubao")
+    def test_resolve_ignores_retired_switch(self):
+        self.assertEqual(asr_config.resolve(
+            {"asr": {"backend": "doubao", "cloud_enabled": False}})["backend"], "doubao")
 
 
 if __name__ == "__main__":

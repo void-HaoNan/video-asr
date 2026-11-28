@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 """处理时长（started_at/finished_at）：旧库自动补列迁移与字段读写回归。"""
 import os
-import sqlite3
 import sys
 import tempfile
 import unittest

@@ -12,7 +12,9 @@ import json
 import os
 import re
 import threading
+import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 import db
 import websearch
@@ -104,17 +106,21 @@ SYSTEM_PROMPT = """你是一位严谨的视频内容分析师。你会收到视�
 }"""
 
 
-def _resolve_config():
+def _resolve_config(overrides=None):
     s = db.get_settings()
-    api_key = db.get_setting("api_key", "") or os.environ.get("DEEPSEEK_API_KEY", "")
-    base = (db.get_setting("api_base", "") or s["api_base"]).rstrip("/")
-    model = db.get_setting("model", "") or s["model"]
-    provider = db.get_setting("provider", "") or s["provider"]
+    def value(key):
+        if overrides is not None and key in overrides:
+            return overrides[key]
+        return db.get_setting(key, "")
+    api_key = value("api_key") or os.environ.get("DEEPSEEK_API_KEY", "")
+    base = (value("api_base") or s["api_base"]).rstrip("/")
+    model = value("model") or s["model"]
+    provider = value("provider") or s["provider"]
     return base, api_key, model, provider
 
 
-def _call_llm(messages, timeout=180, json_mode=True):
-    base, api_key, model, provider = _resolve_config()
+def _call_llm(messages, timeout=180, json_mode=True, config=None):
+    base, api_key, model, provider = _resolve_config(config)
     if not api_key:
         raise SummarizeError("未配置 API Key：请在右上角设置中填写，或设置环境变量 DEEPSEEK_API_KEY")
     url = base + "/chat/completions" if not base.endswith("/chat/completions") else base
@@ -230,7 +236,8 @@ def _map_chunks(chunks):
     merged = {"highlights": [], "chapters": [], "entities": [], "tools": []}
     digests = []
     ok_chunks = 0
-    for i, (seg_text, ocr_text, t0) in enumerate(chunks):
+    def run_chunk(item):
+        i, (seg_text, ocr_text, t0) = item
         user = f"【第 {i+1}/{len(chunks)} 段 · 起点 {t0}s】\n转写：\n{seg_text}"
         if ocr_text:
             user += f"\n画面文字：\n{ocr_text}"
@@ -239,19 +246,25 @@ def _map_chunks(chunks):
                 {"role": "system", "content": CHUNK_SYSTEM_PROMPT},
                 {"role": "user", "content": user},
             ], timeout=180)
-            d = _parse_llm_json(content)
+            return t0, _parse_llm_json(content)
         except Exception:
-            continue                      # 单片失败（网络/解析）跳过，不影响其它片
-        ok_chunks += 1
-        for key in ("highlights", "chapters", "entities"):
-            vals = d.get(key) or []
-            if isinstance(vals, list):
-                merged[key].extend([x for x in vals if isinstance(x, dict)])
-        tools = d.get("tools") or []
-        if isinstance(tools, list):
-            merged["tools"].extend([str(t) for t in tools if isinstance(t, str)])
-        if d.get("digest"):
-            digests.append(f"[{t0}s] {d['digest']}")
+            return t0, None
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = executor.map(run_chunk, enumerate(chunks))
+        for t0, d in results:
+            if d is None:
+                continue
+            ok_chunks += 1
+            for key in ("highlights", "chapters", "entities"):
+                vals = d.get(key) or []
+                if isinstance(vals, list):
+                    merged[key].extend([x for x in vals if isinstance(x, dict)])
+            tools = d.get("tools") or []
+            if isinstance(tools, list):
+                merged["tools"].extend([str(t) for t in tools if isinstance(t, str)])
+            if d.get("digest"):
+                digests.append(f"[{t0}s] {d['digest']}")
 
     # 合成文本：片摘要 + 各片要点（保留时间戳，供 Reduce 生成 chapters/highlights）
     parts = ["【分段摘要（按时间顺序）】\n" + "\n".join(digests)]
@@ -272,7 +285,7 @@ def _map_chunks(chunks):
     return "\n\n".join(parts), merged, ok_chunks
 
 
-def _build_prompt(vid, asr_override=None, ocr_override=None, hint=None):
+def _build_prompt(vid, asr_override=None, ocr_override=None, hint=None, timings=None):
     tl = db.get_timeline(vid)
     segs = tl["segments"]
     ocrs = tl["ocr"]
@@ -319,7 +332,10 @@ def _build_prompt(vid, asr_override=None, ocr_override=None, hint=None):
             for w in re.findall(r"[A-Z][A-Za-z0-9\-]{2,15}", asr_text[:3000])[:3]:
                 queries.append(w)
         if queries:
-            sources = websearch.search_many(queries, limit=2, max_total=4)  # step44：预算收紧
+            started = time.monotonic()
+            sources = websearch.search_many(queries, limit=2, max_total=4)
+            if timings is not None:
+                timings["search_ms"] = round((time.monotonic() - started) * 1000)
 
     try:
         tags = json.loads(v.get("tags") or "[]")
@@ -403,6 +419,8 @@ def summarize(vid, save=True):
     """执行总结；成功时写入 summaries 表并返回 dict。
     步骤6：长视频自动走分层（map-reduce），短视频保持原单次调用。
     """
+    total_started = time.monotonic()
+    timings = {"search_ms": 0, "map_ms": 0, "reduce_ms": 0}
     # 判断是否需要分层
     tl = db.get_timeline(vid)
     segs = tl["segments"]
@@ -411,16 +429,21 @@ def summarize(vid, save=True):
     asr_override = None
     map_ok = 0
     degraded = False
+    chunks = []
     if layered:
         chunks = _split_chunks(segs, tl["ocr"])
         if chunks:
+            map_started = time.monotonic()
             asr_override, _, map_ok = _map_chunks(chunks)
+            timings["map_ms"] = round((time.monotonic() - map_started) * 1000)
             # 降级保护：成功片不足一半时，分层结果不可信，改用全量均匀采样文本
             # （仍覆盖开头/中间/结尾，优于原 segs[:600] 的纯头部截断）
             if map_ok < max(1, len(chunks) // 2):
                 asr_override = _uniform_sample_text(segs)
                 degraded = True
-    prompt, sources = _build_prompt(vid, asr_override=asr_override)
+    prompt, sources = _build_prompt(vid, asr_override=asr_override, timings=timings)
+    reduce_started = time.monotonic()
+    parse_retries = 0
     content, model, provider = _call_llm([
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": prompt},
@@ -428,12 +451,14 @@ def summarize(vid, save=True):
     try:
         data = _parse_llm_json(content)
     except SummarizeError:
+        parse_retries += 1
         # 偶发输出截断：重来一次，明确要求完整 JSON
         content, model, provider = _call_llm([
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": prompt + "\n上次输出不是合法 JSON，请只输出一个完整、合法的 JSON 对象，不要省略引号或括号。"},
         ])
         data = _parse_llm_json(content)
+    timings["reduce_ms"] = round((time.monotonic() - reduce_started) * 1000)
 
     def arr(k):
         v = data.get(k) or []
@@ -514,7 +539,10 @@ def summarize(vid, save=True):
         "scoring": {"min_entity": MIN_ENTITY_SCORE, "min_highlight": MIN_HIGHLIGHT_SCORE,
                     "dropped": dropped, "rule": "证据校验 + 0-100 重要性评分",
                     "layered": bool(layered), "degraded": degraded,
-                    "segments_total": len(segs), "chars_total": total_chars},
+                    "segments_total": len(segs), "chars_total": total_chars,
+                    **timings, "total_ms": round((time.monotonic() - total_started) * 1000),
+                    "parse_retries": parse_retries,
+                    "chunks_total": len(chunks), "chunks_ok": map_ok},
         "raw": content,
         "model": model,
         "provider": provider,

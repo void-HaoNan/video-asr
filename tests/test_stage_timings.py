@@ -71,7 +71,6 @@ class StageTimingPipelineTest(unittest.TestCase):
                 mock.patch.object(pipeline.metadata, "cover_from_video", return_value=None), \
                 mock.patch.object(pipeline, "extract_audio", return_value="audio.wav"), \
                 mock.patch.object(pipeline.asr_config, "resolve", return_value={"backend": "local"}), \
-                mock.patch.object(pipeline.asr_config, "effective_backend", return_value="local"), \
                 mock.patch.object(pipeline, "transcribe", return_value={
                     "backend": "local", "segments": [{"start": 0.0, "end": 1.0, "text": "hello"}]
                 }), \
@@ -100,7 +99,6 @@ class DiarizationDefaultTest(StageTimingPipelineTest):
                 mock.patch.object(pipeline.metadata, "cover_from_video", return_value=None), \
                 mock.patch.object(pipeline, "extract_audio", return_value="audio.wav"), \
                 mock.patch.object(pipeline.asr_config, "resolve", return_value={"backend": "local"}), \
-                mock.patch.object(pipeline.asr_config, "effective_backend", return_value="local"), \
                 mock.patch.object(pipeline, "transcribe", return_value={
                     "backend": "local", "segments": [{"start": 0.0, "end": 1.0, "text": "hello"}]
                 }), \

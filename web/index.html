@@ -15,6 +15,7 @@
   <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v5M14 11v5"/></symbol>
   <symbol id="i-pause" viewBox="0 0 24 24"><path d="M9 5v14M15 5v14"/></symbol>
   <symbol id="i-play" viewBox="0 0 24 24"><path d="m7 4 13 8-13 8V4z" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2 6"/><path d="M20 4v7h-7"/></symbol>
   <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></symbol>
   <symbol id="i-eye-off" viewBox="0 0 24 24"><path d="M3 3l18 18M10.6 5.2A10.6 10.6 0 0 1 12 5c6.4 0 10 7 10 7a17 17 0 0 1-3 3.7M6.6 6.6C3.9 8.4 2 12 2 12s3.6 7 10 7a10.7 10.7 0 0 0 4.5-1M9.9 9.9a3 3 0 0 0 4.2 4.2"/></symbol>
   <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
@@ -26,91 +27,59 @@
   <input id="url" placeholder="粘贴视频链接（抖音 / B站 / YouTube），或本地文件路径" aria-label="视频链接" />
   <button class="btn" id="go"><svg class="ico sm"><use href="#i-download"/></svg> 导入</button>
   <div class="top-actions">
-    <button class="icon-btn" id="settingsBtn" aria-label="打开设置" title="设置"><svg class="ico"><use href="#i-gear"/></svg></button>
+    <button class="icon-btn" id="settingsBtn" aria-label="打开设置" title="设置" aria-haspopup="dialog" aria-expanded="false"><svg class="ico"><use href="#i-gear"/></svg></button>
   </div>
 
   <div class="settings glass-panel" id="settings" role="dialog" aria-label="设置面板">
     <h3>设置 <button id="settingsClose" aria-label="关闭设置"><svg class="ico"><use href="#i-close"/></svg></button></h3>
 
-    <div class="sec accent sec-sum">总结</div>
+    <div class="sec accent sec-base">基础设置</div>
+    <div class="card">
+      <div class="setting-row"><label class="switch" for="setWeb">联网检索背景资料 <input type="checkbox" id="setWeb" /></label><button class="hint-icon" type="button" data-tip="为总结补充公开背景资料，来源链接随总结展示。" aria-label="联网检索说明">!</button></div>
+      <div class="setting-row"><label class="switch" for="setDiarization">说话人分离 <input type="checkbox" id="setDiarization" /></label><button class="hint-icon" type="button" data-tip="默认关闭；开启后会增加处理时长。豆包使用云端标签，本地转写才运行本地分离。" aria-label="说话人分离说明">!</button></div>
+      <div class="setting-row"><label class="switch" for="setOcr">画面文字识别 <input type="checkbox" id="setOcr" /></label><button class="hint-icon" type="button" data-tip="识别视频画面中的文字；任务行可单独覆盖。" aria-label="画面识别说明">!</button></div>
+    </div>
+
+    <div class="sec accent sec-sum">AI 总结模型</div>
     <div class="card">
       <div class="field-row">
-        <div class="field"><label for="setProvider">服务商</label>
-          <select id="setProvider">
-            <option value="deepseek">DeepSeek</option>
-            <option value="openai">OpenAI 兼容</option>
-          </select>
-        </div>
+        <div class="field"><label for="setProvider">服务商</label><select id="setProvider"><option value="deepseek">DeepSeek</option><option value="openai">OpenAI 兼容</option></select></div>
         <div class="field"><label for="setModel">模型</label><input id="setModel" value="deepseek-chat" /></div>
-        <div class="field"><label for="setBase">API 地址</label><input id="setBase" value="https://api.deepseek.com/v1" /></div>
       </div>
-      <div class="field">
-        <label for="setKey">API Key（留空使用环境变量）</label>
-        <input id="setKey" type="password" placeholder="sk-..." />
-      </div>
-      <div class="hintline" id="keyHint"></div>
-      <button class="btn ghost keyclear" id="setKeyClear" type="button">清除已保存密钥，改用环境变量</button>
-      <div class="field-row">
-        <label class="switch">联网检索背景资料 <input type="checkbox" id="setWeb" /></label>
-      </div>
-      <div class="hintline" style="margin-top:0">用于校正专名拼写与补充项目背景；检索来源会以链接形式展示在总结页底部（后续支持点击实体直达项目主页）。</div>
+      <div class="field"><label for="setBase">API 地址</label><input id="setBase" value="https://api.deepseek.com/v1" /></div>
+      <div class="field"><div class="field-label"><label for="setKey">API Key</label><button class="hint-icon" type="button" id="keyHint" data-tip="留空则使用已保存密钥或环境变量。" aria-label="总结密钥说明">!</button></div><input id="setKey" type="password" placeholder="sk-..." /></div>
+      <button class="btn ghost keyclear" id="setKeyClear" type="button">清除密钥</button>
+      <button class="btn ghost model-test" id="setTest" type="button">测试连接</button>
+      <div class="set-msg" id="sumTestMsg" role="status"></div>
     </div>
 
-    <div class="sec accent sec-asr">转写</div>
+    <div class="sec accent sec-asr">字幕转写模型</div>
     <div class="card">
-      <div class="field">
-        <label for="setAsrBackend">转写引擎</label>
-        <select id="setAsrBackend">
-          <option value="local">本地 faster-whisper（默认，零成本）</option>
-          <option value="doubao">豆包云 ASR（专名更准，按量计费）</option>
-        </select>
-      </div>
-      <div class="hintline" style="margin-top:0">选择豆包时若云转写失败，将自动回退本地继续处理；实际使用的引擎显示在任务行。</div>
+      <div class="field"><div class="field-label"><label for="setAsrBackend">转写引擎</label><button class="hint-icon" type="button" data-tip="本地转写逐段上屏；豆包为云端批处理。云失败时自动回退本地。" aria-label="转写引擎说明">!</button></div>
+        <select id="setAsrBackend"><option value="local">本地 faster-whisper</option><option value="doubao">豆包云 ASR</option></select></div>
       <div id="asrCloudBox">
-        <div class="field">
-          <label for="setAsrKey">豆包 API Key（留空使用环境变量）</label>
-          <input id="setAsrKey" type="password" placeholder="火山引擎 API Key" />
-        </div>
-        <div class="hintline" id="asrKeyHint"></div>
-        <button class="btn ghost keyclear" id="setAsrKeyClear" type="button">清除豆包密钥，改用环境变量</button>
-        <details class="adv">
-          <summary>进阶选项（普通视频无需设置）</summary>
-          <div class="field-row">
-            <div class="field"><label for="setAsrBoosting">热词表 ID</label><input id="setAsrBoosting" placeholder="在语音平台创建后填写" /></div>
-            <div class="field"><label for="setAsrCorrect">替换词表 ID</label><input id="setAsrCorrect" placeholder="在语音平台创建后填写" /></div>
-          </div>
-        </details>
-        <button class="btn ghost keyclear" id="setAsrTest" type="button">测试豆包连接</button>
+        <div class="field"><div class="field-label"><label for="setAsrKey">豆包 API Key</label><button class="hint-icon" type="button" id="asrKeyHint" data-tip="留空则使用已保存密钥或环境变量。" aria-label="豆包密钥说明">!</button></div><input id="setAsrKey" type="password" placeholder="火山引擎 API Key" /></div>
+        <button class="btn ghost keyclear" id="setAsrKeyClear" type="button">清除密钥</button>
+        <details class="adv"><summary>高级选项</summary><div class="field-row">
+          <div class="field"><label for="setAsrBoosting">热词表 ID</label><input id="setAsrBoosting" /></div>
+          <div class="field"><label for="setAsrCorrect">替换词表 ID</label><input id="setAsrCorrect" /></div>
+        </div></details>
+        <button class="btn ghost model-test" id="setAsrTest" type="button">测试连接</button>
+        <div class="set-msg" id="asrTestMsg" role="status"></div>
       </div>
     </div>
 
-    <div class="sec accent sec-ocr">画面识别</div>
-    <div class="card">
-      <label class="switch">画面文字识别（OCR）<input type="checkbox" id="setOcr" /></label>
-      <div class="hintline" style="margin-top:0">新建任务默认开启；可在每个任务行单独覆盖</div>
-    </div>
+    <div class="sec accent sec-ocr">画面识别模型</div>
+    <div class="card model-info"><span>RapidOCR</span><span class="sub">本地 ONNX</span><button class="hint-icon" type="button" data-tip="使用本地 RapidOCR 模型识别画面文字，无需云端密钥。" aria-label="画面模型说明">!</button></div>
 
-    <div class="sec accent sec-theme">外观</div>
-    <div class="card">
-      <div class="field"><label>强调色</label>
-        <div class="swatches" style="display:flex;gap:var(--s2)">
-          <button class="swatch" data-a="blue" aria-label="蓝色主题"></button>
-          <button class="swatch" data-a="violet" aria-label="靛紫主题"></button>
-          <button class="swatch" data-a="teal" aria-label="青色主题"></button>
-          <button class="swatch" data-a="amber" aria-label="琥珀主题"></button>
-          <button class="icon-btn" id="darkToggle" aria-label="切换深浅模式" style="margin-left:auto"><svg class="ico"><use href="#i-contrast"/></svg></button>
-        </div>
-      </div>
-    </div>
+    <div class="sec accent sec-theme">主题外观</div>
+    <div class="card"><div class="field"><label>强调色</label><div class="swatches" style="display:flex;gap:var(--s2)">
+      <button class="swatch" data-a="blue" aria-label="蓝色主题"></button><button class="swatch" data-a="violet" aria-label="靛紫主题"></button>
+      <button class="swatch" data-a="teal" aria-label="青色主题"></button><button class="swatch" data-a="amber" aria-label="琥珀色主题"></button>
+      <button class="icon-btn" id="darkToggle" aria-label="切换深浅模式" style="margin-left:auto"><svg class="ico"><use href="#i-contrast"/></svg></button>
+    </div></div></div>
 
-    <!-- 保存操作条常驻底部：面板内容再长也能随时保存，不必回滚找按钮 -->
-    <div class="set-sticky">
-      <div class="set-actions">
-        <button class="btn ghost" id="setTest">测试连接</button>
-        <button class="btn" id="setSave">保存设置</button>
-      </div>
-      <div class="hintline" id="setMsg"></div>
-    </div>
+    <div class="set-sticky"><button class="btn" id="setSave">保存设置</button><div class="set-msg" id="setMsg" role="status"></div></div>
   </div>
 </header>
 
@@ -122,26 +91,36 @@
 <main>
   <section class="panel left glass-panel" aria-label="任务列表">
     <h2>任务 <span class="sub" id="taskCount"></span></h2>
+    <div class="task-filters">
+      <input id="taskSearch" placeholder="搜索任务…" aria-label="搜索任务" />
+      <div class="task-filter-row"><select id="platformFilter" aria-label="按平台筛选"><option value="all">全部平台</option></select><select id="statusFilter" aria-label="按状态筛选"><option value="all">全部状态</option><option value="active">处理中</option><option value="done">已完成</option><option value="failed">失败</option><option value="paused">已暂停</option></select></div>
+    </div>
     <div class="scroll" id="list"><div class="empty">暂无任务</div></div>
   </section>
 
   <div class="split s1" id="s1" role="separator" aria-label="调整任务列表宽度" aria-orientation="vertical"></div>
 
-  <section class="panel center glass-panel" aria-label="视频与结果">
-    <div class="player-wrap">
-      <video id="player" controls preload="metadata" aria-label="视频播放器"></video>
-      <div class="player-ph" id="playerPh" hidden><div class="ph-spin"></div><div id="playerPhText">视频准备中…</div></div>
-    </div>
-    <div id="stage"><span id="stageText" role="status" aria-live="polite">未选择视频</span><span class="live-badge" id="liveBadge" data-state="off" hidden>实时</span></div>
-    <div class="video-tags" id="videoTags" hidden></div>
-    <div class="tabs" id="tabs" role="tablist">
-      <div class="tab on" data-tab="asr" role="tab" tabindex="0" aria-selected="true">转写</div>
-      <div class="tab" data-tab="ocr" role="tab" tabindex="0" aria-selected="false">画面文字</div>
-      <div class="tab" data-tab="ent" role="tab" tabindex="0" aria-selected="false">实体</div>
-    </div>
-    <input id="search" placeholder="搜索转写或画面文字…" aria-label="搜索" />
-    <div class="scroll" id="pane"><div class="empty">导入链接后在此查看结果</div></div>
-  </section>
+  <div class="center center-stack">
+    <section class="panel video-card glass-panel" aria-label="视频">
+      <div class="player-wrap">
+        <video id="player" controls preload="metadata" aria-label="视频播放器"></video>
+        <div class="player-ph" id="playerPh" hidden><div class="ph-spin"></div><div id="playerPhText">视频准备中…</div></div>
+      </div>
+      <div id="stage"><span id="stageText" role="status" aria-live="polite">未选择视频</span><span class="live-badge" id="liveBadge" data-state="off" hidden>实时</span></div>
+      <div class="video-tags" id="videoTags" hidden></div>
+    </section>
+    <div class="stack-split" id="stackSplit" role="separator" aria-label="调整视频与字幕卡片高度" aria-orientation="horizontal" tabindex="0"></div>
+    <section class="panel transcript-card glass-panel" aria-label="转写与识别结果">
+      <div class="tabs" id="tabs" role="tablist">
+        <div class="tab on" data-tab="asr" role="tab" tabindex="0" aria-selected="true">转写</div>
+        <div class="tab" data-tab="ocr" role="tab" tabindex="-1" aria-selected="false">画面文字</div>
+        <div class="tab" data-tab="ent" role="tab" tabindex="-1" aria-selected="false">实体</div>
+      </div>
+      <input id="search" placeholder="搜索转写或画面文字…" aria-label="搜索" />
+      <div class="scroll" id="pane"><div class="empty">导入链接后在此查看结果</div></div>
+      <button class="follow-current" id="followCurrent" type="button" hidden>回到当前</button>
+    </section>
+  </div>
 
   <div class="split s2" id="s2" role="separator" aria-label="调整总结面板宽度" aria-orientation="vertical"></div>
 

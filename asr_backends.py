@@ -286,7 +286,7 @@ def _transcribe_doubao(audio_path, conf, audio_public_url=None, should_stop=None
         "audio": dict(audio_field, format="wav", rate=16000, bits=16, channel=1),
         "request": {
             "model_name": "bigmodel",
-            "enable_speaker_info": True,
+            "enable_speaker_info": bool(conf.get("enable_speaker_info", False)),
             "show_utterances": True,
             "ssd_version": str(conf.get("ssd_version", "300")),
             "enable_itn": bool(conf.get("enable_itn", True)),

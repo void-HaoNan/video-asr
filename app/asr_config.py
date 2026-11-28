@@ -8,8 +8,6 @@
   只作用于单条视频，不写回全局设置。
 未保存过的设置项回落到 config.json，保证老用户升级后行为不变。
 """
-import os
-
 import db
 
 # 数据库中 ASR 相关设置键 -> asr_conf 中的目标路径
@@ -22,9 +20,6 @@ _SETTING_MAP = {
     "asr_doubao_correct_id":   ("doubao", "correct_table_id"),
 }
 
-_BOOL_KEYS: set = set()
-
-
 def _set_path(d, path, value):
     cur = d
     for p in path[:-1]:
@@ -32,7 +27,7 @@ def _set_path(d, path, value):
     cur[path[-1]] = value
 
 
-def resolve(base_cfg):
+def resolve(base_cfg, overrides=None):
     """
     base_cfg: config.json 全量配置字典
     返回合并后的 asr 配置字典（不修改入参）。
@@ -47,21 +42,16 @@ def resolve(base_cfg):
         # 步骤5修复：仅当用户显式保存过该项才覆盖 config.json。
         # 原实现 get_setting(key,None) 在无记录时返回 DEFAULT_SETTINGS 的值，
         # 导致 config.json 的 backend/allow_fallback 被默认值静默覆盖。
-        if not db.has_setting(key):
-            continue
-        val = db.get_setting(key, None)
+        if overrides is not None and key in overrides:
+            val = overrides[key]
+        else:
+            if not db.has_setting(key):
+                continue
+            val = db.get_setting(key, None)
         if val is None or val == "":
             continue
-        if key in _BOOL_KEYS:
-            val = bool(val)
         _set_path(asr, path, val)
 
-    # 云 ASR 禁用时，实际后端强制回落本地，但保留用户选择（不改写 backend，便于重新启用即生效）
     return asr
-
-
-def effective_backend(asr_conf):
-    """计算实际生效后端：step44 后无总开关，返回配置后端本身（保留函数兼容旧调用）。"""
-    return (asr_conf.get("backend") or "local").lower()
 
 

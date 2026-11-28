@@ -134,6 +134,10 @@ POST /api/videos → worker 队列（一次一个任务，同一 vid 去重）
 | `test_ocr_status.py` | OCR running/partial/failed/skipped 状态、事件与原因独立字段、回退警告不被覆盖 |
 | `test_metadata_urls.py` | 平台识别只看主机名、URL 遇中文截断、标题清洗 |
 | `test_web_contracts.py` | 前端请求代次守卫、SSE 事件隔离、错误体解析（静态契约断言） |
+| `test_diarization_settings.py` | 分离默认关闭、设置显式覆盖 config、布尔校验 |
+| `test_ui_regressions.py` | 计时调度、字幕跟随、平台筛选、独立卡片、设置分组与键盘交互 |
+| `test_settings_draft.py` | 总结/豆包测试使用当前草稿且不写库 |
+| `test_summary_timing.py` | 总结分阶段计时、双并发、顺序聚合 |
 | `test_elapsed_time.py` | started_at/finished_at 迁移与读写 |
 | `test_step44_settings.py` | 废止设置键迁移清除、云转写固定自动回退（mock）、自动总结无条件（源码断言） |
 
@@ -172,9 +176,19 @@ POST /api/videos → worker 队列（一次一个任务，同一 vid 去重）
 
 **OCR 开关（非纯三级覆盖）**：任务级 `videos.ocr_enabled` 优先（NULL 时回落数据库 `ocr_enabled`，再缺省回落 config.json 的 `ocr.enabled`），但最终执行再与 config.json 的 `ocr.enabled` 做 AND 硬门——config 为 false 时任务级/全局开也不跑 OCR；任务级开关运行中改立即生效（实时读库，不回写）。
 
-**说话人分离默认关闭**：`diarization.enabled` 缺省或配置节缺失均为 false；需要说话人标签时须显式设为 true。该设置影响新执行/重跑，不回改已有任务结果。
+**说话人分离默认关闭**：`diarization.enabled` 缺省或配置节缺失均为 false；设置页提供全局开关，显式保存的 `diarization_enabled` 优先于 config.json。关闭时豆包 `enable_speaker_info=False`，且不回填/推送 speaker；开启豆包时直接消费云端标签，不重复运行本地分离；本地 ASR 或云回退本地才运行本地模型。云端 ASR 调用时间包含服务商内部处理，无法拆分其说话人耗时，UI 统一称“云端处理中”，不伪造分离分项。该设置影响新执行/重跑，不回改已有任务结果。
 
 **OCR 全帧并行**：默认 `max_workers=4`，每个工作线程有独立 RapidOCR 引擎、各限 `num_threads=2`；保持 `max_frames=400/max_width=1280`，持续调度、按序收集，取消时撤销 pending 且只等待正在执行的单帧。同一 127 帧视频实测基准 320.4s，4 workers 为 171.5s（约 46.5%）；该数字是本次机器观察而非普遍承诺。不采用会显著损失时间轴覆盖的 40/60 帧默认方案。
+
+### 中栏卡片交互
+
+视频与转写采用 OBS 式独立停靠卡片：中栏为独立 grid，视频卡默认占约 55% 可用高度、字幕卡占其余空间且最少 360px；卡片间支持垂直拖拽和方向键，字幕独立滚动。播放器在视频卡剩余空间内 contain 适配，不再用 16:9 内容高度挤压字幕。当前段按 segment id 高亮；正常播放且开启跟随时只在字幕卡内部居中，seek/暂停不滚动，手动滚动暂停跟随并显示“回到当前”，点击后恢复。
+
+### 任务与设置交互
+
+任务区提供标题搜索、动态平台筛选和状态筛选，新增平台无需改布局；重识使用独立圆形箭头。设置分为基础设置（联网/分离/OCR 开关）、AI 总结模型、字幕转写模型、画面识别模型、主题外观。两个模型测试按钮固定在各自卡片底部，测试当前未保存草稿且不落库；保存独立。普通说明使用支持悬停/聚焦/点击/Esc 的 `!` 提示，错误与状态就地显示。
+
+计时使用统一调度、请求代次和任务行局部更新，暂停/待确认也显示累计时长。阶段文案固定位置，本地为“实时处理中”，豆包为“云端处理中”。总结 scoring 记录 `search_ms/map_ms/reduce_ms/total_ms/parse_retries/chunks_total/chunks_ok`，分层最多 2 路并发且按序聚合。
 
 ### SSE 事件类型（`events.py` ↔ `app.js`）
 
@@ -199,12 +213,10 @@ GET  /api/videos/{vid}/events     SSE 事件流
 GET  /api/videos/{vid}/stream     视频文件
 GET  /api/videos/{vid}/cover      封面（本地缓存/按需抓取/占位图）
 GET  /api/search                    全文搜索（asr/ocr 来源）
-GET  /api/search/web                手动联网搜索
 GET  /api/settings | PUT            设置读写（密钥掩码；__CLEAR__ 清除）
-POST /api/settings/test|test-asr    总结连接/豆包连接测试
+POST /api/settings/test|test-asr    总结/豆包连接测试（可用当前未保存草稿）
 GET  /api/videos/{vid}/summary    总结读取
 POST /api/videos/{vid}/summarize  手动生成总结（`?force=1` 强制重生成）
-DELETE /api/videos/{vid}/summary  删除总结
 ```
 
 ---
@@ -269,6 +281,17 @@ DELETE /api/videos/{vid}/summary  删除总结
 | 30 | OCR num_threads 缺省/非法值为 2，1/8 边界有效；Global/Det/Cls/Rec 的 intra/inter 参数全部一致 | `test_ocr_frames.py` 的 ThreadConfigTest |
 | 31 | diarization 配置节缺失时不构造 Diarizer，任务仍完成且记录六类计时；配置模板默认 enabled=false | `test_stage_timings.py` 的 DiarizationDefaultTest |
 | 32 | OCR 默认 4 worker 并行且保持帧顺序/部分失败/取消语义；每 worker 独立引擎，1 worker 兼容旧串行路径，慢帧不阻塞空闲 worker | `test_ocr_frames.py` 的 ParallelWorkerTest |
+| 33 | 处理中/暂停/待确认都显示当前累计时长，列表重建不出现省略号；完成后显示 started_at→finished_at | `test_ui_regressions.py` + 浏览器计时验收 |
+| 34 | 设置页可读写分离布尔开关，显式保存覆盖 config，缺省关闭 | `test_diarization_settings.py` + 浏览器设置验收 |
+| 35 | 常规及宽矮视口至少完整显示 5 条字幕；播放器高度受控，极端尺寸有滚动降级；当前段按 segment id 高亮，无自动滚动 | `test_ui_regressions.py` + Playwright 多视口验收 |
+| 36 | 分栏支持鼠标/触摸/键盘并处理 pointercancel；设置支持 Esc、焦点进入/归还；嵌套按钮不触发行选择 | `test_ui_regressions.py` + 浏览器交互验收 |
+| 37 | 视频/字幕为独立卡片，字幕卡至少 360px；垂直拖拽与方向键调整，宽矮视口仍至少 5 条；seek 不跳页 | `test_ui_regressions.py` + Playwright 多视口/播放验收 |
+| 38 | 删除无消费者 API/状态/兼容包装和无效样式；转写段回调发现删除立即抛 `_Canceled`，不再维护旧 canceled 标记或 worker 运行集合 | `test_process_cancellation.py` + 全套回归 |
+| 39 | 说话人开关同时控制本地/豆包；关闭无 speaker 落库/事件，开启豆包不重复本地分离；云处理时间不拆分冒充分离耗时 | `test_asr_dispatch.py`、`test_ocr_status.py` |
+| 40 | 任务区支持动态平台/状态/标题筛选，重识圆形箭头独立于播放；计时无重复轮询和整行重建 | `test_ui_regressions.py` + 浏览器筛选验收 |
+| 41 | 设置五区、开关右对齐、说明可悬停/聚焦/点击/Esc；测试当前草稿且不落库，两个测试按钮同位 | `test_ui_regressions.py`、`test_settings_draft.py` + 浏览器验收 |
+| 42 | 正常播放字幕卡内居中；seek/暂停不滚动，手动滚动可暂停跟随并回到当前 | `test_ui_regressions.py` + Playwright 播放验收 |
+| 43 | 总结记录检索/分段/汇总/总耗时和重试；分层最多 2 路并发、保持顺序与既有降级 | `test_summary_timing.py` + 总结回归 |
 
 全套离线回归命令（结果数量以输出为准）：
 

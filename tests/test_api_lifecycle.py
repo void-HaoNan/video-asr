@@ -317,5 +317,14 @@ class AutoSummaryEventTest(_ApiTestBase):
         self.assertEqual(summaries[-1]["error"], "自动总结失败")
 
 
+class RemovedRouteTest(unittest.TestCase):
+    def test_unused_routes_are_not_registered(self):
+        self.assertNotIn("/api/search/web", [route.path for route in main.app.routes])
+        summary_delete = [route for route in main.app.routes
+                          if getattr(route, "path", "") == "/api/videos/{vid}/summary"
+                          and "DELETE" in getattr(route, "methods", set())]
+        self.assertEqual(summary_delete, [])
+
+
 if __name__ == "__main__":
     unittest.main()

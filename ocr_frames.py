@@ -16,7 +16,6 @@
 }
 """
 import difflib
-import json
 import os
 import re
 import subprocess
@@ -265,8 +264,3 @@ def run_ocr(video, frames_dir, conf, should_stop=None):
         result["status"] = "partial"
         result["error"] = f"{failed} 帧识别失败（已跳过）"
     return result
-
-
-def save(result, path):
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(result, f, ensure_ascii=False, indent=2)

@@ -3,15 +3,11 @@
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import threading
 import time
-import wave
 from contextlib import contextmanager
-
-import numpy as np
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 for _p in (BASE, os.path.dirname(os.path.abspath(__file__))):
@@ -456,6 +452,12 @@ def _auto_summary(vid):
     events.clear(vid)
 
 
+def _diarization_enabled(cfg):
+    if db.has_setting("diarization_enabled"):
+        return bool(db.get_setting("diarization_enabled", False))
+    return bool(cfg.get("diarization", {}).get("enabled", False))
+
+
 # ------------------------------------------------------------------ 主流程
 def process(vid):
     v = db.get(vid)
@@ -469,7 +471,7 @@ def process(vid):
     os.makedirs(workdir, exist_ok=True)
     _checkpoint(vid)                      # 排队中暂停：下载前停住
     timings = {}
-    db.update(vid, workdir=workdir, status="downloading", stage="下载", progress=10,
+    db.update(vid, workdir=workdir, status="downloading", stage="下载视频中", progress=10,
               started_at=db.now(), stage_timings="{}", ocr_status="pending", ocr_error=None)
 
     with _stage_timer(vid, timings, "download"):
@@ -505,7 +507,7 @@ def process(vid):
         db.update(vid, status="awaiting_confirm", stage=f"时长 {duration/3600:.1f} 小时，等待确认", progress=25)
         return
 
-    db.update(vid, stage="音频预处理", progress=30)
+    db.update(vid, stage="提取音频中", progress=30)
     with _stage_timer(vid, timings, "extract_audio"):
         audio = extract_audio(video, workdir, checkpoint)
 
@@ -519,17 +521,20 @@ def process(vid):
     override = (v.get("asr_backend_override") or "").strip()
     if override in ("local", "doubao"):
         asr_cfg["backend"] = override
-    backend_actual = asr_config.effective_backend(asr_cfg)
-    db.update(vid, stage=f"转写（{'本地' if backend_actual == 'local' else '豆包云'}）")
-    events.publish(vid, {"type": "stage", "stage": f"转写（{'本地' if backend_actual == 'local' else '豆包云'}）", "progress": 40})
-
-    canceled = {"v": False}
+    backend_actual = (asr_cfg.get("backend") or "local").lower()
+    speaker_enabled = _diarization_enabled(cfg)
+    asr_cfg.setdefault("doubao", {})["enable_speaker_info"] = speaker_enabled
+    work_stage = "实时处理中" if backend_actual == "local" else "云端处理中"
+    db.update(vid, stage=work_stage)
+    events.publish(vid, {"type": "stage", "stage": work_stage, "progress": 40})
 
     def _on_segment(seg, idx):
+        seg = dict(seg)
+        if not speaker_enabled:
+            seg.pop("speaker", None)
         # 每段之间是可暂停点；暂停则中止本次转写并让出 worker，resume 后从头重跑
         if not db.get(vid):
-            canceled["v"] = True
-            return
+            raise _Canceled()
         if control.is_paused(vid):
             raise _Paused()
         # 每段一产出就落库并广播，前端无需等整段完成
@@ -556,8 +561,6 @@ def process(vid):
                       finished_at=db.now())
             events.publish(vid, {"type": "status", "status": "failed", "error": str(e)[:300]})
             return
-    if canceled["v"] or not db.get(vid):   # 任务可能在转写期间被删除
-        return
     _checkpoint(vid)
     # step44：云转写失败自动回退本地时，把回退提示落到任务行（error 字段兼作 warning 展示）
     if asr.get("fallback_from"):
@@ -565,28 +568,33 @@ def process(vid):
         db.update(vid, error=warn)
         events.publish(vid, {"type": "status", "status": "processing", "error": warn})
     segments = asr["segments"]
-    events.publish(vid, {"type": "stage", "stage": "说话人分离", "progress": 60})
-    db.update(vid, backend=asr["backend"], stage="说话人分离", progress=60)
+    if not speaker_enabled:
+        for segment in segments:
+            segment.pop("speaker", None)
+    db.update(vid, backend=asr["backend"])
 
     diar = []
     dcfg = cfg.get("diarization", {})
     with _stage_timer(vid, timings, "diarize"):
-        if dcfg.get("enabled", False):
-            try:
-                d = Diarizer(os.path.join(BASE, dcfg["segmentation_model"]),
-                             os.path.join(BASE, dcfg["embedding_model"]),
-                             float(dcfg.get("threshold", 0.5)))
-                diar = d.run(audio, should_cancel=should_stop)
-            except Exception as e:
-                checkpoint()
-                db.update(vid, error=f"说话人分离失败（已跳过）：{e}"[:300])
+        if speaker_enabled:
+            events.publish(vid, {"type": "stage", "stage": "说话人分离", "progress": 60})
+            db.update(vid, stage="说话人分离", progress=60)
+            if asr["backend"] != "doubao":
+                try:
+                    d = Diarizer(os.path.join(BASE, dcfg["segmentation_model"]),
+                                 os.path.join(BASE, dcfg["embedding_model"]),
+                                 float(dcfg.get("threshold", 0.5)))
+                    diar = d.run(audio, should_cancel=should_stop)
+                except Exception as e:
+                    checkpoint()
+                    db.update(vid, error=f"说话人分离失败（已跳过）：{e}"[:300])
     if not db.get(vid):
         return
     _checkpoint(vid)
-    segments = assign_speakers(segments, diar)
-    db.update_speakers(vid, segments)
-    # 通知前端说话人标签已就绪（同一批 idx，前端只更新标签不重排）
-    events.publish(vid, {"type": "speakers", "speakers": [r.get("speaker") for r in segments]})
+    if speaker_enabled:
+        segments = assign_speakers(segments, diar)
+        db.update_speakers(vid, segments)
+        events.publish(vid, {"type": "speakers", "speakers": [r.get("speaker") for r in segments]})
 
     # OCR：任务级开关（NULL=跟随全局）；关闭时不启动昂贵的画面识别
     # 第3批-2：实时读数据库，不用启动时的快照，也不写回——运行中改开关立即生效
@@ -596,7 +604,7 @@ def process(vid):
     ocr_on = bool(ocr_on) and bool(cfg.get("ocr", {}).get("enabled", True))
     ocr = {"blocks": [], "status": "skipped"}
     with _stage_timer(vid, timings, "ocr"):
-        db.update(vid, stage="画面识别" if ocr_on else "画面识别已关闭", progress=70)
+        db.update(vid, stage="识别画面中" if ocr_on else "画面识别已关闭", progress=70)
         if ocr_on:
             _set_ocr_status(vid, "running")
             try:
@@ -614,7 +622,7 @@ def process(vid):
 
     _checkpoint(vid)
     with _stage_timer(vid, timings, "finalize"):
-        db.update(vid, stage="整理结果", progress=90)
+        db.update(vid, stage="整理结果中", progress=90)
         db.save_ocr(vid, [{"start": b["start"], "end": b["end"], "text": b["text"],
                            "score": sum(l["score"] for l in b["lines"]) / max(len(b["lines"]), 1)}
                           for b in ocr.get("blocks", [])])

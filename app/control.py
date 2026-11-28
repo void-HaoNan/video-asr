@@ -18,7 +18,6 @@ import events
 _flags = {}          # vid -> threading.Event （set 表示暂停中）
 _prev_status = {}    # vid -> 暂停前的状态，恢复时还原
 _lock = threading.RLock()
-_running = set()     # 当前正在 pipeline.process 中的任务
 
 
 def _flag(vid):
@@ -28,21 +27,6 @@ def _flag(vid):
             f = threading.Event()
             _flags[vid] = f
         return f
-
-
-def is_running(vid):
-    with _lock:
-        return vid in _running
-
-
-def mark_running(vid):
-    with _lock:
-        _running.add(vid)
-
-
-def unmark_running(vid):
-    with _lock:
-        _running.discard(vid)
 
 
 def pause(vid):
@@ -116,4 +100,3 @@ def forget(vid):
     with _lock:
         _flags.pop(vid, None)
         _prev_status.pop(vid, None)
-        _running.discard(vid)
