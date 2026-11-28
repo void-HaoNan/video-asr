@@ -8,6 +8,7 @@ models/
 data/*.db
 data/*.db-shm
 data/*.db-wal
+data/*.db.bak*
 
 # ===== 任务产物与临时文件（可重建，保留空目录占位）=====
 work/*
