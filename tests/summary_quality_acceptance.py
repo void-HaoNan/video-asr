@@ -166,7 +166,7 @@ def accept_video_offline(vid):
     video, segs, duration = _video_info(vid)
     _clear_summary(vid)
     # 仅作用于数据库副本：关闭联网检索，保证离线模式零外部请求。
-    db.save_settings({"web_search": False, "auto_summarize": False})
+    db.save_settings({"web_search": False})
 
     prompts = []
 

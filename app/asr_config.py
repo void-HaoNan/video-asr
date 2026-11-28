@@ -13,17 +13,16 @@ import os
 import db
 
 # 数据库中 ASR 相关设置键 -> asr_conf 中的目标路径
+# step44：asr_fallback / asr_cloud_enabled 已废止——云失败固定自动回退本地，无总开关
 _SETTING_MAP = {
     "asr_backend":             ("backend",),
-    "asr_fallback":            ("allow_fallback",),
-    "asr_cloud_enabled":       ("cloud_enabled",),
     "asr_doubao_key":          ("doubao", "api_key"),
     "asr_doubao_resource_id":  ("doubao", "resource_id"),
     "asr_doubao_boosting_id":  ("doubao", "boosting_table_id"),
     "asr_doubao_correct_id":   ("doubao", "correct_table_id"),
 }
 
-_BOOL_KEYS = {"asr_fallback", "asr_cloud_enabled"}
+_BOOL_KEYS: set = set()
 
 
 def _set_path(d, path, value):
@@ -62,10 +61,7 @@ def resolve(base_cfg):
 
 
 def effective_backend(asr_conf):
-    """计算实际生效后端：考虑总开关。"""
-    backend = (asr_conf.get("backend") or "local").lower()
-    if backend == "doubao" and asr_conf.get("cloud_enabled") is False:
-        return "local"
-    return backend
+    """计算实际生效后端：step44 后无总开关，返回配置后端本身（保留函数兼容旧调用）。"""
+    return (asr_conf.get("backend") or "local").lower()
 
 

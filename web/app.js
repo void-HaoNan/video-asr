@@ -105,23 +105,27 @@ async function loadSettings(){
     const s=await api("/api/settings");
     $("#setProvider").value=s.provider||"deepseek";
     $("#setModel").value=s.model||""; $("#setBase").value=s.api_base||"";
-    $("#setAuto").checked=!!s.auto_summarize; $("#setWeb").checked=!!s.web_search;
+    $("#setWeb").checked=!!s.web_search;
     $("#setOcr").checked=s.ocr_enabled!==false;
     $("#keyHint").textContent = s.api_key ? ("当前密钥："+s.api_key) : "未配置密钥，总结将失败";
-    // ASR 配置
+    // ASR 配置（step44：无云开关/回退开关，引擎选择 + Key + 进阶词表）
     $("#setAsrBackend").value=s.asr_backend||"local";
-    $("#setAsrCloudOn").checked=s.asr_cloud_enabled!==false;
-    $("#setAsrFallback").checked=s.asr_fallback!==false;
     $("#setAsrBoosting").value=s.asr_doubao_boosting_id||"";
     $("#setAsrCorrect").value=s.asr_doubao_correct_id||"";
     $("#asrKeyHint").textContent = s.asr_doubao_key ? ("当前密钥："+s.asr_doubao_key) : "未配置豆包密钥，云 ASR 不可用";
+    updateAsrCloudBox();
   }catch(e){}
 }
+// step44：选中本地引擎时折叠豆包配置为次要展示，视觉上强调「引擎二选一」
+function updateAsrCloudBox(){
+  const box=$("#asrCloudBox"); if(!box) return;
+  box.classList.toggle("muted", $("#setAsrBackend").value!=="doubao");
+}
+$("#setAsrBackend").addEventListener("change", updateAsrCloudBox);
 $("#setSave").onclick=async()=>{
   const values={provider:$("#setProvider").value,model:$("#setModel").value.trim(),api_base:$("#setBase").value.trim(),
-    auto_summarize:$("#setAuto").checked,web_search:$("#setWeb").checked,ocr_enabled:$("#setOcr").checked,
-    asr_backend:$("#setAsrBackend").value, asr_cloud_enabled:$("#setAsrCloudOn").checked,
-    asr_fallback:$("#setAsrFallback").checked,
+    web_search:$("#setWeb").checked,ocr_enabled:$("#setOcr").checked,
+    asr_backend:$("#setAsrBackend").value,
     asr_doubao_boosting_id:$("#setAsrBoosting").value.trim(),
     asr_doubao_correct_id:$("#setAsrCorrect").value.trim()};
   const k=$("#setKey").value.trim(); if(k) values.api_key=k;

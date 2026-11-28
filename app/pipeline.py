@@ -389,6 +389,11 @@ def process(vid):
     if canceled["v"] or not db.get(vid):   # 任务可能在转写期间被删除
         return
     _checkpoint(vid)
+    # step44：云转写失败自动回退本地时，把回退提示落到任务行（error 字段兼作 warning 展示）
+    if asr.get("fallback_from"):
+        warn = f"云转写失败，已自动回退本地：{asr.get('fallback_reason', '')}"[:300]
+        db.update(vid, error=warn)
+        events.publish(vid, {"type": "status", "status": "processing", "error": warn})
     segments = asr["segments"]
     events.publish(vid, {"type": "stage", "stage": "说话人分离", "progress": 60})
     db.update(vid, backend=asr["backend"], stage="说话人分离", progress=60)
@@ -443,32 +448,28 @@ def process(vid):
     db.update(vid, status="done", stage="整理结果", progress=96,
               finished_at=db.now())
 
-    # 自动总结：任务完成即触发，在后台线程执行；结果通过 SSE 通知前端自动呈现
-    auto = bool(cfg.get("summary", {}).get("auto", True)) and bool(db.get_setting("auto_summarize", True))
+    # 自动总结：核心功能，任务完成即无条件触发（step44 废止原总结开关与 summary.auto 配置），
+    # 在后台线程执行；结果通过 SSE 通知前端自动呈现
     db.update(vid, status="done", stage="", progress=100,
               finished_at=db.now())
     events.publish(vid, {"type": "done", "segments": len(segments)})
 
-    if auto:
-        import threading
-        import llm_summary
+    import threading
+    import llm_summary
 
-        def _bg():
-            events.publish(vid, {"type": "summary", "status": "running", "id": vid})
-            result = None
-            try:
-                result = llm_summary.summarize_async(vid)
-            except Exception:
-                pass
-            failed = not result or result.get("status") != "done"
-            events.publish(vid, {
-                "type": "summary", "id": vid,
-                "status": "failed" if failed else "done",
-                "error": (db.get_summary(vid) or {}).get("error", "") if failed else "",
-            })
-            events.clear(vid)
-
-        threading.Thread(target=_bg, daemon=True).start()
-    else:
-        events.publish(vid, {"type": "summary", "id": vid, "status": "skipped"})
+    def _bg():
+        events.publish(vid, {"type": "summary", "status": "running", "id": vid})
+        result = None
+        try:
+            result = llm_summary.summarize_async(vid)
+        except Exception:
+            pass
+        failed = not result or result.get("status") != "done"
+        events.publish(vid, {
+            "type": "summary", "id": vid,
+            "status": "failed" if failed else "done",
+            "error": (db.get_summary(vid) or {}).get("error", "") if failed else "",
+        })
         events.clear(vid)
+
+    threading.Thread(target=_bg, daemon=True).start()

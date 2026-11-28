@@ -10,7 +10,7 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 
 
-def _fetch(url, timeout=12):
+def _fetch(url, timeout=8):
     req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read().decode("utf-8", "ignore")
@@ -46,10 +46,14 @@ def search(query, limit=3):
     return out
 
 
-def search_many(queries, limit=3, max_total=8):
-    """多个查询去重合并，控制总量。"""
+def search_many(queries, limit=3, max_total=8, budget_s=15.0):
+    """多个查询去重合并，控制总量；step44 增加全局墙钟预算，避免检索拖慢总结。"""
+    import time as _time
+    deadline = _time.monotonic() + max(5.0, float(budget_s))
     seen, out = set(), []
     for q in queries:
+        if _time.monotonic() >= deadline:
+            break
         for r in search(q, limit):
             key = r["url"]
             if key in seen:

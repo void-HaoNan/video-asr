@@ -141,6 +141,11 @@ def init():
         sum_cols = {r["name"] for r in c.execute("PRAGMA table_info(summaries)")}
         if "scoring" not in sum_cols:
             c.execute("ALTER TABLE summaries ADD COLUMN scoring TEXT")
+        # step44：清除已废止的设置键（幂等），避免 get_settings 继续吐给前端
+        c.executemany(
+            "DELETE FROM settings WHERE key=?",
+            [(k,) for k in RETIRED_SETTING_KEYS],
+        )
         # T1 去重：建 source 唯一索引前，先清理历史重复（保留最新一条，删旧条的关联数据）
         dups = c.execute(
             "SELECT source, COUNT(*) n FROM videos GROUP BY source HAVING n > 1"
@@ -366,18 +371,17 @@ DEFAULT_SETTINGS = {
     "api_key": "",              # 空则读取环境变量 DEEPSEEK_API_KEY
     "model": "deepseek-chat",
     "web_search": True,
-    "auto_summarize": True,
-    "max_search": 3,
     "ocr_enabled": True,
     # ---- 语音转文字（ASR）配置 ----
-    "asr_backend": "local",     # local=本地 faster-whisper；doubao=豆包云 ASR
-    "asr_fallback": True,       # 云 ASR 失败时是否自动回退本地
-    "asr_cloud_enabled": True,  # 云 ASR 总开关；关闭时强制用本地
+    "asr_backend": "local",     # local=本地 faster-whisper；doubao=豆包云 ASR（失败自动回退本地）
     "asr_doubao_key": "",       # 豆包 API Key，加密存储（DPAPI）
     "asr_doubao_resource_id": "volc.seedasr.auc",
     "asr_doubao_boosting_id": "",   # 控制台热词表 ID（可选）
     "asr_doubao_correct_id": "",    # 控制台替换词表 ID（可选，用于纠正易错的专有名词）
 }
+
+# step44：已废止的设置键（开关行为固定进后台），老库迁移时清除，get_settings 不再返回
+RETIRED_SETTING_KEYS = ("asr_fallback", "asr_cloud_enabled", "auto_summarize", "max_search")
 
 # 需要加密存储的设置键（SecretBox / DPAPI）
 SECRET_SETTINGS = {"api_key", "asr_doubao_key"}
@@ -393,6 +397,8 @@ def get_settings():
     out = dict(DEFAULT_SETTINGS)
     with conn() as c:
         for r in c.execute("SELECT key,value FROM settings"):
+            if r["key"] in RETIRED_SETTING_KEYS:   # step44：废止键双保险，读时也跳过
+                continue
             try:
                 val = json.loads(r["value"])
             except Exception:

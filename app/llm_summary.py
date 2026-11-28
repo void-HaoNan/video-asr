@@ -319,7 +319,7 @@ def _build_prompt(vid, asr_override=None, ocr_override=None, hint=None):
             for w in re.findall(r"[A-Z][A-Za-z0-9\-]{2,15}", asr_text[:3000])[:3]:
                 queries.append(w)
         if queries:
-            sources = websearch.search_many(queries, limit=2, max_total=6)
+            sources = websearch.search_many(queries, limit=2, max_total=4)  # step44：预算收紧
 
     try:
         tags = json.loads(v.get("tags") or "[]")

@@ -32,60 +32,74 @@
   <div class="settings glass-panel" id="settings" role="dialog" aria-label="设置面板">
     <h3>设置 <button id="settingsClose" aria-label="关闭设置"><svg class="ico"><use href="#i-close"/></svg></button></h3>
 
-    <div class="sec">总结大模型</div>
-    <div class="field">
-      <label for="setProvider">服务商</label>
-      <select id="setProvider">
-        <option value="deepseek">DeepSeek</option>
-        <option value="openai">OpenAI 兼容</option>
-      </select>
+    <div class="sec accent sec-sum">总结</div>
+    <div class="card">
+      <div class="field-row">
+        <div class="field"><label for="setProvider">服务商</label>
+          <select id="setProvider">
+            <option value="deepseek">DeepSeek</option>
+            <option value="openai">OpenAI 兼容</option>
+          </select>
+        </div>
+        <div class="field"><label for="setModel">模型</label><input id="setModel" value="deepseek-chat" /></div>
+        <div class="field"><label for="setBase">API 地址</label><input id="setBase" value="https://api.deepseek.com/v1" /></div>
+      </div>
+      <div class="field">
+        <label for="setKey">API Key（留空使用环境变量）</label>
+        <input id="setKey" type="password" placeholder="sk-..." />
+      </div>
+      <div class="hintline" id="keyHint"></div>
+      <button class="btn ghost keyclear" id="setKeyClear" type="button">清除已保存密钥，改用环境变量</button>
+      <div class="field-row">
+        <label class="switch">联网检索背景资料 <input type="checkbox" id="setWeb" /></label>
+      </div>
+      <div class="hintline" style="margin-top:0">用于校正专名拼写与补充项目背景；检索来源会以链接形式展示在总结页底部（后续支持点击实体直达项目主页）。</div>
     </div>
-    <div class="field-row">
-      <div class="field"><label for="setModel">模型</label><input id="setModel" value="deepseek-chat" /></div>
-      <div class="field"><label for="setBase">API 地址</label><input id="setBase" value="https://api.deepseek.com/v1" /></div>
-    </div>
-    <div class="field">
-      <label for="setKey">API Key（留空使用环境变量）</label>
-      <input id="setKey" type="password" placeholder="sk-..." />
-    </div>
-    <div class="hintline" id="keyHint"></div>
-    <button class="btn ghost keyclear" id="setKeyClear" type="button">清除已保存密钥，改用环境变量</button>
-    <label class="switch">画面文字识别（OCR）<input type="checkbox" id="setOcr" /></label>
-    <div class="hintline" style="margin-top:0">新建任务默认开启；可在每个任务行单独覆盖</div>
-    <label class="switch">任务完成后自动总结 <input type="checkbox" id="setAuto" /></label>
-    <label class="switch">总结时联网检索背景资料 <input type="checkbox" id="setWeb" /></label>
 
-    <div class="sec">语音转文字（ASR）</div>
-    <div class="field">
-      <label for="setAsrBackend">转写引擎</label>
-      <select id="setAsrBackend">
-        <option value="local">本地 faster-whisper（默认，零成本）</option>
-        <option value="doubao">豆包云 ASR（专名更准，按量计费）</option>
-      </select>
+    <div class="sec accent sec-asr">转写</div>
+    <div class="card">
+      <div class="field">
+        <label for="setAsrBackend">转写引擎</label>
+        <select id="setAsrBackend">
+          <option value="local">本地 faster-whisper（默认，零成本）</option>
+          <option value="doubao">豆包云 ASR（专名更准，按量计费）</option>
+        </select>
+      </div>
+      <div class="hintline" style="margin-top:0">选择豆包时若云转写失败，将自动回退本地继续处理；实际使用的引擎显示在任务行。</div>
+      <div id="asrCloudBox">
+        <div class="field">
+          <label for="setAsrKey">豆包 API Key（留空使用环境变量）</label>
+          <input id="setAsrKey" type="password" placeholder="火山引擎 API Key" />
+        </div>
+        <div class="hintline" id="asrKeyHint"></div>
+        <button class="btn ghost keyclear" id="setAsrKeyClear" type="button">清除豆包密钥，改用环境变量</button>
+        <details class="adv">
+          <summary>进阶选项（普通视频无需设置）</summary>
+          <div class="field-row">
+            <div class="field"><label for="setAsrBoosting">热词表 ID</label><input id="setAsrBoosting" placeholder="在语音平台创建后填写" /></div>
+            <div class="field"><label for="setAsrCorrect">替换词表 ID</label><input id="setAsrCorrect" placeholder="在语音平台创建后填写" /></div>
+          </div>
+        </details>
+        <button class="btn ghost keyclear" id="setAsrTest" type="button">测试豆包连接</button>
+      </div>
     </div>
-    <label class="switch">云 ASR 总开关（关闭时强制使用本地）<input type="checkbox" id="setAsrCloudOn" /></label>
-    <label class="switch">云 ASR 失败时自动回退本地 <input type="checkbox" id="setAsrFallback" /></label>
-    <div class="field">
-      <label for="setAsrKey">豆包 API Key（留空使用环境变量）</label>
-      <input id="setAsrKey" type="password" placeholder="火山引擎 API Key" />
-    </div>
-    <div class="hintline" id="asrKeyHint"></div>
-    <button class="btn ghost keyclear" id="setAsrKeyClear" type="button">清除豆包密钥，改用环境变量</button>
-    <div class="field-row">
-      <div class="field"><label for="setAsrBoosting">热词表 ID（可选）</label><input id="setAsrBoosting" placeholder="在语音平台创建后填写" /></div>
-      <div class="field"><label for="setAsrCorrect">替换词表 ID（可选）</label><input id="setAsrCorrect" placeholder="在语音平台创建后填写" /></div>
-    </div>
-    <div class="hintline" style="margin-top:0">如需提升专有名词的识别准确率，可在语音平台创建热词表后填写 ID；普通视频无需设置。</div>
-    <button class="btn ghost keyclear" id="setAsrTest" type="button">测试豆包连接</button>
 
-    <div class="sec">外观主题</div>
-    <div class="field"><label>强调色</label>
-      <div class="swatches" style="display:flex;gap:var(--s2)">
-        <button class="swatch" data-a="blue" aria-label="蓝色主题"></button>
-        <button class="swatch" data-a="violet" aria-label="靛紫主题"></button>
-        <button class="swatch" data-a="teal" aria-label="青色主题"></button>
-        <button class="swatch" data-a="amber" aria-label="琥珀主题"></button>
-        <button class="icon-btn" id="darkToggle" aria-label="切换深浅模式" style="margin-left:auto"><svg class="ico"><use href="#i-contrast"/></svg></button>
+    <div class="sec accent sec-ocr">画面识别</div>
+    <div class="card">
+      <label class="switch">画面文字识别（OCR）<input type="checkbox" id="setOcr" /></label>
+      <div class="hintline" style="margin-top:0">新建任务默认开启；可在每个任务行单独覆盖</div>
+    </div>
+
+    <div class="sec accent sec-theme">外观</div>
+    <div class="card">
+      <div class="field"><label>强调色</label>
+        <div class="swatches" style="display:flex;gap:var(--s2)">
+          <button class="swatch" data-a="blue" aria-label="蓝色主题"></button>
+          <button class="swatch" data-a="violet" aria-label="靛紫主题"></button>
+          <button class="swatch" data-a="teal" aria-label="青色主题"></button>
+          <button class="swatch" data-a="amber" aria-label="琥珀主题"></button>
+          <button class="icon-btn" id="darkToggle" aria-label="切换深浅模式" style="margin-left:auto"><svg class="ico"><use href="#i-contrast"/></svg></button>
+        </div>
       </div>
     </div>
 

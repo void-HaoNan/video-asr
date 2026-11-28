@@ -317,15 +317,11 @@ def transcribe(audio_path, asr_conf, models_dir, audio_public_url=None, on_segme
     """
     统一 ASR 调度。
     - effective_backend: 由上层根据设置解析出的实际后端（local/doubao）；不传则用 asr_conf.backend。
-    - 云 ASR 失败且 allow_fallback 时自动回退本地，回退不改变已推送段落的语义。
+    - step44：云 ASR 失败固定自动回退本地（无开关）；回退结果带 fallback_from/fallback_reason，
+      由上层落成任务行提示，回退不改变已推送段落的语义。
     """
     asr_conf = _inject_cloud_key(asr_conf)
     backend = (effective_backend or asr_conf.get("backend") or "local").lower()
-
-    # 云 ASR 被显式禁用时，即使配置指向 doubao 也强制本地
-    if backend == "doubao" and asr_conf.get("cloud_enabled") is False:
-        print("  [ASR] 云 ASR 已在设置中禁用，改用本地", file=sys.stderr)
-        backend = "local"
 
     def _local():
         return transcribe_local(audio_path, asr_conf.get("local") or {}, models_dir,
@@ -346,7 +342,11 @@ def transcribe(audio_path, asr_conf, models_dir, audio_public_url=None, on_segme
             return _local()
         raise ASRConfigError(f"未知的 ASR 后端：{backend}（可选 local / doubao）")
     except ASRError as e:
-        if backend != "local" and asr_conf.get("allow_fallback"):
-            print(f"  [ASR] {backend} 失败（{str(e)[:120]}），按配置回退到 local", file=sys.stderr)
-            return _local()
+        if backend != "local":
+            # step44：固定自动回退，不再读取 allow_fallback 开关
+            print(f"  [ASR] {backend} 失败（{str(e)[:120]}），自动回退到 local", file=sys.stderr)
+            result = _local()
+            result["fallback_from"] = backend
+            result["fallback_reason"] = str(e)[:300]
+            return result
         raise

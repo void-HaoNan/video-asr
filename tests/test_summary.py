@@ -25,7 +25,7 @@ class SummaryTest(unittest.TestCase):
         db.DB_PATH = os.path.join(self.temp.name, "data", "app.db")
         self.addCleanup(self._restore_db)
         db.init()
-        db.save_settings({"web_search": False, "auto_summarize": False})
+        db.save_settings({"web_search": False})
         self.vid = db.create_video("local://summary-" + self.id(), "local")
         db.update(self.vid, status="done", title="总结测试")
 

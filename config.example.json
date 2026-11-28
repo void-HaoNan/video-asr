@@ -1,7 +1,6 @@
 {
  "asr": {
   "backend": "local",
-  "allow_fallback": false,
   "local": {
    "model": "large-v3-turbo",
    "device": "cuda",
