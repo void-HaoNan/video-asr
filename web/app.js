@@ -10,11 +10,15 @@ function toast(msg, kind){
   toastTimer = setTimeout(()=>{ el.className = "toast"; }, 3200);
 }
 let current = null, data = null, tab = "asr", timer = null, summary = null;
+// 请求代次：切换任务/重新发起后，晚到的旧响应一律丢弃，避免 A 的数据写进 B
+let selectSeq = 0, summarySeq = 0;
 // 实时流状态：es=EventSource, lastIdx=已收最大段号, lastSeq=已收最大事件号
 let es = null, lastIdx = -1, lastSeq = 0, reconnectTimer = null, streamOn = false;
+// resume 后待判定的任务 id：首个真正新段决定「原地继续」还是「让出后从头重跑」
+let resumeWaitId = null;
 // 步骤7b：搜索模式——激活时 pane 显示搜索结果，实时渲染跳过覆盖
 let searchActive = false;
-let summaryTimer = null;   // 自动总结兜底轮询（SSE 断线时仍能自动呈现）
+let summaryTimer = null, summaryWatch = 0;   // 自动总结兜底轮询（SSE 断线时仍能自动呈现）
 const STATUS = {pending:"排队", downloading:"下载中", processing:"处理中", awaiting_confirm:"待确认",
                 paused:"已暂停", interrupted:"已中断", done:"完成", failed:"失败", canceled:"已取消"};
 const ACTIVE = ["pending","downloading","processing"];
@@ -24,6 +28,13 @@ const fmt = t => { t = Math.max(0,t|0); const h=(t/3600)|0,m=((t%3600)/60)|0,s=t
 const _parseTs = s => s ? new Date(String(s).replace(" ","T")) : null;
 const fmtElapsed = ms => { const t=Math.max(0,(ms/1000)|0);
   return t>=3600?`${(t/3600)|0}小时${((t%3600)/60)|0}分`:t>=60?`${(t/60)|0}分${t%60}秒`:`${t}秒`; };
+const STAGE_LABELS = {download:"下载",extract_audio:"抽音频",asr:"转写",diarize:"分离",ocr:"OCR",finalize:"整理"};
+function stageTimingSummary(v, all=false){
+  const timings=v.stage_timings||{};
+  const order=all?Object.keys(STAGE_LABELS):["asr","diarize","ocr"];
+  return order.filter(k=>Number.isFinite(Number(timings[k]))&&Number(timings[k])>=0)
+    .map(k=>`${STAGE_LABELS[k]} ${(Number(timings[k])/1000).toFixed(1)}s`).join(" · ");
+}
 const elapsedChip = v => {
   const st=_parseTs(v.started_at); if(!st) return "";
   const active=["downloading","processing"].includes(v.status);
@@ -53,7 +64,21 @@ function entityChip(e, cls){
          `<span class="k">${label(type)}</span>${esc(e.name||e.value||'')}`+
          `<span class="escore">${e.score||''}</span></span>`;
 }
-const api = async (p,o) => { const r=await fetch(p,o); if(!r.ok){ const msg=(await r.text()).slice(0,200); const er=new Error(msg); er.status=r.status; throw er; } return r.json(); };
+// FastAPI 错误体是 {"detail": "..."}：解析出 detail 文案，别把原始 JSON 糊到界面
+const api = async (p,o) => {
+  const r=await fetch(p,o);
+  if(!r.ok){
+    const raw=(await r.text()).slice(0,2000);
+    let msg=raw;
+    try{
+      const d=JSON.parse(raw).detail;
+      if(typeof d==='string' && d) msg=d;
+      else if(Array.isArray(d)) msg=d.map(x=>x&&x.msg?x.msg:JSON.stringify(x)).join('；');
+    }catch(e){}
+    const er=new Error(msg.slice(0,200)); er.status=r.status; throw er;
+  }
+  return r.json();
+};
 const seek = t => { const p=$("#player"); if(!p.src)return; p.currentTime=Math.max(0,t); p.play().catch(()=>{}); };
 
 /* ---- 主题 ---- */
@@ -170,7 +195,10 @@ async function jobAction(act,id){
       await api(`/api/videos/${id}/${paused?'resume':'pause'}`,{method:'POST'});
       if(current===id){
         $("#stageText").textContent=paused?'继续处理':'已暂停 · 等待当前检查点';
-        if(paused && !streamOn){ streamOn=true; openStream(id,lastIdx+1,lastSeq); }
+        if(paused){
+          resumeWaitId=id;   // 等首个新段判断原地继续/从头重跑，不得在 resume 时盲目清空
+          if(!streamOn){ streamOn=true; openStream(id,lastIdx+1,lastSeq); }
+        }
       }
     }else if(act==='ocr'){
       const on=job&&job.querySelector('[data-act="ocr"]').getAttribute('aria-pressed')==='true';
@@ -185,8 +213,11 @@ async function jobAction(act,id){
         body:JSON.stringify({backend:backend||null})});
       if(current===id){
         // 重跑后 idx 从 0 开始：必须清零守卫并重连 SSE，否则新段落被 lastIdx 吞掉
-        lastIdx=-1; lastSeq=0;
-        if(data) data.segments=[];
+        lastIdx=-1; lastSeq=0; resumeWaitId=null;
+        if(data){ data.segments=[]; data.ocr=[]; data.entities=[]; data.llm_entities=[]; }
+        render();   // 清空旧段落/OCR/实体，避免新段与旧行交错
+        $("#sumBody").innerHTML='<div class="empty">重新识别中…</div>';
+        $("#sumModel").textContent='';
         closeStream(); streamOn=false;
         openStream(id,0,0); streamOn=true;
         $("#stageText").textContent='重新识别中 · '+(r.backend||'当前设置');
@@ -259,7 +290,9 @@ async function loadList(){
   if(v){
     const stage=(v.stage&&v.stage!==STATUS[v.status])?` · ${v.stage}`:"";
     const elText=elapsedChip(v).replace(/<[^>]+>/g,"");
-    $("#stageText").textContent=`${STATUS[v.status]||v.status}${stage}${v.backend?' · '+v.backend:''}${elText?' · '+elText:""}${v.error?` · ${v.error}`:""}`;
+    const timing=stageTimingSummary(v);
+    $("#stageText").textContent=`${STATUS[v.status]||v.status}${stage}${v.backend?' · '+v.backend:''}${elText?' · '+elText:""}${timing?' · '+timing:""}${v.error?` · ${v.error}`:""}`;
+    $("#stageText").title=stageTimingSummary(v,true);
     const waiting=v.status==="awaiting_confirm", broken=v.status==="interrupted";
     $("#banner").classList.toggle("show",waiting||broken);
     $("#bannerText").textContent=waiting?`该视频时长 ${(v.duration/3600).toFixed(1)} 小时，超过 2 小时提醒线。`:broken?"上次处理因服务重启中断。":"";
@@ -279,15 +312,18 @@ function showPlayerPh(text){
   else ph.hidden=true;
 }
 async function select(id){
+  const seq=++selectSeq;   // 选择代次：晚到的旧 timeline 不得覆盖当前任务
   closeStream(); streamOn=false;
-  clearInterval(summaryTimer); summaryTimer=null;
+  stopSummaryWatch();
   searchActive=false; $("#search").value="";   // 切换任务退出搜索模式
   current=id; summary=null;
   $("#videoTags").hidden=true;
   // 先不盲目加载视频流：任务刚建好时还没有 video_path，加载会 404 黑屏（step34 P3）
   $("#player").removeAttribute("src"); $("#player").load();
   showPlayerPh("视频准备中…");
-  data=await api(`/api/videos/${id}/timeline`);
+  const d=await api(`/api/videos/${id}/timeline`);
+  if(seq!==selectSeq||current!==id) return;   // 用户已切走：丢弃过期响应
+  data=d;
   // 断点位置：已有段的最后 idx；实时流从这里之后补发，不重复
   lastIdx=data.segments.length
     ? Math.max(...data.segments.map(s=>s.idx!=null?s.idx:0)) : -1;
@@ -326,9 +362,20 @@ function renderPane(){
        <div class="txt">${s.speaker?`<span class="spk">S${s.speaker}</span>`:''}${esc(s.text)}</div></div>`).join("")
       :'<div class="empty">无转写内容（可能仍在处理中，或为纯音乐/静音）</div>';
   }else if(tab==="ocr"){
-    p.innerHTML=data.ocr.length?data.ocr.map(b=>
-      `<div class="row" data-t="${b.start}"><div class="ts">${fmt(b.start)}</div><div class="txt">${esc(b.text)}</div></div>`).join("")
-      :'<div class="empty">未识别到画面文字</div>';
+    const os=data.video.ocr_status||(data.ocr.length?"ok":"pending");
+    const reason=data.video.ocr_error||"";
+    if(os==="pending"||os==="running"){
+      p.innerHTML='<div class="empty">正在识别画面文字…</div>';
+    }else if(os==="skipped"){
+      p.innerHTML='<div class="empty">画面识别已关闭或已跳过</div>';
+    }else if(os==="failed"){
+      p.innerHTML=`<div class="empty">画面识别失败${reason?`：${esc(reason)}`:""}</div>`;
+    }else{
+      const warning=os==="partial"?`<div class="empty">画面识别部分完成${reason?`：${esc(reason)}`:""}</div>`:"";
+      const rows=data.ocr.map(b=>
+        `<div class="row" data-t="${b.start}"><div class="ts">${fmt(b.start)}</div><div class="txt">${esc(b.text)}</div></div>`).join("");
+      p.innerHTML=warning+(rows||'<div class="empty">未识别到画面文字</div>');
+    }
   }else{
     // 统一数据源：与右侧「关键实体」同源（LLM 五类实体），分类/字段/样式完全一致
     const ents=data.llm_entities||[];
@@ -377,7 +424,20 @@ function appendSegmentRow(seg, idx){
   if(before) p.insertBefore(row,before); else p.appendChild(row);
 }
 function onSegment(m){
-  if(!data || m.idx<=lastIdx) return;
+  if(m.progress!=null) updateProgress(m.progress);   // 重复段也不能阻断进度条刷新
+  if(!data) return;
+  // resume 后首个真正新段：idx=0 且此前已有段 → 后端让出后从头重跑，清空旧段；
+  // idx>lastIdx → 原地继续；旧段/重复事件继续等待，不误判
+  if(resumeWaitId===current){
+    if(m.idx===0 && lastIdx>=0){
+      data.segments=[]; lastIdx=-1; resumeWaitId=null; render();
+    }else if(m.idx>lastIdx){
+      resumeWaitId=null;
+    }else{
+      return;
+    }
+  }
+  if(m.idx<=lastIdx) return;
   const seg=Object.assign({},m.segment,{idx:m.idx});
   if(!data.segments.some(s=>s.idx===m.idx)){
     const pos=data.segments.findIndex(s=>s.idx>m.idx);
@@ -386,7 +446,6 @@ function onSegment(m){
   lastIdx=Math.max(lastIdx,m.idx);
   $("#sumState").textContent=`分段 ${data.segments.length} · 实体 ${(data.llm_entities||[]).length}`;
   if(tab==='asr') appendSegmentRow(seg,m.idx);
-  if(m.progress!=null) updateProgress(m.progress);
 }
 function onReady(id){
   if(current!==id)return;
@@ -407,15 +466,17 @@ function onSpeakers(m){
   $("#sumState").textContent=`分段 ${data.segments.length} · 实体 ${(data.llm_entities||[]).length}`;
 }
 async function onExtras(){
-  if(!current)return;
+  const id=current; if(!id)return;
   try{
-    const d=await api(`/api/videos/${current}/timeline`);
-    if(d.video.id!==current)return;
+    const d=await api(`/api/videos/${id}/timeline`);
+    if(current!==id||!data||data.video.id!==id)return;
     data.ocr=d.ocr; data.entities=d.entities; render();
   }catch(e){}
 }
 function onStatus(m){
-  if(m.status==='failed'){ $("#stageText").textContent='失败 · '+(m.error||'未知错误'); loadList(); }
+  if(m.status==='failed'){ $("#stageText").textContent='失败 · '+(m.error||'未知错误');
+    closeStream(); streamOn=false;   // 终态不再重连，避免无意义的重试循环
+    loadList(); }
   else if(m.status==='paused'){ $("#stageText").textContent='已暂停 · 点击任务行的继续按钮恢复'; loadList(); }
   else if(m.stage==='继续处理'){ $("#stageText").textContent='继续处理中…'; loadList(); }
 }
@@ -438,49 +499,68 @@ function showSummaryError(msg){
   $("#sumModel").textContent='生成失败';
   $("#sumBody").innerHTML=`<div class="empty">${errHtml(msg)}<br>可点击右上角「重新生成」重试</div>`;
 }
+function stopSummaryWatch(){
+  if(summaryTimer){clearInterval(summaryTimer);summaryTimer=null;}
+  summaryWatch++;   // 使在途轮询响应失效，切任务后不会再写回旧总结
+}
 function watchSummary(id){
-  clearInterval(summaryTimer);
+  stopSummaryWatch();
+  const watch=summaryWatch;   // 轮询代次：切任务/新总结后旧响应直接丢弃
   let tries=0;
   summaryTimer=setInterval(async()=>{
-    if(current!==id||++tries>60){clearInterval(summaryTimer);summaryTimer=null;return;}
+    if(watch!==summaryWatch||current!==id||++tries>60){
+      if(watch===summaryWatch) stopSummaryWatch();
+      return;
+    }
     try{
       const s=await api(`/api/videos/${id}/summary`);
+      if(watch!==summaryWatch||current!==id) return;
       if(s.status==='done'&&s.overview){ summary=s; renderSummary();
         if(data){ data.llm_entities=s.entities||[];
           if(tab==='ent'&&!searchActive) renderPane(); }
-        clearInterval(summaryTimer);summaryTimer=null;closeStream();streamOn=false; }
+        stopSummaryWatch();closeStream();streamOn=false; }
       else if(s.status==='failed'){ showSummaryError(s.error);
-        clearInterval(summaryTimer);summaryTimer=null;closeStream();streamOn=false; }
+        stopSummaryWatch();closeStream();streamOn=false; }
     }catch(e){}
   },3000);
 }
 function onSummary(m){
   if(current!==m.id)return;
   if(m.status==='running'){ showSummaryPending(); watchSummary(m.id); return; }
-  clearInterval(summaryTimer);summaryTimer=null;
+  stopSummaryWatch();
   if(m.status==='failed'){ showSummaryError(m.error); }
   else if(m.status==='done'){ loadSummary(); }
-  else if(m.status==='skipped'){ loadSummary(); }
+  else if(m.status==='skipped'){ showSummaryPending(); watchSummary(m.id); }
   closeStream(); streamOn=false;
 }
 async function onDone(id){
   if(current!==id)return;
   // 不关闭流：自动总结由后台线程完成，稍后会推送 summary 终态
   try{ const d=await api(`/api/videos/${id}/timeline`); if(d.video.id===current){data=d;render();} }catch(e){}
+  if(current!==id) return;   // 拉取期间已切走：不得改写当前任务的总结区
   showSummaryPending(); watchSummary(id); loadList();
 }
 function onDeleted(id){
   if(current!==id)return;
   closeStream(); streamOn=false; current=null; data=null;
-  clearInterval(summaryTimer); summaryTimer=null;
+  stopSummaryWatch();
   $("#videoTags").hidden=true;
   $("#stageText").textContent='任务已删除'; loadList();
 }
+function onOcrStatus(m){
+  if(current!==m.id||!data)return;
+  data.video.ocr_status=m.status;
+  data.video.ocr_error=m.error||"";
+  if(tab==='ocr'&&!searchActive) renderPane();
+}
 function openStream(id, since, after){
   closeStream();
-  es=new EventSource(`/api/videos/${id}/events?since=${since}&after=${after}`);
+  const source=new EventSource(`/api/videos/${id}/events?since=${since}&after=${after}`);
+  es=source;
   setLive("live");
   es.onmessage=evt=>{
+    // 任务已切换/旧连接残留：事件仍按发生时判断归属，绝不写进当前任务
+    if(es!==source || !streamOn || current!==id) return;
     let m; try{m=JSON.parse(evt.data)}catch(e){return}
     if(m.seq!=null) lastSeq=Math.max(lastSeq,m.seq);
     switch(m.type){
@@ -491,6 +571,7 @@ function openStream(id, since, after){
       case 'speakers': onSpeakers(m); break;
       case 'extras': onExtras(); break;
       case 'ocr': loadList(); break;
+      case 'ocr_status':onOcrStatus(m); break;
       case 'status': onStatus(m); break;
       case 'summary': onSummary(m); break;
       case 'done': onDone(id); break;
@@ -500,7 +581,8 @@ function openStream(id, since, after){
   };
   // 主动重建而非用浏览器自动重连：必须把最新 since/after 带上，否则会重复推送
   es.onerror=()=>{
-    if(es){ es.close(); es=null; }
+    if(es!==source) return;          // 旧连接/已被新流替换：不得触发重连
+    es.close(); es=null;
     if(streamOn && current===id){ setLive("retry"); }
     if(streamOn && current===id && !reconnectTimer){
       reconnectTimer=setTimeout(()=>{
@@ -515,10 +597,12 @@ function openStream(id, since, after){
 const scoreCls=n=>n>=85?'high':(n>=70?'mid':'low');
 const scoreHtml=n=>`<span class="score ${scoreCls(n)}" title="重要度 ${n}/100">${n}</span>`;
 async function loadSummary(pending=false){
-  if(!current)return;
+  const id=current; if(!id)return;
+  const seq=++summarySeq;   // 总结代次：晚到的旧总结不得覆盖当前任务
   if(!pending) $("#sumBody").innerHTML='<div class="empty">加载总结…</div>';
   try{
-    const s=await api(`/api/videos/${current}/summary`);
+    const s=await api(`/api/videos/${id}/summary`);
+    if(seq!==summarySeq||current!==id) return;
     if(s.status==="done"&&s.overview){
       summary=s; renderSummary();
       // 同步中间「实体」tab 的数据源，保证两处实体分类一致
@@ -529,7 +613,10 @@ async function loadSummary(pending=false){
     else if(pending) showSummaryPending();
     else if(s.status==="failed") showSummaryError(s.error||'未知错误');   // 首次生成失败：显示真实原因
     else $("#sumBody").innerHTML='<div class="empty">尚未生成总结<br>点击右上角「生成」由大模型总结</div>';
-  }catch(e){ $("#sumBody").innerHTML='<div class="empty">总结加载失败</div>'; }
+  }catch(e){
+    if(seq!==summarySeq||current!==id) return;
+    $("#sumBody").innerHTML='<div class="empty">总结加载失败</div>';
+  }
 }
 function renderSummary(){
   if(!summary)return;
@@ -569,15 +656,23 @@ function renderSummary(){
 }
 const refreshBtn=$("#sumRefresh"), refreshHTML=refreshBtn.innerHTML;
 refreshBtn.onclick=async()=>{
-  if(!current)return;
+  const id=current; if(!id)return;
+  const seq=++summarySeq;   // 手动重新生成同样受代次保护
   refreshBtn.disabled=true; refreshBtn.innerHTML='生成中…';
   $("#sumBody").innerHTML='<div class="empty">大模型正在分析，请稍候…<br>（通常 10–40 秒）</div>';
-  try{ const s=await api(`/api/videos/${current}/summarize`,{method:"POST"}); summary=s; renderSummary(); }
+  try{ const s=await api(`/api/videos/${id}/summarize?force=1`,{method:"POST"});
+    if(seq!==summarySeq||current!==id) return;
+    summary=s; renderSummary();
+    // 手动生成成功后同步中间「实体」面板（与 loadSummary/watchSummary 同一契约）
+    if(data){ data.llm_entities=s.entities||[];
+      $("#sumState").textContent=`分段 ${data.segments.length} · 实体 ${data.llm_entities.length}`;
+      if(tab==='ent'&&!searchActive) renderPane(); } }
   catch(e){
+    if(seq!==summarySeq||current!==id) return;
     // step34 P4：409=正在生成中（正常并发保护），不当成失败吓唬用户
     if(e.status===409 || /正在生成中/.test(e.message||'')){
       $("#sumBody").innerHTML='<div class="empty">总结正在生成中，请稍候…<br>完成后会自动显示，无需重复点击</div>';
-      watchSummary(current);
+      watchSummary(id);
     }else{
       $("#sumBody").innerHTML=`<div class="empty">${errHtml(e.message)}</div>`;
     }
@@ -679,9 +774,28 @@ async function previewLink(){
 $("#url").addEventListener("paste",()=>setTimeout(previewLink,80));
 $("#url").addEventListener("change",previewLink);
 $("#continueBtn").onclick=async()=>{
-  if(!current)return;
-  await api(`/api/videos/${current}/continue`,{method:"POST"});
-  $("#banner").classList.remove("show"); loadList();
+  const id=current; if(!id)return;
+  try{
+    await api(`/api/videos/${id}/continue`,{method:"POST"});
+  }catch(e){
+    // 400/409：状态已变或已在处理中——温和提示并刷新列表，恢复按钮与任务状态
+    toast('继续处理失败：'+e.message,'warn');
+    await loadList();
+    return;
+  }
+  if(current!==id) return;   // 请求期间已切走：不得改动当前任务
+  // 后台从头重跑（旧结果已备份、主表清空）：游标必须清零并重连 SSE
+  lastIdx=-1; lastSeq=0; resumeWaitId=null;
+  if(data){ data.segments=[]; data.ocr=[]; data.entities=[]; data.llm_entities=[]; }
+  render();   // 清空旧段落/OCR/实体，避免新段与旧行交错
+  $("#sumBody").innerHTML='<div class="empty">继续处理中…</div>';
+  $("#sumModel").textContent='';
+  closeStream(); streamOn=false;
+  openStream(id,0,0); streamOn=true;
+  $("#banner").classList.remove("show");
+  $("#stageText").textContent='继续处理中…';
+  $("#sumState").textContent='继续处理中…';
+  loadList();
 };
 loadList(); loadSettings();
 setInterval(()=>{if(current&&data)loadList();},4000);

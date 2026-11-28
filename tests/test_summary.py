@@ -113,6 +113,71 @@ class SummaryTest(unittest.TestCase):
         self.assertEqual(result["overview"], "新总结")
         self.assertEqual(db.get_summary(self.vid)["scoring"]["segments_total"], 2)
 
+    def test_cached_error_does_not_hit_cache(self):
+        self._segments(1)
+        self._summary(segments_total=1)
+        db.save_summary(self.vid, {"status": "failed", "error": "上次生成的错误"})
+        self.assertIn("上次生成的错误", db.get_summary(self.vid)["error"])
+
+        def regenerate(vid):
+            result = {"status": "done", "model": "new-model", "provider": "test",
+                      "overview": "重生成", "highlights": [], "chapters": [], "entities": [],
+                      "tools": [], "takeaways": [], "sources": [], "scoring": {"segments_total": 1}}
+            db.save_summary(vid, result)
+            return result
+
+        with mock.patch.object(llm_summary, "summarize", side_effect=regenerate) as generate:
+            result = main.summarize(self.vid)
+        generate.assert_called_once_with(self.vid)
+        self.assertEqual(result["overview"], "重生成")
+
+    def test_missing_segments_total_does_not_hit_cache(self):
+        self._segments(1)
+        self._summary()
+        db.save_summary(self.vid, {"status": "done", "overview": "旧总结", "scoring": {}})
+        self.assertIsNone(db.get_summary(self.vid)["scoring"].get("segments_total"))
+
+        def regenerate(vid):
+            result = {"status": "done", "model": "new-model", "provider": "test",
+                      "overview": "重生成", "highlights": [], "chapters": [], "entities": [],
+                      "tools": [], "takeaways": [], "sources": [], "scoring": {"segments_total": 1}}
+            db.save_summary(vid, result)
+            return result
+
+        with mock.patch.object(llm_summary, "summarize", side_effect=regenerate) as generate:
+            result = main.summarize(self.vid)
+        generate.assert_called_once_with(self.vid)
+        self.assertEqual(result["overview"], "重生成")
+
+    def test_force_bypasses_valid_cache(self):
+        self._segments(1)
+        self._summary(segments_total=1)
+
+        def regenerate(vid):
+            result = {"status": "done", "model": "new-model", "provider": "test",
+                      "overview": "强制重生成", "highlights": [], "chapters": [], "entities": [],
+                      "tools": [], "takeaways": [], "sources": [], "scoring": {"segments_total": 1}}
+            db.save_summary(vid, result)
+            return result
+
+        with mock.patch.object(llm_summary, "summarize", side_effect=regenerate) as generate:
+            result = main.summarize(self.vid, force=True)
+        generate.assert_called_once_with(self.vid)
+        self.assertEqual(result["overview"], "强制重生成")
+
+    def test_force_failure_keeps_old_success_summary(self):
+        self._segments(1)
+        self._summary(segments_total=1)
+        with mock.patch.object(llm_summary, "summarize",
+                               side_effect=llm_summary.SummarizeError("Insufficient Balance")):
+            with self.assertRaises(main.HTTPException) as caught:
+                main.summarize(self.vid, force=True)
+        self.assertEqual(caught.exception.status_code, 500)
+        saved = db.get_summary(self.vid)
+        self.assertEqual(saved["status"], "done")
+        self.assertEqual(saved["overview"], "旧总结")
+        self.assertIn("API 余额不足", saved["error"])
+
     def test_manual_failure_preserves_old_summary_and_maps_error(self):
         self._segments(1)
         self._summary(segments_total=1)
@@ -136,7 +201,8 @@ class SummaryTest(unittest.TestCase):
         with mock.patch.object(llm_summary, "summarize") as generate:
             with self.assertRaises(main.HTTPException) as caught:
                 main.summarize(self.vid)
-            self.assertIsNone(llm_summary.summarize_async(self.vid))
+            self.assertEqual(llm_summary.summarize_async(self.vid),
+                             {"status": "skipped", "error": ""})
         self.assertEqual(caught.exception.status_code, 409)
         generate.assert_not_called()
 

@@ -528,10 +528,12 @@ def summarize(vid, save=True):
 def summarize_async(vid):
     """供流水线调用：失败只记录，不抛异常阻断任务完成。
     步骤7：若手动总结正在进行（拿到锁失败），跳过自动总结，避免重复扣费。
+    返回契约：成功=summarize() 的结果；锁被占用={"status":"skipped","error":""}；
+    真实失败=None（失败原因已落库），调用方用 status 区分「跳过」与「失败」。
     """
     lock = summary_lock(vid)
     if not lock.acquire(blocking=False):
-        return None
+        return {"status": "skipped", "error": ""}
     try:
         return summarize(vid)
     except Exception as e:

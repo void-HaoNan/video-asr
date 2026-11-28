@@ -9,10 +9,13 @@ import shutil
 import sqlite3
 import sys
 import time
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel
+from starlette.datastructures import Headers
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 for _p in (BASE, os.path.dirname(os.path.abspath(__file__))):
@@ -31,6 +34,103 @@ import asr_config
 
 app = FastAPI(title="视频信息提取", docs_url="/api/docs")
 WEB = os.path.join(BASE, "web")
+
+# ------------------------------------------------------------------ 安全边界
+# 服务只允许本机访问：Host 只认 127.0.0.1 / localhost（TrustedHostMiddleware 忽略端口比较）。
+ALLOWED_HOSTS = ("127.0.0.1", "localhost")
+LOCAL_HOSTS = set(ALLOWED_HOSTS)
+
+# 本地导入与流媒体白名单：只接受明确视频/音频扩展名（大小写不敏感）。
+VIDEO_EXTENSIONS = {
+    ".mp4", ".mkv", ".mov", ".avi", ".webm", ".flv", ".ts", ".m2ts", ".mts",
+    ".wmv", ".m4v", ".3gp", ".mpg", ".mpeg", ".vob", ".rmvb", ".rm",
+}
+AUDIO_EXTENSIONS = {
+    ".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".opus", ".wma", ".amr",
+    ".mka", ".ac3", ".wv",
+}
+MEDIA_EXTENSIONS = VIDEO_EXTENSIONS | AUDIO_EXTENSIONS
+
+# 设置值长度上限（字符串键与密钥）。
+MAX_SETTING_STR_LEN = 512
+
+# 需要布尔类型的设置键；其余非密钥字符串键在 PUT 时强制为 str。
+BOOL_SETTING_KEYS = {"web_search", "ocr_enabled"}
+
+# Origin / Sec-Fetch-Site 防护只作用于会改变状态的方法，GET/SSE 不受影响。
+STATE_CHANGING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+
+
+def _is_local_host(hostname) -> bool:
+    return (hostname or "").lower() in LOCAL_HOSTS
+
+
+def _is_local_origin(origin: str) -> bool:
+    """Origin 只能是本机 http(s) 来源（含任意端口）。"""
+    if not origin:
+        return False
+    try:
+        parts = urlsplit(origin)
+    except ValueError:
+        return False
+    return parts.scheme in ("http", "https") and _is_local_host(parts.hostname)
+
+
+def _is_media_path(path) -> bool:
+    try:
+        return os.path.splitext(path)[1].lower() in MEDIA_EXTENSIONS
+    except (TypeError, ValueError):
+        return False
+
+
+def _realpath(path):
+    try:
+        return os.path.realpath(os.path.abspath(path))
+    except (OSError, ValueError):
+        return None
+
+
+def _within_dir(path, root) -> bool:
+    """path 是否严格位于 root 目录内部（不含 root 自身）。跨盘/异常均返回 False。"""
+    pr = _realpath(path)
+    rr = _realpath(root)
+    if not pr or not rr:
+        return False
+    try:
+        return os.path.commonpath([pr, rr]) == rr and pr != rr
+    except ValueError:
+        return False
+
+
+class LocalOriginMiddleware:
+    """状态变更请求（POST/PUT/PATCH/DELETE）的跨站请求防护。
+
+    - Origin 若存在，只能是本机 http(s) 来源；
+    - Sec-Fetch-Site: cross-site 直接拒绝；
+    - 无 Origin 的本机 CLI 请求保持可用。
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http" or scope.get("method") not in STATE_CHANGING_METHODS:
+            await self.app(scope, receive, send)
+            return
+        headers = Headers(scope=scope)
+        if (headers.get("sec-fetch-site") or "").lower() == "cross-site":
+            await JSONResponse({"detail": "跨站请求被拒绝"}, status_code=403)(scope, receive, send)
+            return
+        origin = headers.get("origin")
+        if origin and not _is_local_origin(origin):
+            await JSONResponse({"detail": "跨站请求被拒绝"}, status_code=403)(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+
+
+# 最外层先做 Host 校验，再进入 Origin 防护；GET/SSE 不经过 Origin 检查。
+app.add_middleware(LocalOriginMiddleware)
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=ALLOWED_HOSTS)
 
 
 class CreateReq(BaseModel):
@@ -93,6 +193,8 @@ def parse_link(req: CreateReq):
     if not raw:
         raise HTTPException(400, "请输入链接或分享文案")
     if os.path.isfile(raw):
+        if not _is_media_path(raw):
+            raise HTTPException(400, "本地导入仅支持明确的视频/音频文件")
         return _meta_for(raw, True)
     return _meta_for(raw, False)
 
@@ -101,6 +203,8 @@ def parse_link(req: CreateReq):
 def create(req: CreateReq):
     raw = (req.url or "").strip()
     is_local = os.path.isfile(raw)
+    if is_local and not _is_media_path(raw):
+        raise HTTPException(400, "本地导入仅支持明确的视频/音频文件")
     if not is_local and not (raw.startswith("http://") or raw.startswith("https://")
                              or re.search(r"https?://", raw)):
         raise HTTPException(400, "请输入 http/https 链接、分享文案，或已存在的本地文件路径")
@@ -115,8 +219,14 @@ def create(req: CreateReq):
     reused = False
     if existing:
         if req.force:
+            # 运行中/暂停中重建会清空在跑任务的结果，直接拒绝；重建内部还有一次条件更新
+            if existing["status"] in db.BUSY_STATUSES:
+                raise HTTPException(409, "该视频正在处理中，无法强制重建，请稍后再试")
             vid = db.rebuild_video(existing["id"], platform,
                                    workdir=os.path.join(BASE, "work", existing["id"]))
+            if vid is None:
+                raise HTTPException(409, "该视频状态已变化，请刷新后重试")
+            events.clear(vid)           # 重建成功后清掉上一轮 SSE 缓冲，避免旧事件混入新轮次
         else:
             vid = existing["id"]
             reused = True
@@ -143,24 +253,40 @@ def create(req: CreateReq):
             "tags": meta.get("tags") or []}
 
 
+def _prepare_staging(vid, previous_status, rollback=False):
+    """入队前的 staging 准备：先回滚残留备份再重新备份，失败则把状态退回原值，任务仍可重试。"""
+    try:
+        if rollback and db.has_staging(vid):
+            db.rollback_staging(vid)
+        if not db.has_staging(vid):
+            db.backup_results(vid)
+    except Exception:
+        db.update(vid, _force_status=True, status=previous_status, stage="重跑准备失败")
+        raise
+
+
 @app.post("/api/videos/{vid}/continue")
 def proceed(vid: str):
     v = db.get(vid)
     if not v:
         raise HTTPException(404, "任务不存在")
+    if v["status"] in db.RUNNABLE_STATUSES:
+        raise HTTPException(409, "该任务正在处理中，请刷新后重试")
+    if v["status"] not in ("interrupted", "awaiting_confirm"):
+        raise HTTPException(400, f"当前状态为 {v['status']}，无需确认")
+    target = {"status": "processing", "error": None}
     if v["status"] == "interrupted":
         # 第1批-1（H1）：重试前备份旧结果，二次失败时 worker 自动回滚，避免净数据损失
-        if not db.has_staging(vid):
-            db.backup_results(vid)
-        db.update(vid, status="processing", stage="重试中", error=None)
-        worker.submit(vid)
-        return {"ok": True}
-    if v["status"] != "awaiting_confirm":
-        raise HTTPException(400, f"当前状态为 {v['status']}，无需确认")
-    # 超长视频确认继续：同样先备份（避免覆盖可能存在的旧结果）
-    if not db.has_staging(vid):
-        db.backup_results(vid)
-    db.update(vid, force=1, status="processing", stage="已确认，继续处理")
+        target["stage"] = "重试中"
+    else:
+        # 超长视频确认继续：同样先备份（避免覆盖可能存在的旧结果）
+        target.update(force=1, stage="已确认，继续处理")
+    # 检查+切换是一条条件 UPDATE：并发重复点击只有第一个能命中并入队
+    if not db.transition(vid, ("interrupted", "awaiting_confirm"), **target):
+        raise HTTPException(409, "该任务已在处理中，请刷新后重试")
+    _prepare_staging(vid, v["status"], rollback=True)
+    # 新一轮开始前清空上一轮 SSE 缓冲（events.clear 不重置 seq，重连游标仍单调）
+    events.clear(vid)
     worker.submit(vid)
     return {"ok": True}
 
@@ -181,19 +307,26 @@ def reprocess(vid: str, req: ReprocessReq):
     v = db.get(vid)
     if not v:
         raise HTTPException(404, "任务不存在")
-    if v["status"] not in ("done", "failed", "interrupted", "awaiting_confirm"):
+    if v["status"] in db.RUNNABLE_STATUSES:
+        raise HTTPException(409, "该任务正在处理中，请刷新后重试")
+    allowed = ("done", "failed", "interrupted", "awaiting_confirm")
+    if v["status"] not in allowed:
         raise HTTPException(400, f"当前状态为 {v['status']}，无法重新识别")
     backend = (req.backend or "").strip().lower()
     if backend and backend not in ("local", "doubao"):
         raise HTTPException(400, "backend 只能是 local 或 doubao")
+    # 检查+切换是一条条件 UPDATE：并发重复请求只有第一个能命中并入队
+    if not db.transition(
+            vid, allowed, status="processing",
+            stage="重新识别中" + (f" · {backend}" if backend else ""),
+            progress=10, error=None, force=1,
+            asr_backend_override=backend or None, skip_download=1):
+        raise HTTPException(409, "该任务已在处理中，请刷新后重试")
     # 若上次重跑中途服务重启，先回滚残留备份，恢复到完整旧结果再重新备份
-    if db.has_staging(vid):
-        db.rollback_staging(vid)
     # 备份旧结果（含 summaries），清空主表；worker 会在终态提交/回滚
-    db.backup_results(vid)
-    db.update(vid, status="processing", stage="重新识别中" + (f" · {backend}" if backend else ""),
-              progress=10, error=None, force=1,
-              asr_backend_override=backend or None, skip_download=1)
+    _prepare_staging(vid, v["status"], rollback=True)
+    # 新一轮开始前清空上一轮 SSE 缓冲（events.clear 不重置 seq，重连游标仍单调）
+    events.clear(vid)
     events.publish(vid, {"type": "status", "status": "processing", "stage": "重新识别中"})
     worker.submit(vid)
     return {"ok": True, "id": vid, "backend": backend or "current"}
@@ -268,7 +401,7 @@ def remove(vid: str):
             c.execute(f"DELETE FROM {t} WHERE video_id=?", (vid,))
     disk_removed, disk_error = _safe_remove_workdir(vid)
     events.publish(vid, {"type": "deleted"})
-    events.clear(vid)
+    events.forget(vid)
     control.forget(vid)
     return {"ok": True, "disk_removed": disk_removed, "disk_error": disk_error}
 
@@ -283,6 +416,7 @@ def timeline(vid: str):
         v["tags"] = json.loads(v.get("tags") or "[]")
     except Exception:
         v["tags"] = []
+    v["stage_timings"] = db.parse_stage_timings(v.get("stage_timings"))
     data["video"] = v
     return data
 
@@ -355,28 +489,67 @@ async def video_events(vid: str, request: Request, since: int = 0, after: int = 
                  "X-Accel-Buffering": "no"})
 
 
+def _allowed_stream_path(vid, v, video_path):
+    """校验 /stream 可读文件。
+
+    只允许两类：work/<vid> 内产物，或 local 任务 source 指向的同一个已授权
+    本地媒体 realpath。返回可安全返回的 realpath；不允许返回 None。
+    """
+    if not re.fullmatch(r"[0-9a-f]{12}", vid or ""):
+        return None
+    real = _realpath(video_path)
+    if not real or not os.path.isfile(real):
+        return None
+    workdir = _realpath(os.path.join(BASE, "work", vid))
+    if workdir and _within_dir(real, workdir):
+        return real
+    if v.get("platform") == "local":
+        src_real = _realpath(v.get("source") or "")
+        if src_real == real and _is_media_path(real):
+            return real
+    return None
+
+
+def _cover_in_workdir(vid, rel_path) -> bool:
+    """封面路径必须严格位于 work/<vid> 目录内。"""
+    if not re.fullmatch(r"[0-9a-f]{12}", vid or "") or not rel_path:
+        return False
+    workdir = _realpath(os.path.join(BASE, "work", vid))
+    full = _realpath(os.path.join(BASE, rel_path))
+    return bool(workdir and _within_dir(full, workdir))
+
+
 @app.get("/api/videos/{vid}/stream")
 def stream(vid: str):
     v = db.get(vid)
-    if not v or not v.get("video_path") or not os.path.isfile(v["video_path"]):
+    if not v:
+        raise HTTPException(404, "任务不存在")
+    path = _allowed_stream_path(vid, v, v.get("video_path") or "")
+    if not path:
         raise HTTPException(404, "视频文件不存在")
-    return FileResponse(v["video_path"], media_type="video/mp4")
+    return FileResponse(path, media_type="video/mp4")
 
 
 @app.get("/api/videos/{vid}/cover")
 def cover(vid: str):
-    """任务封面：优先本地缓存，其次按需抓取，最后返回平台占位图。"""
+    """任务封面：优先本地缓存，其次按需抓取，最后返回平台占位图。
+
+    缓存封面只允许来自 work/<vid> 目录，越界/非法路径直接 404，不泄露文件内容。
+    """
     v = db.get(vid)
     if not v:
         raise HTTPException(404, "任务不存在")
     path = v.get("cover_path")
-    full = os.path.join(BASE, path) if path else ""
-    if path and os.path.isfile(full):
-        return FileResponse(full)
+    if path:
+        if not _cover_in_workdir(vid, path):
+            raise HTTPException(404, "封面不存在")
+        full = os.path.join(BASE, path)
+        if os.path.isfile(full):
+            return FileResponse(full)
     if v.get("thumbnail_url"):
         workdir = os.path.join(BASE, "work", vid)
         saved = metadata.download_thumbnail(v["thumbnail_url"], workdir)
-        if saved:
+        if saved and _cover_in_workdir(vid, saved) and os.path.isfile(os.path.join(BASE, saved)):
             db.update(vid, cover_path=saved)
             return FileResponse(os.path.join(BASE, saved))
     label = (v.get("platform") or "video")[:12]
@@ -450,11 +623,49 @@ def get_settings():
     return db.get_settings()
 
 
+def _validate_api_base(value: str):
+    """api_base 只允许 https，或 http://127.0.0.1 / http://localhost。"""
+    if not value:
+        raise HTTPException(400, "api_base 不能为空")
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        raise HTTPException(400, "api_base 格式无效")
+    if parts.scheme == "https":
+        if not parts.hostname:
+            raise HTTPException(400, "api_base 格式无效")
+        return
+    if parts.scheme == "http" and _is_local_host(parts.hostname):
+        return
+    raise HTTPException(400, "api_base 仅允许 https 或 http://127.0.0.1/localhost")
+
+
+def _validate_settings(vals: dict):
+    """按 DEFAULT_SETTINGS 逐键校验，非法请求直接 400，且不会落库。"""
+    for key in vals:
+        if key not in db.DEFAULT_SETTINGS:
+            raise HTTPException(400, f"未知设置项：{key}")
+    for key, value in vals.items():
+        if key in BOOL_SETTING_KEYS:
+            if not isinstance(value, bool):
+                raise HTTPException(400, f"设置项 {key} 必须是布尔值")
+        else:  # 密钥与其余字符串键都必须是 str，且有长度上限
+            if not isinstance(value, str):
+                raise HTTPException(400, f"设置项 {key} 必须是字符串")
+            if len(value) > MAX_SETTING_STR_LEN:
+                raise HTTPException(400, f"设置项 {key} 过长")
+    if "api_base" in vals:
+        _validate_api_base(vals["api_base"])
+    if "asr_backend" in vals and vals["asr_backend"] not in ("local", "doubao"):
+        raise HTTPException(400, "asr_backend 只能是 local 或 doubao")
+
+
 @app.put("/api/settings")
 def put_settings(req: SettingsReq):
-    """保存设置。两个密钥支持 __CLEAR__ 清除、掩码回传不覆盖、空串不覆盖。"""
-    vals = dict(req.values)
-    for key in ("api_key", "asr_doubao_key"):
+    """保存设置。逐键校验后写入；两个密钥支持 __CLEAR__ 清除、掩码回传不覆盖、空串不覆盖。"""
+    vals = dict(req.values or {})
+    _validate_settings(vals)
+    for key in db.SECRET_SETTINGS:
         k = vals.get(key)
         if k == "__CLEAR__":
             db.clear_setting(key)
@@ -462,9 +673,6 @@ def put_settings(req: SettingsReq):
         elif isinstance(k, str) and ("***" in k or k.strip() == ""):
             # 掩码或空串都表示"不修改"，避免覆盖真实密钥
             vals.pop(key, None)
-    # asr_backend 白名单校验，避免写入非法值导致流水线报错
-    if "asr_backend" in vals and vals["asr_backend"] not in ("local", "doubao"):
-        raise HTTPException(400, "asr_backend 只能是 local 或 doubao")
     db.save_settings(vals)
     return db.get_settings()
 
@@ -532,18 +740,20 @@ def get_summary(vid: str):
 
 
 @app.post("/api/videos/{vid}/summarize")
-def summarize(vid: str):
+def summarize(vid: str, force: bool = False):
     v = db.get(vid)
     if not v:
         raise HTTPException(404, "任务不存在")
     if v["status"] != "done":
         raise HTTPException(400, "任务尚未完成，无法总结")
-    # 已成功且有内容时，直接返回缓存；但转写段数变化则缓存失效（防旧总结配新转写）
+    # 缓存命中条件：成功、有内容、无上次失败记录、段数与当前转写一致。
+    # 旧 error / 段数缺失都视为不可信缓存；force=true 无条件重新生成。
     s = db.get_summary(vid)
-    if s and s.get("status") == "done" and s.get("overview"):
+    if not force and s and s.get("status") == "done" and s.get("overview") \
+            and not s.get("error"):
         cached_n = (s.get("scoring") or {}).get("segments_total")
         cur_n = len(db.get_timeline(vid)["segments"])
-        if cached_n is None or cached_n == cur_n:
+        if cached_n is not None and cached_n == cur_n:
             return s
     # 并发保护：同一 vid 正在生成时不再发起第二次 LLM 调用
     lock = llm_summary.summary_lock(vid)

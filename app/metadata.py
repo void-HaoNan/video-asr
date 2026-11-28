@@ -16,7 +16,11 @@ import urllib.request
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PY = sys.executable
 
-URL_RE = re.compile(r"https?://[^\s，。；、）)\]}\"']+", re.I)
+URL_RE = re.compile(
+    r"https?://[^\s\u2e80-\u2eff\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf"
+    r"\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef，。；、）)\]}\"']+",
+    re.I,
+)
 HASHTAG_RE = re.compile(r"#([^\s#，。；、）)\]}\"']{1,32})")
 TRACK_PREFIXES = ("utm_", "spm_", "share_", "ref_", "from_", "hs_")
 DROP_KEYS = {
@@ -35,18 +39,46 @@ PLATFORM_RULES = (
 NOISE_TITLE = re.compile(
     r"[\s\-—_|｜:：]*("
     r"抖音|哔哩哔哩|bilibili|b站|YouTube|快手|小红书|微博|西瓜视频"
-    r"|复制打开.{0,8}|打开抖音|打开APP|长按复制|已分享"
     r"|超清|高清|完整版|原视频"
     r")[\s\-—_|｜:：]*", re.I)
+# 分享模板噪声只在分享文案里清理，且要求是独立片段，避免误删
+# 「手机如何复制链接到剪贴板」这类正常标题中的「复制链接/复制此链接」。
+SHARE_NOISE_RE = re.compile(
+    r"(?<![^\s\-—_|｜:：，,。；、])("
+    r"复制此链接"
+    r"|复制链接[，,、\s]*打开[^\s，。；、]{0,8}"
+    r"|复制打开[^\s，。；、]{0,8}"
+    r"|打开抖音[^\s，。；、]{0,6}"
+    r"|打开APP"
+    r"|长按复制"
+    r"|已分享"
+    r")[\s\-—_|｜:：，,。；、]*", re.I)
 GENERIC_TAGS = {"热点", "热门", "推荐", "视频", "分享", "日常", "搞笑", "精选", "原创"}
 
 
+def _hostname(url: str) -> str:
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    try:
+        host = urllib.parse.urlsplit(raw if "://" in raw else "//" + raw).hostname or ""
+    except ValueError:
+        return ""
+    return host.rstrip(".").lower()
+
+
+def _host_matches(host: str, suffixes) -> bool:
+    return any(host == suffix or host.endswith("." + suffix) for suffix in suffixes)
+
+
 def detect_platform(url: str) -> str:
-    low = (url or "").lower()
+    if os.path.isfile(url or ""):
+        return "local"
+    host = _hostname(url)
     for name, keys in PLATFORM_RULES:
-        if any(k in low for k in keys):
+        if _host_matches(host, keys):
             return name
-    return "local" if os.path.isfile(url or "") else "generic"
+    return "generic"
 
 
 def _clean_hashtag(tag: str) -> str:
@@ -62,7 +94,7 @@ def clean_title(title: str) -> str:
     s = HASHTAG_RE.sub(" ", s)
     s = NOISE_TITLE.sub(" ", s)
     s = re.sub(r"\s*[-—_|｜]{2,}\s*", " ", s)
-    s = re.sub(r"\s{2,}", " ", s).strip(" -—_|｜:：")
+    s = re.sub(r"\s{2,}", " ", s).strip(" -—_|｜:：,，.。;；、")
     return s[:120]
 
 
@@ -83,6 +115,7 @@ def clean_share_text(raw: str) -> dict:
     body = re.sub(r"@[^\s，。；、]{1,30}", " ", body)
     body = HASHTAG_RE.sub(" ", body)
     body = re.sub(r"https?://\S+", " ", body)
+    body = SHARE_NOISE_RE.sub(" ", body)
     body = clean_title(body)
     if len(body) < 2:
         body = ""
@@ -109,13 +142,14 @@ def normalize_url(raw: str) -> str:
     if not url.startswith(("http://", "https://")):
         return url
     parts = urllib.parse.urlsplit(url)
-    host = parts.netloc.lower()
+    netloc = parts.netloc.lower()
+    host = _hostname(url)
     path = parts.path.rstrip("/")
 
-    if "youtu.be" in host:
+    if _host_matches(host, ("youtu.be",)):
         vid = path.strip("/").split("/")[0]
         return f"https://www.youtube.com/watch?v={vid}" if vid else url
-    if "youtube.com" in host or "youtube-nocookie.com" in host:
+    if _host_matches(host, ("youtube.com", "youtube-nocookie.com")):
         q = dict(_filtered_query(url))
         if not q.get("v"):
             m = re.search(r"/(?:embed|shorts|live)/([A-Za-z0-9_\-]{6,})", path)
@@ -125,20 +159,22 @@ def normalize_url(raw: str) -> str:
             return "https://www.youtube.com/watch?v=" + q["v"]
         return urllib.parse.urlunsplit(("https", "www.youtube.com", path, urllib.parse.urlencode(q), ""))
 
-    if "b23.tv" in host or "bili2233.cn" in host:
+    if _host_matches(host, ("b23.tv", "bili2233.cn")):
         # 短链交给 yt-dlp / 浏览器按重定向处理，这里先剥掉追踪参数
         return urllib.parse.urlunsplit(("https", host, path, "", ""))
-    if "bilibili.com" in host:
+    if _host_matches(host, ("bilibili.com",)):
         m = re.search(r"(BV[0-9A-Za-z]{10})", path + "?" + parts.query)
         if m:
-            return "https://www.bilibili.com/video/" + m.group(1)
+            q = urllib.parse.urlencode(_filtered_query(url, extra_keep=("p",)))
+            return "https://www.bilibili.com/video/" + m.group(1) + ("?" + q if q else "")
         m = re.search(r"av(\d+)", path + "?" + parts.query, re.I)
         if m:
-            return "https://www.bilibili.com/video/av" + m.group(1)
-        q = urllib.parse.urlencode(_filtered_query(url))
+            q = urllib.parse.urlencode(_filtered_query(url, extra_keep=("p",)))
+            return "https://www.bilibili.com/video/av" + m.group(1) + ("?" + q if q else "")
+        q = urllib.parse.urlencode(_filtered_query(url, extra_keep=("p",)))
         return urllib.parse.urlunsplit(("https", host, path, q, ""))
 
-    if "douyin.com" in host or "iesdouyin.com" in host:
+    if _host_matches(host, ("douyin.com", "iesdouyin.com")):
         q = dict(urllib.parse.parse_qsl(parts.query))
         vid = q.get("modal_id") or q.get("video_id") or q.get("aweme_id")
         if vid:
@@ -146,11 +182,14 @@ def normalize_url(raw: str) -> str:
         m = re.search(r"/video/(\d+)", path)
         if m:
             return "https://www.douyin.com/video/" + m.group(1)
+        if host == "v.douyin.com":
+            q2 = urllib.parse.urlencode(_filtered_query(url))
+            return urllib.parse.urlunsplit(("https", host, path, q2, ""))
         q2 = urllib.parse.urlencode(_filtered_query(url))
         return urllib.parse.urlunsplit(("https", "www.douyin.com", path, q2, ""))
 
     q = urllib.parse.urlencode(_filtered_query(url))
-    return urllib.parse.urlunsplit((parts.scheme or "https", host, path, q, ""))
+    return urllib.parse.urlunsplit((parts.scheme or "https", netloc, path, q, ""))
 
 
 def yt_dlp_exe():

@@ -66,7 +66,21 @@ def recent(vid, after_seq=0):
 
 
 def clear(vid):
-    """任务结束/删除后释放缓冲（保留订阅者，连接关闭时自行退订）。"""
+    """任务结束/删除后释放缓冲（保留订阅者，连接关闭时自行退订）。
+
+    刻意不清 _seq：seq 必须对同一视频单调递增，否则客户端带
+    after=<旧游标> 重连时会把清理后的事件全部误判为已收到。
+    """
+    with _lock:
+        _recent.pop(vid, None)
+
+
+def forget(vid):
+    """任务删除后彻底清空缓冲与序号：_recent 与 _seq 一并移除。
+
+    与 clear 的区别：clear 用于正常轮次，保留 seq 保证重连游标单调；
+    forget 用于任务被删除，避免删除后残留的 seq 影响后续事件判定。
+    """
     with _lock:
         _recent.pop(vid, None)
         _seq.pop(vid, None)

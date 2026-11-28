@@ -6,8 +6,10 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import wave
+from contextlib import contextmanager
 
 import numpy as np
 
@@ -21,7 +23,7 @@ import db
 import events
 import metadata
 import asr_config
-from asr_backends import ASRError, ASRConfigError, transcribe
+from asr_backends import ASRError, ASRConfigError, ASRCancelled, transcribe
 import ocr_frames
 
 
@@ -29,13 +31,41 @@ class _Canceled(Exception):
     """任务在暂停/排队期间被删除，安全退出流水线。"""
 
 
+class _Paused(BaseException):
+    """协作式暂停：让出唯一 worker，不阻塞队列。
+
+    继承 BaseException 是有意为之：ASR 段回调出错会被 asr_backends 包装成
+    ASRError（段落没落库即整体转写失败，且不触发云→本地回退），只有
+    BaseException 才能让暂停从回调里逃逸，不被误判为转写失败。
+    """
+
+
 def _checkpoint(vid):
-    """协作式暂停检查点；任务被删除则抛出取消。"""
-    if not control.wait_if_paused(vid):
+    """协作式暂停检查点：任务被删除则取消（优先），暂停则让出 worker。"""
+    if not db.get(vid):
         raise _Canceled()
+    if control.is_paused(vid):
+        raise _Paused()
+
+@contextmanager
+def _stage_timer(vid, timings, name):
+    started = time.monotonic()
+    try:
+        yield
+    finally:
+        timings[name] = max(0, round((time.monotonic() - started) * 1000))
+        db.update(vid, stage_timings=json.dumps(timings, ensure_ascii=False))
+
+
+def _set_ocr_status(vid, status, error=None):
+    db.update(vid, ocr_status=status, ocr_error=error or None)
+    events.publish(vid, {"type": "ocr_status", "id": vid,
+                         "status": status, "error": error or ""})
+
 
 CONFIG_PATH = os.path.join(BASE, "config.json")
 PY = sys.executable
+_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)   # Windows 下不弹黑窗
 
 def load_config():
     with open(CONFIG_PATH, encoding="utf-8") as f:
@@ -46,9 +76,100 @@ def load_config():
 # 调用方：main.py 与下方 download 均直接使用 metadata.detect_platform
 
 
-def run(cmd, timeout=1800):
-    p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="ignore", timeout=timeout)
-    return p
+def _taskkill_tree(proc, hard=False):
+    """Windows：终止整个进程树（抖音浏览器 Edge 子进程也会被清理）。"""
+    if proc.poll() is not None:
+        return
+    cmd = ["taskkill", "/PID", str(proc.pid), "/T"]
+    if hard:
+        cmd.append("/F")
+    try:
+        subprocess.run(cmd, capture_output=True, timeout=10,
+                       creationflags=_CREATE_NO_WINDOW)
+    except (OSError, subprocess.SubprocessError):
+        # taskkill 不可用/失败：退回单进程终止，尽量不残留
+        try:
+            if hard:
+                proc.kill()
+            else:
+                proc.terminate()
+        except OSError:
+            pass
+
+
+def _stop_process(proc, hard=False, kill_tree=False):
+    if kill_tree:
+        _taskkill_tree(proc, hard=hard)
+    else:
+        try:
+            if hard:
+                proc.kill()
+            else:
+                proc.terminate()
+        except OSError:
+            pass
+
+
+def run(cmd, timeout=1800, checkpoint=None, kill_tree=False):
+    """可轮询执行外部命令，保留 subprocess.run 的 argv/returncode/stdout/stderr/timeout 契约。
+
+    checkpoint 每次轮询调用；抛 _Paused/_Canceled 时先 terminate→wait→kill 收尾再原样抛出。
+    kill_tree=True 时（抖音浏览器）用 taskkill /T 终止整个进程树，避免 Edge/profile 残留。
+    """
+    popen_kw = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE,
+                "text": True, "encoding": "utf-8", "errors": "ignore"}
+    if os.name == "nt":
+        popen_kw["creationflags"] = _CREATE_NO_WINDOW
+    proc = subprocess.Popen(cmd, **popen_kw)
+
+    stdout_buf, stderr_buf = [], []
+
+    def _drain(stream, buf):
+        try:
+            for line in stream:
+                buf.append(line)
+        except (OSError, ValueError):
+            pass
+
+    threads = [
+        threading.Thread(target=_drain, args=(proc.stdout, stdout_buf), daemon=True),
+        threading.Thread(target=_drain, args=(proc.stderr, stderr_buf), daemon=True),
+    ]
+    for t in threads:
+        t.start()
+
+    def _output():
+        return "".join(stdout_buf), "".join(stderr_buf)
+
+    deadline = time.time() + timeout
+    try:
+        while proc.poll() is None:
+            if checkpoint:
+                checkpoint()
+            if time.time() > deadline:
+                _stop_process(proc, hard=True, kill_tree=kill_tree)
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    pass
+                out, err = _output()
+                raise subprocess.TimeoutExpired(cmd, timeout, output=out, stderr=err)
+            time.sleep(0.2)
+        for t in threads:
+            t.join(timeout=5)
+        out, err = _output()
+        return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+    except (_Paused, _Canceled):
+        _stop_process(proc, hard=False, kill_tree=kill_tree)
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            _stop_process(proc, hard=True, kill_tree=kill_tree)
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                pass
+        raise
 
 
 def probe_duration(path):
@@ -68,7 +189,7 @@ def probe_streams(path):
 
 
 # ------------------------------------------------------------------ 下载
-def download_generic(url, workdir, cfg):
+def download_generic(url, workdir, cfg, checkpoint=None):
     exe = metadata.yt_dlp_exe()          # 第2批-2：复用 metadata 的实现
     if not exe:
         raise RuntimeError("未找到 yt-dlp")
@@ -80,14 +201,14 @@ def download_generic(url, workdir, cfg):
     if ck:
         cmd[1:1] = ["--cookies-from-browser", ck]
 
-    p = run(cmd, 3600)
+    p = run(cmd, 3600, checkpoint=checkpoint)
     files = [f for f in os.listdir(workdir) if f.startswith("source.")]
     if not files:
         raise RuntimeError(f"下载失败：{(p.stderr or p.stdout)[-500:]}")
     return os.path.join(workdir, sorted(files)[0])
 
 
-def download_douyin(url, workdir, cfg):
+def download_douyin(url, workdir, cfg, checkpoint=None):
     """抖音：真实浏览器截获 DASH 双流后合并"""
     grab = os.path.join(BASE, "douyin_grab.py")
     if not os.path.isfile(grab):
@@ -102,11 +223,12 @@ def download_douyin(url, workdir, cfg):
     ck = (cfg.get("download") or {}).get("douyin_cookie", "")
     if ck:
         cmd += ["--cookie", ck]
-    p = run(cmd, 300)
+    p = run(cmd, 300, checkpoint=checkpoint, kill_tree=True)
     if not os.path.exists(media_json):
         raise RuntimeError(f"抖音页面截获失败：{(p.stdout or '')[-300:]} {(p.stderr or '')[-300:]}")
 
-    data = json.load(open(media_json, encoding="utf-8"))
+    with open(media_json, encoding="utf-8") as file:
+        data = json.load(file)
     urls, seen = [], set()
     for h in data.get("hits", []):
         u = h.get("url", "")
@@ -122,7 +244,7 @@ def download_douyin(url, workdir, cfg):
     for i, u in enumerate(urls):
         dst = os.path.join(workdir, f"part{i}.mp4")
         p = run(["curl", "-sL", "-m", "600", "-A", ua, "-H", "Referer: https://www.douyin.com/",
-                 "-o", dst, u], 700)
+                 "-o", dst, u], 700, checkpoint=checkpoint)
         if os.path.getsize(dst) < 10240:
             continue
         kinds = {s.get("codec_type") for s in probe_streams(dst)}
@@ -136,7 +258,8 @@ def download_douyin(url, workdir, cfg):
         a = max(audios, key=lambda x: os.path.getsize(x[0]))[0]
         merged = os.path.join(workdir, "source.mp4")
         p = run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-                 "-i", v, "-i", a, "-map", "0:v:0", "-map", "1:a:0", "-c", "copy", merged], 1800)
+                 "-i", v, "-i", a, "-map", "0:v:0", "-map", "1:a:0", "-c", "copy", merged], 1800,
+                checkpoint=checkpoint)
         if p.returncode != 0 or not os.path.exists(merged):
             raise RuntimeError(f"音视频合并失败：{p.stderr[-300:]}")
         return merged
@@ -145,23 +268,23 @@ def download_douyin(url, workdir, cfg):
     raise RuntimeError("捕获到的流中没有可用视频轨")
 
 
-def download(url, workdir, cfg):
+def download(url, workdir, cfg, checkpoint=None):
     if os.path.isfile(url):
         return os.path.abspath(url), "local"
     platform = metadata.detect_platform(url)
     if platform == "douyin":
-        return download_douyin(url, workdir, cfg), platform
-    return download_generic(url, workdir, cfg), platform
+        return download_douyin(url, workdir, cfg, checkpoint), platform
+    return download_generic(url, workdir, cfg, checkpoint), platform
 
 
 # ------------------------------------------------------------------ 音频
-def extract_audio(video, workdir):
+def extract_audio(video, workdir, checkpoint=None):
     out = os.path.join(workdir, "audio.16k.wav")
     if os.path.isfile(out) and os.path.getsize(out) > 1024:
         return out
     p = run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", video,
              "-vn", "-map", "0:a:0", "-af", "highpass=f=80,loudnorm=I=-16:TP=-1.5:LRA=11",
-             "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", out], 3600)
+             "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", out], 3600, checkpoint=checkpoint)
     if p.returncode != 0:
         raise RuntimeError(f"抽音频失败：{p.stderr[-300:]}")
     return out
@@ -169,7 +292,6 @@ def extract_audio(video, workdir):
 
 # ------------------------------------------------------------------ 说话人分离
 DIARIZE_CLI = os.path.join(os.path.dirname(os.path.abspath(__file__)), "diarize_cli.py")
-_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)   # Windows 下不弹黑窗
 
 
 class Diarizer:
@@ -300,28 +422,66 @@ def extract_entities(segments, ocr_blocks, max_terms=40, max_links=30, max_metho
     return out
 
 
+# ------------------------------------------------------------------ 后台总结
+def _auto_summary(vid):
+    """任务完成后的后台总结：把 running → done/failed/skipped 广播给前端。
+
+    llm_summary.summarize_async 的返回契约：成功=结果 dict；手动总结占用锁=
+    {"status":"skipped","error":""}；真实失败=None（原因已落库）。跳过不是失败，
+    不能广播成 failed 让前端显示错误；真实失败但 DB 仍保留上次成功总结
+    （done+overview）时广播 done+error，与 GET /summary 的 done 保持一致。
+    """
+    import llm_summary                 # 延迟导入：总结依赖只在真正总结时加载
+
+    events.publish(vid, {"type": "summary", "status": "running", "id": vid})
+    result = None
+    try:
+        result = llm_summary.summarize_async(vid)
+    except Exception:
+        pass
+    status = (result or {}).get("status")
+    if status == "done":
+        event = {"status": "done", "error": ""}
+    elif status == "skipped":
+        event = {"status": "skipped", "error": ""}
+    else:
+        s = db.get_summary(vid) or {}
+        if s.get("status") == "done" and s.get("overview"):
+            # 真实失败但 DB 仍保留上次成功总结（done+overview）：广播 done+error，
+            # 与 GET /summary 返回的 done 保持一致，避免前端误判为全新失败
+            event = {"status": "done", "error": s.get("error", "")}
+        else:
+            event = {"status": "failed", "error": s.get("error", "")}
+    events.publish(vid, {"type": "summary", "id": vid, **event})
+    events.clear(vid)
+
+
 # ------------------------------------------------------------------ 主流程
 def process(vid):
-    cfg = load_config()
     v = db.get(vid)
-    if not v:
-        return
+    if not v or v["status"] not in db.RUNNABLE_STATUSES:
+        return                            # 入口守卫：终态/等待确认/暂停一律不执行
+    cfg = load_config()
+    checkpoint = lambda: _checkpoint(vid)
+    should_stop = lambda: not db.get(vid) or control.is_paused(vid)
 
     workdir = os.path.join(BASE, "work", vid)
     os.makedirs(workdir, exist_ok=True)
     _checkpoint(vid)                      # 排队中暂停：下载前停住
+    timings = {}
     db.update(vid, workdir=workdir, status="downloading", stage="下载", progress=10,
-              started_at=db.now())
+              started_at=db.now(), stage_timings="{}", ocr_status="pending", ocr_error=None)
 
-    # 步骤5：重识别时复用已下载的视频，避免为换 ASR 引擎重复下载整段
-    reused_video = v.get("video_path")
-    if v.get("skip_download") and reused_video and os.path.isfile(reused_video):
-        video, platform = reused_video, (v.get("platform") or metadata.detect_platform(v["source"]))
-        db.update(vid, stage="复用已下载视频", progress=20)
-    else:
-        video, platform = download(v["source"], workdir, cfg)
-    _checkpoint(vid)                      # 下载阶段暂停在下一段生效
-    duration = probe_duration(video)
+    with _stage_timer(vid, timings, "download"):
+        # 复用已有下载产物：重识别与暂停后重跑都从磁盘上的视频继续，避免重复下载
+        reused_video = v.get("video_path")
+        if reused_video and os.path.isfile(reused_video):
+            video, platform = reused_video, (v.get("platform") or metadata.detect_platform(v["source"]))
+            db.update(vid, stage="复用已下载视频", progress=20)
+        else:
+            video, platform = download(v["source"], workdir, cfg, checkpoint)
+        _checkpoint(vid)
+        duration = probe_duration(video)
     # 网络平台下载文件名是统一的 source.mp4，不能拿它当标题（会显示 "source"）；
     # 沿用创建任务时写入的可读标题（域名·尾段），仅本地文件用真实文件名。
     if platform == "local":
@@ -346,7 +506,8 @@ def process(vid):
         return
 
     db.update(vid, stage="音频预处理", progress=30)
-    audio = extract_audio(video, workdir)
+    with _stage_timer(vid, timings, "extract_audio"):
+        audio = extract_audio(video, workdir, checkpoint)
 
     _checkpoint(vid)
     db.update(vid, stage="转写", progress=40)
@@ -365,27 +526,36 @@ def process(vid):
     canceled = {"v": False}
 
     def _on_segment(seg, idx):
-        # 每段之间是可暂停点；暂停时在此阻塞，恢复后继续，不丢已转写段落
-        if not control.wait_if_paused(vid):
+        # 每段之间是可暂停点；暂停则中止本次转写并让出 worker，resume 后从头重跑
+        if not db.get(vid):
             canceled["v"] = True
             return
+        if control.is_paused(vid):
+            raise _Paused()
         # 每段一产出就落库并广播，前端无需等整段完成
         db.append_segment(vid, seg, idx)
         pct = 40 + int(20 * min(seg["end"] / max(duration, 1), 1))
         db.update(vid, progress=pct, stage=f"转写 {int(seg['end'])}s / {int(duration)}s")
         events.publish(vid, {"type": "segment", "idx": idx, "segment": seg, "progress": pct})
 
-    try:
-        models_dir = cfg["paths"]["models"]
-        if not os.path.isabs(models_dir):
-            models_dir = os.path.join(BASE, models_dir)   # 第2批-4：相对路径基于项目根
-        asr = transcribe(audio, asr_cfg, models_dir,
-                         on_segment=_on_segment, effective_backend=backend_actual)
-    except (ASRConfigError, ASRError) as e:
-        db.update(vid, status="failed", error=str(e)[:500], stage="转写失败",
-                  finished_at=db.now())
-        events.publish(vid, {"type": "status", "status": "failed", "error": str(e)[:300]})
-        return
+    with _stage_timer(vid, timings, "asr"):
+        try:
+            models_dir = cfg["paths"]["models"]
+            if not os.path.isabs(models_dir):
+                models_dir = os.path.join(BASE, models_dir)
+            asr = transcribe(audio, asr_cfg, models_dir,
+                             on_segment=_on_segment, effective_backend=backend_actual,
+                             should_stop=should_stop)
+        except ASRCancelled:
+            checkpoint()
+            return
+        except (ASRConfigError, ASRError) as e:
+            if control.is_paused(vid):
+                raise _Paused()
+            db.update(vid, status="failed", error=str(e)[:500], stage="转写失败",
+                      finished_at=db.now())
+            events.publish(vid, {"type": "status", "status": "failed", "error": str(e)[:300]})
+            return
     if canceled["v"] or not db.get(vid):   # 任务可能在转写期间被删除
         return
     _checkpoint(vid)
@@ -400,17 +570,16 @@ def process(vid):
 
     diar = []
     dcfg = cfg.get("diarization", {})
-    if dcfg.get("enabled", True):
-        try:
-            d = Diarizer(os.path.join(BASE, dcfg["segmentation_model"]),
-                         os.path.join(BASE, dcfg["embedding_model"]),
-                         float(dcfg.get("threshold", 0.5)))
-            # 子进程执行，轮询期间检测任务删除；失败降级为"跳过分离"而非整任务失败
-            diar = d.run(audio, should_cancel=lambda: not db.get(vid))
-        except Exception as e:
-            if not db.get(vid):
-                return                      # 任务在分离期间被删除，安全退出
-            db.update(vid, error=f"说话人分离失败（已跳过）：{e}"[:300])
+    with _stage_timer(vid, timings, "diarize"):
+        if dcfg.get("enabled", False):
+            try:
+                d = Diarizer(os.path.join(BASE, dcfg["segmentation_model"]),
+                             os.path.join(BASE, dcfg["embedding_model"]),
+                             float(dcfg.get("threshold", 0.5)))
+                diar = d.run(audio, should_cancel=should_stop)
+            except Exception as e:
+                checkpoint()
+                db.update(vid, error=f"说话人分离失败（已跳过）：{e}"[:300])
     if not db.get(vid):
         return
     _checkpoint(vid)
@@ -425,51 +594,38 @@ def process(vid):
     if ocr_on is None:
         ocr_on = bool(db.get_setting("ocr_enabled", cfg.get("ocr", {}).get("enabled", True)))
     ocr_on = bool(ocr_on) and bool(cfg.get("ocr", {}).get("enabled", True))
-    db.update(vid, stage="画面识别" if ocr_on else "画面识别已关闭", progress=70)
     ocr = {"blocks": [], "status": "skipped"}
-    if ocr_on:
-        try:
-            ocr = ocr_frames.run_ocr(video, os.path.join(workdir, "frames"), cfg.get("ocr", {}))
-        except Exception as e:
-            db.update(vid, error=f"画面识别失败（已跳过）：{e}"[:300])
-    else:
-        events.publish(vid, {"type": "stage", "stage": "画面识别已关闭", "progress": 70})
+    with _stage_timer(vid, timings, "ocr"):
+        db.update(vid, stage="画面识别" if ocr_on else "画面识别已关闭", progress=70)
+        if ocr_on:
+            _set_ocr_status(vid, "running")
+            try:
+                ocr = ocr_frames.run_ocr(video, os.path.join(workdir, "frames"), cfg.get("ocr", {}),
+                                         should_stop=should_stop)
+                if ocr.get("status") == "cancelled":
+                    checkpoint()
+                _set_ocr_status(vid, ocr.get("status", "failed"), ocr.get("error"))
+            except Exception as e:
+                checkpoint()
+                _set_ocr_status(vid, "failed", f"画面识别失败（已跳过）：{e}"[:300])
+        else:
+            _set_ocr_status(vid, "skipped")
+            events.publish(vid, {"type": "stage", "stage": "画面识别已关闭", "progress": 70})
 
     _checkpoint(vid)
-    db.update(vid, stage="整理结果", progress=90)
-    # segments 已在转写过程中逐段写入，此处只补其余结果
-    db.save_ocr(vid, [{"start": b["start"], "end": b["end"], "text": b["text"],
-                       "score": sum(l["score"] for l in b["lines"]) / max(len(b["lines"]), 1)}
-                      for b in ocr.get("blocks", [])])
-    db.save_entities(vid, extract_entities(segments, ocr.get("blocks", [])))
-
-    # 画面文字与实体就绪，通知前端一次性刷新这两块
-    events.publish(vid, {"type": "extras", "progress": 96})
-    db.update(vid, status="done", stage="整理结果", progress=96,
+    with _stage_timer(vid, timings, "finalize"):
+        db.update(vid, stage="整理结果", progress=90)
+        db.save_ocr(vid, [{"start": b["start"], "end": b["end"], "text": b["text"],
+                           "score": sum(l["score"] for l in b["lines"]) / max(len(b["lines"]), 1)}
+                          for b in ocr.get("blocks", [])])
+        db.save_entities(vid, extract_entities(segments, ocr.get("blocks", [])))
+        events.publish(vid, {"type": "extras", "progress": 96})
+        _checkpoint(vid)
+    db.update(vid, status="done", stage="", progress=100,
               finished_at=db.now())
 
     # 自动总结：核心功能，任务完成即无条件触发（step44 废止原总结开关与 summary.auto 配置），
     # 在后台线程执行；结果通过 SSE 通知前端自动呈现
-    db.update(vid, status="done", stage="", progress=100,
-              finished_at=db.now())
     events.publish(vid, {"type": "done", "segments": len(segments)})
 
-    import threading
-    import llm_summary
-
-    def _bg():
-        events.publish(vid, {"type": "summary", "status": "running", "id": vid})
-        result = None
-        try:
-            result = llm_summary.summarize_async(vid)
-        except Exception:
-            pass
-        failed = not result or result.get("status") != "done"
-        events.publish(vid, {
-            "type": "summary", "id": vid,
-            "status": "failed" if failed else "done",
-            "error": (db.get_summary(vid) or {}).get("error", "") if failed else "",
-        })
-        events.clear(vid)
-
-    threading.Thread(target=_bg, daemon=True).start()
+    threading.Thread(target=_auto_summary, args=(vid,), daemon=True).start()

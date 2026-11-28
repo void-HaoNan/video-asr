@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """step44 设置页重构回归：开关废止、固定自动回退、自动总结无条件触发。"""
+import json
 import os
 import sys
 import tempfile
@@ -33,16 +34,29 @@ class RetiredSettingsTest(unittest.TestCase):
             self.assertNotIn(key, db.DEFAULT_SETTINGS)
 
     def test_old_db_migration_deletes_retired_keys(self):
-        # 模拟老库：写入 4 个废止键，再跑 init() 迁移
-        db.save_settings({"asr_fallback": True, "asr_cloud_enabled": False,
-                          "auto_summarize": False, "max_search": 3})
-        db.init()
+        # 模拟老库：save_settings 只接受 DEFAULT_SETTINGS，会静默丢弃废止键，
+        # 因此必须用原始 SQL 真正写库，否则测试前置为空、迁移逻辑从未被覆盖
+        retired = tuple(db.RETIRED_SETTING_KEYS)
+        self.assertTrue(retired, "废止键清单不能为空")
         with db.conn() as c:
-            keys = {r["key"] for r in c.execute("SELECT key FROM settings")}
-        for key in db.RETIRED_SETTING_KEYS:
-            self.assertNotIn(key, keys)
+            c.executemany(
+                "INSERT INTO settings(key,value,updated_at) VALUES(?,?,?)",
+                [(key, json.dumps(False), db.now()) for key in retired])
+            c.execute("INSERT INTO settings(key,value,updated_at) VALUES(?,?,?)",
+                      ("asr_backend", json.dumps("doubao"), db.now()))
+            seeded = {r["key"] for r in c.execute("SELECT key FROM settings")}
+        self.assertTrue(set(retired) <= seeded, "前置：废止键必须真的落库")
+
+        for attempt in range(2):            # 迁移幂等：重复 init 结果一致
+            db.init()
+            with db.conn() as c:
+                keys = {r["key"] for r in c.execute("SELECT key FROM settings")}
+            self.assertFalse(keys & set(retired),
+                             f"第 {attempt + 1} 次 init 后废止键仍留在库中")
+            self.assertIn("asr_backend", keys, "迁移只删废止键，不得误删有效设置")
+
         s = db.get_settings()
-        for key in db.RETIRED_SETTING_KEYS:
+        for key in retired:
             self.assertNotIn(key, s)
 
     def test_asr_setting_map_drops_switch_keys(self):
@@ -50,7 +64,8 @@ class RetiredSettingsTest(unittest.TestCase):
         self.assertNotIn("asr_cloud_enabled", asr_config._SETTING_MAP)
 
     def test_auto_summary_is_unconditional(self):
-        source = open(os.path.join(ROOT, "app", "pipeline.py"), encoding="utf-8").read()
+        with open(os.path.join(ROOT, "app", "pipeline.py"), encoding="utf-8") as file:
+            source = file.read()
         self.assertNotIn("auto_summarize", source)     # 废止开关不再被读取
         self.assertNotIn("if auto:", source)           # 完成后无条件触发
 

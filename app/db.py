@@ -33,7 +33,10 @@ CREATE TABLE IF NOT EXISTS videos (
   tags          TEXT,             -- JSON 数组：分享文案/平台标签
   author        TEXT,
   asr_backend_override TEXT,      -- 任务级 ASR 引擎覆盖（重识别用），NULL=跟随全局
-  skip_download INTEGER DEFAULT 0,-- 重识别时复用已下载视频，避免重复下载
+  skip_download INTEGER DEFAULT 0,-- 重识别标记（兼容保留；复用由 video_path 是否存在决定）
+  stage_timings TEXT DEFAULT '{}',-- 各流水线阶段耗时（毫秒 JSON 对象）
+  ocr_status  TEXT DEFAULT 'pending',
+  ocr_error   TEXT,
   created_at  TEXT,
   updated_at  TEXT
 );
@@ -103,6 +106,12 @@ RESULT_TABLES = ("segments", "ocr_blocks", "entities")
 ALL_RESULT_TABLES = RESULT_TABLES + ("summaries",)
 TASK_TABLES = ALL_RESULT_TABLES + ("result_backups",)
 
+# 唯一 worker 只处理这三种状态；其余状态（done/failed/interrupted/
+# awaiting_confirm/paused）都是不可运行的入口状态，取出后必须跳过。
+RUNNABLE_STATUSES = ("pending", "downloading", "processing")
+# 运行中或暂停中的任务不能被强制重建：重建会清空结果并改写在跑任务的状态
+BUSY_STATUSES = RUNNABLE_STATUSES + ("paused",)
+
 
 def now():
     return time.strftime("%Y-%m-%d %H:%M:%S")
@@ -135,6 +144,7 @@ def init():
         for col, decl in (("thumbnail_url", "TEXT"), ("cover_path", "TEXT"),
                           ("tags", "TEXT"), ("author", "TEXT"),
                           ("asr_backend_override", "TEXT"), ("skip_download", "INTEGER"),
+                          ("stage_timings", "TEXT"), ("ocr_status", "TEXT"), ("ocr_error", "TEXT"),
                           ("started_at", "TEXT"), ("finished_at", "TEXT")):
             if col not in cols:
                 c.execute(f"ALTER TABLE videos ADD COLUMN {col} {decl}")
@@ -187,18 +197,24 @@ def find_by_source(source):
 
 
 def rebuild_video(vid, platform, workdir=None):
-    """T1：强制重建——复用同一 vid（保持 source 唯一），清空旧结果与产物记录，重置为 pending。"""
+    """T1：强制重建——复用同一 vid（保持 source 唯一），清空旧结果与产物记录，重置为 pending。
+    状态检查与重置在同一条 UPDATE 里完成：任务运行中/暂停时命中 0 行，返回 None，
+    避免把正在执行的任务改写成 pending 并清空结果。
+    """
     ts = now()
     with conn() as c:
-        for tbl in ALL_RESULT_TABLES:
-            c.execute(f"DELETE FROM {tbl} WHERE video_id=?", (vid,))
-        c.execute(
+        cur = c.execute(
             "UPDATE videos SET platform=?, status='pending', stage='排队中', progress=0, "
             "error=NULL, video_path=NULL, duration=0, title=NULL, "
-            "asr_backend_override=NULL, skip_download=0, backend=NULL, force=0, "  # 第3批-3：重置全部任务级执行字段
-            "updated_at=? WHERE id=?",
-            (platform, ts, vid),
+            "asr_backend_override=NULL, skip_download=0, backend=NULL, force=0, "
+            "stage_timings='{}', ocr_status='pending', ocr_error=NULL, "
+            "updated_at=? WHERE id=? AND status NOT IN (?,?,?,?)",
+            (platform, ts, vid, *BUSY_STATUSES),
         )
+        if cur.rowcount == 0:
+            return None
+        for tbl in ALL_RESULT_TABLES:
+            c.execute(f"DELETE FROM {tbl} WHERE video_id=?", (vid,))
     # 清理旧产物文件，避免抖音 part 文件/旧音频在重建时被误用
     if workdir and os.path.isdir(workdir):
         for name in os.listdir(workdir):
@@ -210,19 +226,66 @@ def rebuild_video(vid, platform, workdir=None):
     return vid
 
 
-def update(vid, **fields):
+def update(vid, _force_status=False, **fields):
+    """更新任务字段。
+
+    暂停保护：任务已处于 paused 时，任何普通状态写（pending/downloading/
+    processing/done/failed/awaiting_confirm 等）都不会覆盖 paused——解除暂停
+    只能由 control.resume 用 db.transition 条件更新显式完成。
+    _force_status=True 是内部显式逃生口（重跑准备失败时恢复原状态）。
+    用单条 CASE 更新保证判断与写入原子，避免暂停线程与 worker 线程的竞态窗口。
+    SET 子句按赋值列表拼接：只传 status 也不会出现悬空逗号。
+    """
     if not fields:
         return
     fields["updated_at"] = now()
-    cols = ", ".join(f"{k}=?" for k in fields)
+    protected = not _force_status and "status" in fields
+    status = fields.pop("status") if protected else None
+    assignments = [f"{k}=?" for k in fields]
+    params = list(fields.values())
+    if protected:
+        assignments.append("status=CASE WHEN status='paused' THEN status ELSE ? END")
+        params.append(status)
     with conn() as c:
-        c.execute(f"UPDATE videos SET {cols} WHERE id=?", (*fields.values(), vid))
+        c.execute(f"UPDATE videos SET {', '.join(assignments)} WHERE id=?",
+                  (*params, vid))
+
+
+def transition(vid, from_statuses, **fields):
+    """原子状态迁移：仅当当前状态属于 from_statuses 时写入 fields，返回是否命中。
+
+    检查与切换在同一条条件 UPDATE 内完成，并发重复请求只有一个能命中；
+    调用方据此决定是否入队，避免同一任务被重复提交或重复重建。
+    """
+    target = fields.get("status")
+    allowed = tuple(from_statuses)
+    if not target or not allowed:
+        return False
+    fields["updated_at"] = now()
+    assignments = [f"{k}=?" for k in fields if k != "status"]
+    params = [v for k, v in fields.items() if k != "status"]
+    assignments.append("status=?")
+    params.append(target)
+    params.append(vid)
+    params.extend(allowed)
+    sql = (f"UPDATE videos SET {', '.join(assignments)} WHERE id=? "
+           f"AND status IN ({', '.join('?' for _ in allowed)})")
+    with conn() as c:
+        return c.execute(sql, params).rowcount == 1
 
 
 def get(vid):
     with conn() as c:
         row = c.execute("SELECT * FROM videos WHERE id=?", (vid,)).fetchone()
     return dict(row) if row else None
+
+
+def parse_stage_timings(value):
+    try:
+        parsed = json.loads(value or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
 
 
 def list_videos(limit=50):
@@ -237,6 +300,7 @@ def list_videos(limit=50):
             d["tags"] = json.loads(d.get("tags") or "[]")
         except Exception:
             d["tags"] = []
+        d["stage_timings"] = parse_stage_timings(d.get("stage_timings"))
         out.append(d)
     return out
 
@@ -390,6 +454,8 @@ SECRET_SETTINGS = {"api_key", "asr_doubao_key"}
 def _mask(value):
     if not value:
         return ""
+    if len(value) <= 10:
+        return "***"
     return value[:6] + "***" + value[-4:]
 
 
@@ -445,11 +511,15 @@ def has_setting(key):
 
 
 def save_settings(values: dict):
+    # 密钥只允许字符串：HTTP 层已校验，这里再兜底，防止直接调用方写入非 str 密文
+    for k in SECRET_SETTINGS:
+        if k in values and not isinstance(values[k], str):
+            raise TypeError(f"设置项 {k} 必须是字符串")
     with conn() as c:
         for k, v in values.items():
             if k not in DEFAULT_SETTINGS:
                 continue
-            val = secretbox.seal(v) if (k in SECRET_SETTINGS and isinstance(v, str)) else v
+            val = secretbox.seal(v) if k in SECRET_SETTINGS else v
             c.execute("INSERT INTO settings(key,value,updated_at) VALUES(?,?,?) "
                       "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
                       (k, json.dumps(val, ensure_ascii=False), now()))

@@ -9,8 +9,11 @@ Windows 下使用 DPAPI（CryptProtectData / CryptUnprotectData），密文与�
 """
 import base64
 import ctypes
+import logging
 import sys
 from ctypes import wintypes
+
+logger = logging.getLogger("secretbox")
 
 _PREFIX = "dpapi:v1:"
 
@@ -51,9 +54,11 @@ def available():
 
 
 def seal(plain: str) -> str:
-    """加密明文，返回可存入数据库的字符串；不可用时原样返回。"""
-    if not plain or not available():
+    """加密明文；DPAPI 不可用或加密失败时拒绝保存，绝不退回明文。"""
+    if not plain:
         return plain
+    if not available():
+        raise RuntimeError("Windows DPAPI 不可用，已拒绝保存明文密钥")
     raw = plain.encode("utf-8")
     buf = ctypes.create_string_buffer(raw)  # 保活到系统调用结束
     src = _DATA_BLOB(len(raw), ctypes.cast(buf, ctypes.POINTER(ctypes.c_byte)))
@@ -62,7 +67,7 @@ def seal(plain: str) -> str:
         ctypes.byref(src), "video-asr api key", None, None, None, 0,
         ctypes.byref(dst))
     if not ok:
-        return plain
+        raise RuntimeError("Windows DPAPI 加密失败，已拒绝保存明文密钥")
     try:
         out = ctypes.string_at(dst.pbData, dst.cbData)
     finally:
@@ -71,11 +76,21 @@ def seal(plain: str) -> str:
 
 
 def unseal(stored: str) -> str:
-    """解密存储值；非本模块的密文原样返回，损坏的密文返回空串。"""
+    """解密存储值；非本模块的密文原样返回，损坏的密文返回空串。
+
+    历史脏数据可能把密钥存成非字符串，这里兜底忽略并记 warning，避免
+    get_settings 永久 500；warning 不含任何密文内容。
+    """
+    if not isinstance(stored, str):
+        logger.warning("unseal 收到非字符串密文，已忽略")
+        return ""
     if not stored:
         return stored
-    if not stored.startswith(_PREFIX) or not available():
+    if not stored.startswith(_PREFIX):
         return stored
+    if not available():
+        logger.warning("DPAPI 不可用，密文密钥已忽略")
+        return ""
     try:
         raw = base64.b64decode(stored[len(_PREFIX):])
         buf = ctypes.create_string_buffer(raw)

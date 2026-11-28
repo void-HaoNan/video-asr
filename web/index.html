@@ -132,7 +132,7 @@
       <video id="player" controls preload="metadata" aria-label="视频播放器"></video>
       <div class="player-ph" id="playerPh" hidden><div class="ph-spin"></div><div id="playerPhText">视频准备中…</div></div>
     </div>
-    <div id="stage"><span id="stageText">未选择视频</span><span class="live-badge" id="liveBadge" data-state="off" hidden>实时</span></div>
+    <div id="stage"><span id="stageText" role="status" aria-live="polite">未选择视频</span><span class="live-badge" id="liveBadge" data-state="off" hidden>实时</span></div>
     <div class="video-tags" id="videoTags" hidden></div>
     <div class="tabs" id="tabs" role="tablist">
       <div class="tab on" data-tab="asr" role="tab" tabindex="0" aria-selected="true">转写</div>

@@ -33,13 +33,15 @@
   "max_frames": 400,
   "min_confidence": 0.55,
   "min_text_len": 2,
-  "similarity": 0.85
+  "similarity": 0.85,
+  "num_threads": 2,
+  "max_workers": 4
  },
  "paths": {
   "models": "models"
  },
  "diarization": {
-  "enabled": true,
+  "enabled": false,
   "segmentation_model": "models/diarization/segmentation.onnx",
   "embedding_model": "models/diarization/embedding.onnx",
   "threshold": 0.5
