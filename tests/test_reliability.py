@@ -503,6 +503,30 @@ class RoundFenceTest(unittest.TestCase):
         self.assertEqual(db.get(vid)["status"], "failed")
         self.assertFalse(db.has_staging(vid))
 
+    def test_commit_only_drops_the_backup_of_its_own_round(self):
+        """上一轮成功提交不得删掉下一轮刚写入的救命备份。"""
+        vid = self._task("done")
+        self._seed(vid, "第一轮")
+        db.backup_results(vid)
+        old_epoch = db.result_epoch(vid)
+
+        with db.conn() as c:
+            c.execute("UPDATE videos SET result_epoch=? WHERE id=?", (old_epoch + 1, vid))
+            c.execute(
+                "INSERT INTO result_backups(video_id,payload,epoch,complete,created_at) "
+                "VALUES(?,?,?,?,?) ON CONFLICT(video_id) DO UPDATE SET "
+                "payload=excluded.payload,epoch=excluded.epoch,complete=excluded.complete",
+                (vid, json.dumps({"segments": []}), old_epoch + 1, 0, db.now()))
+
+        db.commit_staging(vid, old_epoch)
+        self.assertTrue(db.has_staging(vid), "新轮次的备份被旧轮次提交误删")
+        with db.conn() as c:
+            row = c.execute("SELECT epoch FROM result_backups WHERE video_id=?", (vid,)).fetchone()
+        self.assertEqual(row["epoch"], old_epoch + 1)
+
+        db.commit_staging(vid, old_epoch + 1)
+        self.assertFalse(db.has_staging(vid))
+
     # ------------------------------------------------ 旧轮次总结与 SSE
     def test_stale_auto_summary_does_not_publish_or_clear_new_round_events(self):
         vid = self._task("done")

@@ -355,13 +355,118 @@ class SummaryTest(unittest.TestCase):
         saved = {e["name"]: e["type"] for e in db.get_summary(self.vid)["entities"]}
         self.assertEqual(saved, expected)
 
+    def test_tools_are_merged_into_entities_without_duplicates(self):
+        db.append_segment(self.vid, {
+            "start": 0.0, "end": 2.0,
+            "text": "视频用 Whisper 和 FunASR 做字幕转写，也演示 Python",
+        }, 0)
+        payload = json.dumps({
+            "overview": "工具与实体合并", "highlights": [], "chapters": [],
+            "entities": [
+                {"type": "ai", "name": "Whisper", "evidence": "Whisper",
+                 "t": 0, "score": 80, "url": "https://github.com/openai/whisper"},
+                {"type": "tool", "name": "Python", "evidence": "Python",
+                 "t": 0, "score": 70, "url": ""},
+            ],
+            "tools": ["Whisper", "FunASR", "Python"],
+            "takeaways": [],
+        }, ensure_ascii=False)
+        with mock.patch.object(llm_summary, "_call_llm",
+                               return_value=(payload, "mock", "test")):
+            result = llm_summary.summarize(self.vid)
+
+        by_name = {e["name"]: e for e in result["entities"]}
+        self.assertEqual(sorted(by_name), ["FunASR", "Python", "Whisper"])
+        self.assertEqual(by_name["Whisper"]["type"], "tool",
+                         "被 tools 命中的旧分类应归为工具，而不是 AI")
+        self.assertEqual(by_name["FunASR"]["type"], "tool")
+        self.assertEqual(by_name["Whisper"]["url"], "https://github.com/openai/whisper")
+        # tools 只是 type=tool 实体的派生视图，不是第二套数据。
+        self.assertEqual(result["tools"], ["Whisper", "Python", "FunASR"])
+
+    def test_same_name_is_deduplicated_and_keeps_best_fields(self):
+        db.append_segment(self.vid, {
+            "start": 0.0, "end": 1.0, "text": "Whisper 是语音识别项目",
+        }, 0)
+        payload = json.dumps({
+            "overview": "同名合并", "highlights": [], "chapters": [],
+            "entities": [
+                {"type": "ai", "name": "Whisper", "evidence": "Whisper",
+                 "t": 0, "score": 88, "url": "https://github.com/openai/whisper"},
+                {"type": "term", "name": "whisper", "evidence": "Whisper",
+                 "t": 3, "score": 60, "url": ""},
+                {"type": "tool", "name": "WHISPER", "evidence": "Whisper",
+                 "t": 1, "score": 70, "url": ""},
+            ],
+            "tools": [], "takeaways": [],
+        }, ensure_ascii=False)
+        with mock.patch.object(llm_summary, "_call_llm",
+                               return_value=(payload, "mock", "test")):
+            result = llm_summary.summarize(self.vid)
+
+        self.assertEqual(len(result["entities"]), 1)
+        entity = result["entities"][0]
+        self.assertEqual(entity["type"], "ai")
+        self.assertEqual(entity["score"], 88)
+        self.assertEqual(entity["t"], 0.0)
+        self.assertEqual(entity["url"], "https://github.com/openai/whisper")
+
+    def test_weak_generic_terms_are_dropped_but_explained_terms_are_kept(self):
+        db.append_segment(self.vid, {
+            "start": 0.0, "end": 2.0,
+            "text": "视频解释了 Agent 是什么，也反复提到模型这个词",
+        }, 0)
+        payload = json.dumps({
+            "overview": "术语门槛", "highlights": [], "chapters": [],
+            "entities": [
+                {"type": "term", "name": "模型", "context": "",
+                 "evidence": "模型", "t": 0, "score": 96},
+                {"type": "term", "name": "Agent", "context": "视频解释 Agent 是什么",
+                 "evidence": "Agent 是什么", "t": 0, "score": 80},
+            ],
+            "tools": [], "takeaways": [],
+        }, ensure_ascii=False)
+        with mock.patch.object(llm_summary, "_call_llm",
+                               return_value=(payload, "mock", "test")):
+            result = llm_summary.summarize(self.vid)
+
+        names = [e["name"] for e in result["entities"]]
+        self.assertNotIn("模型", names, "没有上下文/证据的泛化名词不应占实体名额")
+        self.assertIn("Agent", names)
+
+    def test_legacy_tools_are_merged_on_read_for_timeline_and_search(self):
+        db.append_segment(self.vid, {
+            "start": 0.0, "end": 2.0,
+            "text": "用 Whisper 和 FunASR 做字幕转写",
+        }, 0)
+        db.save_summary(self.vid, {
+            "status": "done", "model": "old", "provider": "test", "overview": "旧总结",
+            "highlights": [], "chapters": [], "takeaways": [], "sources": [], "scoring": {},
+            "entities": [{"type": "ai", "name": "Whisper", "context": "转写",
+                          "evidence": "Whisper", "t": 0, "score": 82, "url": ""}],
+            "tools": ["Whisper", "FunASR"],
+        })
+        timeline = db.get_timeline(self.vid)
+        by_name = {e["name"]: e for e in timeline["llm_entities"]}
+        self.assertEqual(sorted(by_name), ["FunASR", "Whisper"])
+        self.assertEqual(by_name["Whisper"]["type"], "tool")
+        self.assertEqual(by_name["FunASR"]["type"], "tool")
+        self.assertGreaterEqual(by_name["FunASR"]["t"], 0)
+
+        summary = db.get_summary(self.vid)
+        self.assertEqual(len(summary["entities"]), 2,
+                         "右侧总结读取旧数据时也必须去重")
+        found = main.search("FunASR", vid=self.vid, src="ent")
+        self.assertEqual(len(found["items"]), 1)
+        self.assertEqual(found["items"][0]["type"], "tool")
+
     def test_schema_version_change_invalidates_cached_input_digest(self):
         self._segments(2)
         tl = db.get_timeline(self.vid)
         current_digest = llm_summary.input_digest(tl)
         self.assertEqual(current_digest, llm_summary.input_digest(tl),
                          "同一输入指纹应稳定")
-        self.assertEqual(llm_summary.SUMMARY_SCHEMA_VERSION, "entity-types-v2")
+        self.assertEqual(llm_summary.SUMMARY_SCHEMA_VERSION, "entity-unified-v3")
 
         with mock.patch.object(llm_summary, "SUMMARY_SCHEMA_VERSION", "pre-entity-url"):
             legacy_digest = llm_summary.input_digest(tl)

@@ -115,7 +115,7 @@ class SummaryTimingTest(unittest.TestCase):
 
         self.assertEqual(ok, 0, "完全没有有效 digest/数组内容时分片不得计为成功")
         self.assertEqual(text, "")
-        self.assertEqual(merged, {"highlights": [], "chapters": [], "entities": [], "tools": []})
+        self.assertEqual(merged, {"highlights": [], "chapters": [], "entities": []})
 
     def test_map_counts_only_chunks_with_valid_content(self):
         """部分成功语义保留：只有带有效内容的分片计入 ok_chunks。"""
@@ -125,7 +125,9 @@ class SummaryTimingTest(unittest.TestCase):
             content = messages[1]["content"]
             if "段1" in content:
                 return json.dumps({"digest": "有效摘要", "highlights": [],
-                                   "chapters": [], "entities": [], "tools": ["工具"]},
+                                   "chapters": [],
+                                   "entities": [{"type": "tool", "name": "工具",
+                                                 "evidence": "工具"}]},
                                   ensure_ascii=False), "mock", "test"
             return "{}", "mock", "test"
 
@@ -134,7 +136,7 @@ class SummaryTimingTest(unittest.TestCase):
 
         self.assertEqual(ok, 1)
         self.assertIn("有效摘要", text)
-        self.assertEqual(merged["tools"], ["工具"])
+        self.assertEqual([e["name"] for e in merged["entities"]], ["工具"])
 
 
 if __name__ == "__main__":

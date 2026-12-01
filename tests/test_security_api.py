@@ -99,6 +99,21 @@ class MiddlewareRegistrationTest(unittest.TestCase):
         self.assertTrue(any(e.cls is main.LocalOriginMiddleware
                             for e in main.app.user_middleware))
 
+    def test_security_headers_middleware_registered(self):
+        self.assertTrue(any(e.cls is main.SecurityHeadersMiddleware
+                            for e in main.app.user_middleware))
+
+
+class SecurityHeadersBehaviorTest(unittest.IsolatedAsyncioTestCase, _MiddlewareRunMixin):
+    async def test_framing_and_nosniff_headers_are_added(self):
+        messages, called = await self._collect(
+            lambda app: main.SecurityHeadersMiddleware(app), method="GET")
+        self.assertTrue(called)
+        self.assertEqual(_header(messages, "x-frame-options"), "DENY")
+        self.assertEqual(_header(messages, "x-content-type-options"), "nosniff")
+        self.assertIn("frame-ancestors 'none'",
+                      _header(messages, "content-security-policy") or "")
+
 
 class TrustedHostBehaviorTest(unittest.IsolatedAsyncioTestCase, _MiddlewareRunMixin):
     @staticmethod
@@ -780,6 +795,11 @@ class StreamCoverSecurityTest(_SecurityDbTest):
         vid = self._vid(source=os.path.abspath(media), platform="local",
                         video_path=os.path.abspath(media))
         self.assertIsInstance(main.stream(vid), main.FileResponse)
+
+    def test_parse_link_rejects_malformed_url_with_400(self):
+        with self.assertRaises(main.HTTPException) as caught:
+            main.parse_link(main.CreateReq(url="http://[::1:bad/video"))
+        self.assertEqual(caught.exception.status_code, 400)
 
     def test_stream_serves_workdir_product(self):
         vid = db.create_video("local://work-prod", "local")

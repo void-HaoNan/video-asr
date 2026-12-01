@@ -48,12 +48,18 @@ def _handle(vid):
         return
     with _running_lock:
         _running.add(vid)
+    epoch = int(v.get("result_epoch") or 0)
     try:
         try:
             pipeline.process(vid)
             # 暂停与入口/完成竞争：pipeline 已返回但状态是 paused，同样按让出处理，
             # 保留 staging 供 resume 后继续（不能在这里回滚，否则备份被提前消费）
-            v2 = db.get(vid)
+            try:
+                v2 = db.get(vid)
+            except Exception:
+                # pipeline 已正常返回，后续查询抖不能把成功任务改写成 failed。
+                traceback.print_exc()
+                return
             if v2 and v2["status"] == "paused":
                 raise pipeline._Paused()
             # 步骤5：重跑成功（done）提交备份；其它终态统一回滚，绝不丢旧结果。
@@ -62,7 +68,7 @@ def _handle(vid):
             if v2 and v2["status"] == "done":
                 try:
                     if db.has_staging(vid):
-                        db.commit_staging(vid)
+                        db.commit_staging(vid, epoch)
                 except Exception:
                     traceback.print_exc()
             elif db.has_staging(vid):

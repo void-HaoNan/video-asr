@@ -51,9 +51,15 @@ class _SegmentCallbackError(ASRRequestError):
 
 
 def _emit_segment(on_segment, seg, idx, backend):
-    """回调承载增量落库与推送，失败意味着段落缺失，不能当作无害的推送异常吞掉。"""
+    """回调承载增量落库与推送，失败意味着段落缺失，不能当作无害的推送异常吞掉。
+
+    ASRCancelled 是调度层的取消信号，必须原样上抛继续走取消/暂停路径，
+    不能被包装成 _SegmentCallbackError（否则删除中的任务会被记成字幕转写失败）。
+    """
     try:
         on_segment(seg, idx)
+    except ASRCancelled:
+        raise
     except Exception as e:
         raise _SegmentCallbackError(
             f"字幕转写段回调失败（第 {idx + 1} 段）：{e}") from e

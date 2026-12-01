@@ -12,7 +12,19 @@ PROMPT = """你是视频字幕的说话人名称解析器。输入是带声纹�
 {"speakers":[{"speaker":"0","name":"张三","evidence_idx":0,"confidence":95}]}"""
 
 
+def _segments_with_idx(vid, segments):
+    """内存 ASR 段没有 idx；签名必须用带 idx 的库内段，否则永远对不上。"""
+    if segments and all(s.get("idx") is not None for s in segments):
+        return segments
+    try:
+        stored = db.get_timeline(vid).get("segments") or []
+    except Exception:
+        stored = []
+    return stored or segments
+
+
 def resolve_names(vid, segments):
+    segments = _segments_with_idx(vid, segments)
     if not segments or not any(s.get("speaker") is not None for s in segments):
         return {}
     lines = "\n".join(

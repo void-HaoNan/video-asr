@@ -629,7 +629,7 @@ class EntityLinkContractTest(unittest.TestCase):
                       "链接与普通 chip 必须共用同一套分类样式")
         safe = re.search(r"const safeUrl = .*?;\n", self.src)
         self.assertIsNotNone(safe, "缺少 safeUrl 白名单")
-        self.assertIn(r"/^(https?:\/\/|\/|#)/i", safe.group(0),
+        self.assertIn(r"/^https?:\/\/[^\s]+$/i", safe.group(0),
                       "safeUrl 必须只放行 http/https")
         self.assertNotIn("javascript", chip.lower(), "实体 chip 不得自行放行伪协议")
 
@@ -773,6 +773,8 @@ class StreamSequenceContractTest(unittest.TestCase):
         self.assertIn("lastSeq=Math.max(lastSeq,seq)", guard,
                       "快照携带的 seq 必须记录为最新游标")
         self.assertIn("seq<=lastSeq", guard, "迟到的旧事件没有被丢弃")
+        self.assertIn("STREAM_STATE_EVENTS.has(m.type)", guard,
+                      "状态类事件与握手补发的一次性事件必须区分")
         self.assertIn("m.seq===null", guard, "无 seq 的补发事件应继续放行")
 
     def test_snapshot_contains_current_seq(self):

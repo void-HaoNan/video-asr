@@ -11,6 +11,7 @@ import uuid
 from contextlib import contextmanager
 
 import secretbox
+import entity_merge
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DB_PATH = os.path.join(BASE, "data", "app.db")
@@ -326,7 +327,7 @@ def rebuild_video(vid, platform, workdir=None):
             "asr_backend_override=NULL, skip_download=0, backend=NULL, force=0, "
             "stage_timings='{}', ocr_status='pending', ocr_error=NULL, "
             "result_epoch=COALESCE(result_epoch,0)+1, result_complete=0, "
-            "updated_at=? WHERE id=? AND status NOT IN (?,?,?,?)",
+            "started_at=NULL, finished_at=NULL, updated_at=? WHERE id=? AND status NOT IN (?,?,?,?)",
             (platform, ts, vid, *BUSY_STATUSES),
         )
         if cur.rowcount == 0:
@@ -501,20 +502,23 @@ def backup_results(vid):
     return has
 
 
-def commit_staging(vid):
-    """重跑成功：丢弃本轮备份。
+def commit_staging(vid, epoch=None):
+    """重跑成功：只丢弃本轮备份。
 
-    只丢弃当前轮次的备份：提交与“下一次重处理”交错时，新一轮刚写的备份
-    不能被上一轮的成功提交删掉。旧库备份没有 epoch，按旧语义直接丢弃。
+    调用方应传入本轮开始时的 result_epoch。若省略（兼容旧调用），
+    才退回“读取当前 epoch”的旧语义。只按归属删除，绝不删掉下一次
+    重处理刚写入的新备份。
     """
     with conn() as c:
-        v = c.execute("SELECT COALESCE(result_epoch,0) epoch FROM videos WHERE id=?",
-                      (vid,)).fetchone()
-        if not v:
-            c.execute("DELETE FROM result_backups WHERE video_id=?", (vid,))
-            return
+        if epoch is None:
+            v = c.execute("SELECT COALESCE(result_epoch,0) epoch FROM videos WHERE id=?",
+                          (vid,)).fetchone()
+            if not v:
+                c.execute("DELETE FROM result_backups WHERE video_id=?", (vid,))
+                return
+            epoch = int(v["epoch"])
         c.execute("DELETE FROM result_backups WHERE video_id=? AND (epoch IS NULL OR epoch=?)",
-                  (vid, int(v["epoch"])))
+                  (vid, int(epoch)))
 
 
 def has_staging(vid):
@@ -726,6 +730,7 @@ def save_entities(vid, ents):
 
 def get_timeline(vid):
     llm_ents = []
+    raw_tools = []
     with conn() as c:
         segs = [dict(r) for r in c.execute("SELECT idx,start,end,text,speaker FROM segments WHERE video_id=? ORDER BY idx", (vid,))]
         ocrs = [dict(r) for r in c.execute("SELECT start,end,text,score FROM ocr_blocks WHERE video_id=? ORDER BY start", (vid,))]
@@ -734,7 +739,7 @@ def get_timeline(vid):
         ents = [dict(r) for r in c.execute("SELECT type,value,start,meta FROM entities WHERE video_id=? ORDER BY start", (vid,))]
         # 中间「实体」面板与右侧「关键实体」共用 summaries.entities 的 LLM 固定类别实体。
         # 必须在连接关闭前读取，不能依赖 sqlite3.Connection 上下文本不关闭连接的旧行为。
-        row = c.execute("SELECT entities FROM summaries WHERE video_id=?", (vid,)).fetchone()
+        row = c.execute("SELECT entities, tools FROM summaries WHERE video_id=?", (vid,)).fetchone()
         if row and row["entities"]:
             try:
                 parsed = json.loads(row["entities"])
@@ -742,11 +747,33 @@ def get_timeline(vid):
                     llm_ents = [x for x in parsed if isinstance(x, dict)]
             except (TypeError, ValueError):
                 pass
+        if row and row["tools"]:
+            try:
+                parsed_tools = json.loads(row["tools"])
+                if isinstance(parsed_tools, list):
+                    raw_tools = [x for x in parsed_tools if isinstance(x, str)]
+            except (TypeError, ValueError):
+                pass
     for e in ents:
         try:
             e["meta"] = json.loads(e["meta"] or "{}")
         except Exception:
             e["meta"] = {}
+
+    def lookup(name):
+        """旧 tools-only 名字首次出现的时间点与原文短句。"""
+        key = entity_merge.canonical_name(name)
+        if not key:
+            return {}
+        for items in (segs, ocrs, visual):
+            for item in items:
+                text = str(item.get("text") or "")
+                if text and key in entity_merge.canonical_name(text):
+                    return {"t": item.get("start") or 0, "evidence": text[:80]}
+        return {}
+
+    llm_ents = entity_merge.merge_entities(
+        llm_ents, raw_tools, lookup=lookup, legacy_tools=True)
     return {"segments": segs, "ocr": ocrs, "visual": visual, "speakers": get_speakers(vid),
             "entities": ents, "llm_entities": llm_ents}
 
@@ -1076,4 +1103,9 @@ def get_summary(vid):
             d[k] = json.loads(d[k]) if d[k] else ([] if k != "raw" else "")
         except Exception:
             d[k] = [] if k != "raw" else ""
+    # 旧数据兼容：把 tools 合并进 entities，读时即可消除重复与「AI Whisper」
+    # 这类旧分类；不写库，下一次 summarize 才会落成新结构。
+    if isinstance(d.get("entities"), list):
+        d["entities"] = entity_merge.merge_entities(
+            d["entities"], d.get("tools") or [], legacy_tools=True)
     return d

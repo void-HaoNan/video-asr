@@ -45,6 +45,19 @@ class SpeakerNameTest(unittest.TestCase):
         self.assertEqual([s["name"] for s in speakers], ["张三", "李四"])
         self.assertTrue(all(s["confirmed"] for s in speakers))
 
+    def test_resolve_names_accepts_in_memory_segments_without_idx(self):
+        """生产 ASR 段只有 start/end/text/speaker；签名必须回落到库内带 idx 的段。"""
+        bare = [{k: v for k, v in segment.items() if k != "idx"}
+                for segment in self.segments]
+        content = json.dumps({"speakers": [
+            {"speaker": "0", "name": "张三", "evidence_idx": 0, "confidence": 95},
+        ]}, ensure_ascii=False)
+        with mock.patch.object(speaker_names, "_call_llm", return_value=(content, "mock", "test")):
+            result = speaker_names.resolve_names(self.vid, bare)
+        self.assertEqual(result["0"]["name"], "张三")
+        self.assertEqual(db.get_speakers(self.vid)[0]["name"], "张三")
+        self.assertTrue(db.get_speakers(self.vid)[0]["confirmed"])
+
     def test_missing_or_low_confidence_evidence_is_not_named(self):
         content = json.dumps({"speakers": [
             {"speaker": "0", "name": "王五", "evidence_idx": 0, "confidence": 99},

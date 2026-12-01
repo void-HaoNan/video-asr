@@ -3,7 +3,7 @@
 
 Windows 下使用 DPAPI（CryptProtectData / CryptUnprotectData），密文与当前
 用户账户绑定，拷走数据库文件也无法直接解密。非 Windows 或 DPAPI 不可用时
-降级为明文存储（功能优先），但会在返回值上不加前缀，便于识别。
+拒绝保存并抛错，绝不退回明文。
 
 存储格式：dpapi:v1:<base64(DPAPI blob)>
 """

@@ -674,6 +674,30 @@ const scenarios = {
     };
   },
 
+  async task_preset_updates_vision_box() {
+    await flush();
+    const preset = document.querySelector('#taskPreset');
+    const choosePreset = key => {
+      preset.value = key;
+      APP.fire(preset, 'change', { target: preset });
+    };
+    const snapshot = () => ({
+      preset: preset.value,
+      visionChecked: document.querySelector('#taskVision').checked,
+      visionHidden: document.querySelector('#visionBox').hidden
+    });
+    const initial = snapshot();
+    choosePreset('full');
+    const full = snapshot();
+    for (const checked of [false, true]) {
+      document.querySelector('#taskVision').checked = checked;
+      APP.fire(document.querySelector('#taskVision'), 'change', { target: document.querySelector('#taskVision') });
+    }
+    choosePreset('interview');
+    const interview = snapshot();
+    return { initial, full, interview };
+  },
+
   async reprocess_options_customized() {
     await flush();
     const dialog = document.querySelector('#reprocessDialog');
@@ -1383,11 +1407,44 @@ const scenarios = {
     };
   },
 
+  async entity_tool_filter_and_no_tool_list() {
+    const entities = [
+      { type: 'tool', name: 'Workbuddy', t: 1, score: 85, context: '演示' },
+      { type: 'tool', name: 'Python', t: 2, score: 72, context: '语言' },
+      { type: 'ai', name: 'Whisper', t: 3, score: 82, context: '转写' },
+      { type: 'term', name: 'Agent', t: 4, score: 70, context: '概念' }
+    ];
+    const data = baseData({ segments: [], llm_entities: entities });
+    APP.set({ current: 'v1', data, tab: 'asr', speakerFilter: null, searchActive: false });
+    APP.fns.render();
+    const pane = document.querySelector('#pane');
+    APP.fns.switchTab(document.querySelector('.tab[data-tab="ent"]'));
+    const allText = pane.textContent;
+    const filterLabels = [...pane.querySelectorAll('[data-ent-filter]')].map(b => b.textContent);
+    pane.querySelector('[data-ent-filter="tool"]').onclick();
+    const toolText = pane.textContent;
+    const toolChips = [...pane.querySelectorAll('.ent-chip')].map(el => el.textContent);
+    APP.set({ summary: {
+      status: 'done', model: 'mock', provider: 'test', overview: '概要',
+      highlights: [], chapters: [], tools: ['Workbuddy', 'Python'], takeaways: [],
+      sources: [], entities, scoring: {}
+    } });
+    APP.fns.renderSummary();
+    const sumText = document.querySelector('#sumBody').textContent;
+    return {
+      allText, toolText, toolChips, filterLabels,
+      sumText, sumHasToolList: sumText.includes('工具清单'),
+      sumChipNames: [...document.querySelectorAll('#sumBody .ent-chip')].map(el => el.textContent)
+    };
+  },
+
   async entity_url_chips() {
     const entities = [
       { type: 'tool', name: '官网工具', t: 5, score: 88, context: '演示',
         url: 'https://example.com/tool' },
       { type: 'term', name: '危险实体', t: 9, score: 70, url: 'javascript:alert(1)' },
+      { type: 'term', name: '相对路径', t: 10, score: 65, url: '/relative/path' },
+      { type: 'term', name: '锚点实体', t: 11, score: 64, url: '#fragment' },
       { type: 'term', name: '无链接实体', t: 12, score: 66 }
     ];
     const data = baseData({
@@ -1402,6 +1459,8 @@ const scenarios = {
     const byName = name => chips.find(c => c.textContent.includes(name));
     const link = byName('官网工具');
     const unsafe = byName('危险实体');
+    const relative = byName('相对路径');
+    const fragment = byName('锚点实体');
     const plain = byName('无链接实体');
     const player = document.querySelector('#player');
     player.src = '/api/videos/v1/stream';
@@ -1414,6 +1473,10 @@ const scenarios = {
     const plainJumped = player.currentTime;
     unsafe.onclick();
     const unsafeJumped = player.currentTime;
+    relative.onclick();
+    const relativeJumped = player.currentTime;
+    fragment.onclick();
+    const fragmentJumped = player.currentTime;
 
     APP.set({ summary: {
       status: 'done', model: 'mock', provider: 'test', overview: '概要',
@@ -1432,10 +1495,18 @@ const scenarios = {
       linkHasDataT: link.hasAttribute('data-t'),
       linkBoundSeek: typeof link.onclick === 'function',
       linkJumped,
+      linkAria: link.getAttribute('aria-label'),
+      linkHasExt: Boolean(link.querySelector('.ent-ext')),
       unsafeTag: unsafe._tag,
       unsafeDataT: unsafe.getAttribute('data-t'),
       unsafeHasHref: unsafe.hasAttribute('href'),
       unsafeJumped,
+      relativeTag: relative._tag,
+      relativeHasHref: relative.hasAttribute('href'),
+      relativeJumped,
+      fragmentTag: fragment._tag,
+      fragmentHasHref: fragment.hasAttribute('href'),
+      fragmentJumped,
       plainTag: plain._tag,
       plainDataT: plain.getAttribute('data-t'),
       plainJumped,
@@ -2026,7 +2097,11 @@ const scenarios = {
       lastIdx: APP.peek().lastIdx,
       rows: [...document.querySelectorAll('#pane .row')].map(row => row.textContent)
     };
-    return { snapshot, stale, newerStatus, newerStage, noSeqSegment,
+    // 握手补发的非状态事件（如 ready）即使 seq 早于快照也必须生效，
+    // 否则断线期间到达的 ready/speakers/deleted 会被整段丢弃。
+    APP.emitStream({ type: 'ready', id: 'v1', seq: 9 });
+    const replayReady = { src: document.querySelector('#player').src };
+    return { snapshot, stale, newerStatus, newerStage, noSeqSegment, replayReady,
              streamCount: APP.streamCount() };
   },
 
@@ -2372,6 +2447,15 @@ class FrontendBehaviorTest(unittest.TestCase):
         self.assertIn("已保存", r["toast"]["text"])
         self.assertIn("ok", r["toast"]["className"])
         self.assertFalse(r["legacyMessage"], "保存提示应走非文档流 toast，不再占用面板高度")
+
+    def test_task_preset_changes_update_vision_settings_visibility(self):
+        r = self.run_scenario("task_preset_updates_vision_box")
+        self.assertTrue(r["initial"]["visionHidden"])
+        self.assertFalse(r["initial"]["visionChecked"])
+        self.assertEqual(r["full"], {
+            "preset": "full", "visionChecked": True, "visionHidden": False})
+        self.assertEqual(r["interview"], {
+            "preset": "interview", "visionChecked": False, "visionHidden": True})
 
     def test_provider_switch_fills_api_base_and_default_model(self):
         r = self.run_scenario("provider_model_flow", {
@@ -2737,6 +2821,21 @@ class FrontendBehaviorTest(unittest.TestCase):
         self.assertIn("尚未生成关键实体", r["emptyText"])
         self.assertTrue(r["speakerHidden"])
 
+    def test_entity_tools_live_in_one_filterable_list_without_tool_list_section(self):
+        r = self.run_scenario("entity_tool_filter_and_no_tool_list")
+        self.assertIn("全部 4", r["filterLabels"][0])
+        self.assertIn("工具 2", r["filterLabels"][1])
+        self.assertIn("Workbuddy", r["allText"])
+        self.assertIn("Whisper", r["allText"])
+        self.assertIn("Workbuddy", r["toolText"])
+        self.assertIn("Python", r["toolText"])
+        self.assertNotIn("Whisper", r["toolText"], "工具筛选不应带出 AI 实体")
+        self.assertEqual(len(r["toolChips"]), 2)
+        self.assertTrue(any("Workbuddy" in text for text in r["toolChips"]))
+        self.assertTrue(any("Python" in text for text in r["toolChips"]))
+        self.assertFalse(r["sumHasToolList"], "右侧总结不应再出现独立的工具清单区块")
+        self.assertEqual(len(r["sumChipNames"]), 4, "工具与实体只应渲染一份")
+
     def test_entity_chip_links_only_valid_urls_and_never_binds_seek(self):
         r = self.run_scenario("entity_url_chips")
         self.assertEqual(r["linkTag"], "a", "合法 url 应渲染为链接")
@@ -2744,6 +2843,8 @@ class FrontendBehaviorTest(unittest.TestCase):
         self.assertEqual(r["linkTarget"], "_blank", "实体链接应在新标签打开")
         self.assertIn("noopener", r["linkRel"])
         self.assertIn("noreferrer", r["linkRel"])
+        self.assertIn("打开官网", r["linkAria"])
+        self.assertTrue(r["linkHasExt"], "链接 chip 必须有 ↗ 可跳转提示")
         self.assertFalse(r["linkHasDataT"], "链接不应携带 data-t，否则点击会同时 seek")
         self.assertFalse(r["linkBoundSeek"], "链接不应绑定跳转时间点的处理器")
         self.assertEqual(r["linkJumped"], 0, "点击实体链接不应改写播放位置")
@@ -2753,6 +2854,12 @@ class FrontendBehaviorTest(unittest.TestCase):
         self.assertFalse(r["unsafeHasHref"])
         self.assertEqual(r["unsafeDataT"], "9", "非法 url 仍保留 data-t 供跳转")
         self.assertEqual(r["unsafeJumped"], 9, "非法 url 的 chip 仍应跳转时间点")
+        self.assertEqual(r["relativeTag"], "span", "相对路径不得渲染为链接")
+        self.assertFalse(r["relativeHasHref"])
+        self.assertEqual(r["relativeJumped"], 10)
+        self.assertEqual(r["fragmentTag"], "span", "# 锚点不得渲染为链接")
+        self.assertFalse(r["fragmentHasHref"])
+        self.assertEqual(r["fragmentJumped"], 11)
         self.assertEqual(r["plainTag"], "span")
         self.assertEqual(r["plainDataT"], "12")
         self.assertEqual(r["plainJumped"], 12)
@@ -3034,6 +3141,8 @@ class FrontendBehaviorTest(unittest.TestCase):
         self.assertEqual(r["newerStage"]["lastSeq"], 12)
         self.assertEqual(r["noSeqSegment"]["lastIdx"], 7, "无 seq 的补发段被误丢")
         self.assertIn("无序号的补发段", "".join(r["noSeqSegment"]["rows"]))
+        self.assertIn("/api/videos/v1/stream", r["replayReady"]["src"],
+                      "握手补发的 ready 事件被快照 seq 误丢")
 
     def test_snapshot_without_seq_keeps_existing_event_flow(self):
         # 后端补齐 seq 前保持兼容：无 seq 快照不能清空/篡改游标，普通事件照常生效

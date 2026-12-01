@@ -6,6 +6,7 @@ models/
 
 # ===== 运行时数据（含密钥密文，禁止入库）=====
 data/*.db
+data/*.db-journal
 data/*.db-shm
 data/*.db-wal
 data/*.db.bak*
@@ -13,6 +14,7 @@ data/*.db.bak*
 # ===== 任务产物与临时文件（可重建，保留空目录占位）=====
 work/*
 tmp/*
+out/
 output/
 logs/
 !work/.gitkeep

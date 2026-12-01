@@ -409,11 +409,19 @@ mark{background:var(--accent-weak);color:var(--accent-ink);border-radius:3px;pad
 .sum-chapter b{font-size:var(--fs-small);font-weight:600}
 .sum-chapter p{margin:2px 0 0;font-size:var(--fs-aux);color:var(--text-2);line-height:1.6}
 .ent-chip{display:inline-flex;align-items:center;gap:var(--s1);padding:3px 9px;margin:0 var(--s1) var(--s2) 0;
-  border-radius:999px;font-size:var(--fs-aux);cursor:pointer;border:1px solid transparent;transition:transform .1s}
+  border-radius:999px;font-size:var(--fs-aux);cursor:pointer;border:1px solid transparent;transition:transform .1s;
+  max-width:100%;min-width:0;overflow-wrap:anywhere;font-family:inherit}
 .ent-chip:hover{transform:translateY(-1px)}
-/* 实体链接沿用 chip 的分类配色与胶囊外观，只去掉下划线 */
+/* 实体链接沿用 chip 的分类配色与胶囊外观；↗ 提示可跳转，悬停才加下划线 */
 a.ent-chip{text-decoration:none}
+a.ent-chip:hover{text-decoration:underline}
 .ent-chip .k{font-weight:600;opacity:.7}
+.ent-chip .ent-ext,.ent-chip .ent-seek{font-size:10px;line-height:1;opacity:.65;flex:none}
+.ent-legend{font-size:var(--fs-aux);color:var(--text-3);margin:var(--s1) 0 var(--s2);line-height:1.5}
+.ent-filters{display:flex;flex-wrap:wrap;gap:var(--s1);margin:var(--s2) 0 var(--s1)}
+.ent-filter{border:1px solid var(--line);background:var(--surface);color:var(--text-2);
+  border-radius:999px;padding:2px 10px;font-size:var(--fs-aux);cursor:pointer;font-family:inherit}
+.ent-filter[aria-pressed="true"]{border-color:var(--accent);color:var(--accent-ink);background:var(--accent-weak)}
 .ent-person{background:#eef0ff;color:#4338ca}[data-theme=dark] .ent-person{background:#232a4a;color:#a5b4fc}
 .ent-company{background:#e8f5ee;color:#146c43}[data-theme=dark] .ent-company{background:#16301f;color:#4ade80}
 .ent-ai{background:#f3eafe;color:#6d28d9}[data-theme=dark] .ent-ai{background:#2a2145;color:#c4b5fd}

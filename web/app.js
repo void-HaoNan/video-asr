@@ -1,4 +1,5 @@
 const $ = s => document.querySelector(s);
+const isImeEnter = e => e.isComposing || e.keyCode === 229;
 // 轻量提示条：短暂显示一条消息，不打断操作（P1 磁盘清理失败 / P5 重复提交复用）
 let toastTimer = null;
 function toast(msg, kind){
@@ -30,10 +31,11 @@ const SEARCH_PLACEHOLDER = {
 const viewState = {
   asr:{query:"",active:false,items:[],seq:0,scrollTop:0,error:""},
   ocr:{query:"",active:false,items:[],seq:0,scrollTop:0,error:""},
-  ent:{query:"",active:false,items:[],seq:0,scrollTop:0,error:""}
+  ent:{query:"",active:false,items:[],seq:0,scrollTop:0,error:"",filter:"all"}
 };
 let lastActiveIdx = null, followEnabled = true, followSuppressedUntil = 0, followScroll = false;
 let listSeq = 0;
+let settingsLoaded = false;                  // 设置读取成功前禁止保存，避免默认值覆盖真实配置
 let summaryTimer = null, summaryWatch = 0;   // 自动总结兜底轮询（SSE 断线时仍能自动呈现）
 let searchTimer = null;                      // 当前视图搜索防抖
 // 总结阶段只由真实事件驱动：running 显示实时耗时，done 才显示总耗时，失败/跳过不冒充成功
@@ -99,8 +101,8 @@ tickElapsed();
 // 步骤7：补引号转义——esc 也被用在双引号属性里（title/href/aria-label），
 // 不转义引号会导致属性注入。补上 " 和 ' 的实体编码。
 const esc = s => (s||"").replace(/[<>&"']/g,c=>({'<':'&lt;','>':'&gt;','&':'&amp;','"':'&quot;',"'":'&#39;'}[c]));
-// URL 白名单：只允许 http/https（及相对路径），拦截 javascript:/data:/vbscript: 等伪协议
-const safeUrl = u => { const s=String(u||'').trim(); return /^(https?:\/\/|\/|#)/i.test(s)?s:''; };
+// URL 白名单：只允许完整的 http/https；相对路径、协议相对 //host、#锚点与伪协议一律拒绝。
+const safeUrl = u => { const s=String(u||'').trim(); return /^https?:\/\/[^\s]+$/i.test(s)?s:''; };
 // 任务行「原链接」：只认 http/https，本地文件（D:\... 或 /path）不显示跳转
 const externalUrl = u => /^https?:\/\//i.test(String(u||'').trim()) ? String(u).trim() : '';
 // 步骤：统一实体分类体系——全站只认以下固定类别（与 LLM schema 对齐），一处定义处处使用
@@ -109,16 +111,21 @@ const ENTITY_LABELS = {person:"人物",company:"公司",ai:"AI",tool:"工具",te
                        game:"游戏",music:"音乐",media:"影视书籍",resource:"资料课程",
                        link:"链接",method:"方法"};  // link/method 仅旧规则数据兼容
 const label = t => ENTITY_LABELS[t] || t;
-// 公共实体 chip 渲染：中间面板与右侧「关键实体」共用，保证分类/字段/样式完全一致
-// url 经 safeUrl 白名单校验后渲染为外链；链接不写 data-t，避免点击既跳转又 seek。
+// 公共实体 chip 渲染：中间面板与右侧「关键实体」共用，保证分类/字段/样式完全一致。
+// 链接只认完整 http/https，并带 ↗ 与动作说明；非链接 chip 是可键盘触发的 seek 按钮。
 function entityChip(e, cls){
   const type=ENTITY_TYPES.includes(e.type)?e.type:'term';
-  const title=esc(e.context||'')+(e.evidence?'｜原文：'+esc(e.evidence):'');
-  const body=`<span class="k">${label(type)}</span>${esc(e.name||e.value||'')}`+
-             `<span class="escore">${e.score||''}</span>`;
+  const name=String(e.name||e.value||'');
   const href=safeUrl(e.url);
-  if(href) return `<a class="ent-chip ent-${type} ${cls||''}" href="${esc(href)}" target="_blank" rel="noopener noreferrer" title="${title}">${body}</a>`;
-  return `<span class="ent-chip ent-${type} ${cls||''}" data-t="${e.t||0}" title="${title}">${body}</span>`;
+  const action=href?'打开官网（新标签页）':`跳到 ${fmt(e.t||0)}`;
+  const title=esc(e.context||'')+(e.evidence?'｜原文：'+esc(e.evidence):'')+`｜${action}`;
+  const body=`<span class="k">${label(type)}</span>${esc(name)}`+
+             `<span class="escore">${e.score||''}</span>`+
+             (href?'<span class="ent-ext" aria-hidden="true">↗</span>'
+                  :'<span class="ent-seek" aria-hidden="true">▶</span>');
+  const aria=`${esc(label(type)+' '+name)}，${esc(action)}`;
+  if(href) return `<a class="ent-chip ent-${type} ${cls||''}" href="${esc(href)}" target="_blank" rel="noopener noreferrer" title="${title}" aria-label="${aria}">${body}</a>`;
+  return `<span class="ent-chip ent-${type} ${cls||''}" data-t="${e.t||0}" role="button" tabindex="0" title="${title}" aria-label="${aria}">${body}</span>`;
 }
 // FastAPI 错误体是 {"detail": "..."}：解析出 detail 文案，别把原始 JSON 糊到界面
 const api = async (p,o) => {
@@ -400,6 +407,7 @@ $("#setModelAdd").onclick=()=>{
   toast("已添加模型："+id,"ok");
 };
 $("#setModelManual").addEventListener("keydown",e=>{
+  if(isImeEnter(e))return;
   if(e.key==="Enter"){ e.preventDefault(); $("#setModelAdd").click(); }
 });
 function asrDraft(){
@@ -450,6 +458,7 @@ function presetForOptions(value){
   return "custom";
 }
 function updateTaskOptionSummary(){
+  updateVisionBox();
   const value=taskOptionsFromInputs();
   $("#taskDiarization").disabled=!value.asr_enabled;
   const enabled=[value.asr_enabled&&"字幕转写",value.ocr_enabled&&"画面文字转写",
@@ -470,6 +479,9 @@ function applyGlobalTaskOptions(s){
   updateTaskOptionSummary();
 }
 async function loadSettings(){
+  const saveBtn=$("#setSave");
+  settingsLoaded=false;
+  if(saveBtn) saveBtn.disabled=true;
   try{
     const [s]=await Promise.all([api("/api/settings"),providersReady]);
     renderProviderOptions(s.provider||"deepseek");
@@ -486,7 +498,13 @@ async function loadSettings(){
     $("#setAsrBackend").value=s.asr_backend||"local";
     $("#asrKeyHint").dataset.tip = s.asr_doubao_key ? ("当前密钥："+s.asr_doubao_key) : "未配置豆包密钥，云端字幕转写不可用";
     updateAsrCloudBox();
-  }catch(e){}
+    settingsLoaded=true;
+    if(saveBtn) saveBtn.disabled=false;
+  }catch(e){
+    settingsLoaded=false;
+    if(saveBtn) saveBtn.disabled=true;
+    toast("读取设置失败，请刷新页面后重试："+(e.message||"未知错误"),"warn");
+  }
 }
 // 选中本地引擎时隐藏豆包配置，避免误操作云端参数
 function updateAsrCloudBox(){
@@ -500,6 +518,7 @@ function updateVisionBox(){
 }
 $("#taskVision").addEventListener("change",updateVisionBox);
 $("#setSave").onclick=async()=>{
+  if(!settingsLoaded){ toast("设置尚未读取成功，请刷新页面后重试","warn"); return; }
   const options=taskOptionsFromInputs();
   if(!options.asr_enabled&&!options.ocr_enabled&&!options.vision_enabled){
     toast("保存失败：字幕转写、画面文字转写和画面语义转写不能同时关闭","warn");
@@ -750,7 +769,12 @@ function syncTaskFilters(items){
   const platforms=[...new Set(items.map(v=>v.platform).filter(Boolean))].sort();
   if(taskPlatform!=="all"&&!platforms.includes(taskPlatform))taskPlatform="all";
   const options=["all",...platforms];
-  select.innerHTML=options.map(p=>`<option value="${esc(p)}">${p==="all"?"全部平台":esc(platformLabel(p))}</option>`).join("");
+  const nextKey=options.join("\u0000");
+  const currentKey=[...select.querySelectorAll("option")].map(option=>option.value).join("\u0000");
+  // 轮询期间选项没变就不重建 innerHTML，避免打断正在展开的下拉与丢焦点。
+  if(currentKey!==nextKey){
+    select.innerHTML=options.map(p=>`<option value="${esc(p)}">${p==="all"?"全部平台":esc(platformLabel(p))}</option>`).join("");
+  }
   select.value=taskPlatform;
 }
 // 选中行只按 current 判定：整体重绘与局部轮询共用同一规则，
@@ -781,6 +805,10 @@ async function loadList(){
     (!taskQuery||(v.title||v.source||"").toLowerCase().includes(taskQuery)));
   const box=$("#list");
   $("#taskCount").textContent=d.items.length===total?`${total} 条`:`${d.items.length}/${total} 条`;
+  // 轮询开关必须在空列表提前返回之前收口，否则筛到空列表后定时器永不停止。
+  const busy=d.items.some(x=>ACTIVE.includes(x.status));
+  if(busy&&!timer) timer=setInterval(loadList,2000);
+  if(!busy&&timer){clearInterval(timer);timer=null;}
   if(!d.items.length){ box.innerHTML='<div class="empty">暂无任务</div>'; return; }
   const existing=[...box.querySelectorAll(".job")];
   const canPatch=existing.length===d.items.length&&d.items.every((v,i)=>{
@@ -863,9 +891,6 @@ async function loadList(){
     $("#bannerHint").textContent=waiting?"继续处理会显著增加耗时与显存占用。":broken?"将重新处理该视频；已生成的内容会先保留，失败时自动恢复。":"";
     $("#continueBtn").textContent=waiting?"继续处理":"重新处理";
   }
-  const busy=d.items.some(x=>ACTIVE.includes(x.status));
-  if(busy&&!timer) timer=setInterval(loadList,2000);
-  if(!busy&&timer){clearInterval(timer);timer=null;}
 }
 
 // step34 P3：视频/封面未就绪时的占位控制
@@ -988,6 +1013,7 @@ function resetViewState(){
     const view=viewState[key];
     view.seq++;                 // 使在途搜索响应失效
     view.query=""; view.active=false; view.items=[]; view.scrollTop=0; view.error="";
+    if(key==="ent") view.filter="all";
   });
   searchActive=false;
   clearTimeout(searchTimer); searchTimer=null;
@@ -1145,24 +1171,48 @@ function renderEntityView(){
   const view=viewState.ent;
   if(view.active) return renderSearchResults();
   const ents=data.llm_entities||[];
+  const tools=ents.filter(e=>e.type==="tool");
+  const filter=view.filter==="tool"?"tool":"all";
   let html="";
   if(summaryPhase==="running") html+='<div class="empty">AI 正在提取关键实体…</div>';
   else if(summaryPhase==="skipped") html+='<div class="empty">自动总结已跳过：已有总结正在生成，完成后会自动更新</div>';
   else if(summaryPhase==="failed")
     html+=`<div class="empty">${errHtml(summaryError||"总结生成失败")}</div>`;
   if(ents.length){
-    let chips='';
-    for(const type of ENTITY_TYPES){
-      const arr=ents.filter(e=>e.type===type); if(!arr.length)continue;
-      chips+=`<div class="ent-group">${label(type)} · ${arr.length}</div>`;
-      chips+=arr.map(e=>entityChip(e,'')).join("");
+    html+='<div class="ent-filters" role="group" aria-label="实体筛选">'
+      +`<button type="button" class="ent-filter" data-ent-filter="all" aria-pressed="${filter==="all"}">全部 ${ents.length}</button>`
+      +`<button type="button" class="ent-filter" data-ent-filter="tool" aria-pressed="${filter==="tool"}">工具 ${tools.length}</button>`
+      +'</div>';
+    html+='<div class="ent-legend" aria-hidden="true">↗ 可打开外部链接 · ▶ 点击跳到对应时间点</div>';
+    if(filter==="tool"){
+      html+=tools.length
+        ? `<div class="ent-group">工具 · ${tools.length}</div>`+tools.map(e=>entityChip(e,'')).join("")
+        : '<div class="empty">本视频没有识别到工具</div>';
+    }else{
+      for(const type of ENTITY_TYPES){
+        const arr=ents.filter(e=>e.type===type); if(!arr.length)continue;
+        html+=`<div class="ent-group">${label(type)} · ${arr.length}</div>`;
+        html+=arr.map(e=>entityChip(e,'')).join("");
+      }
     }
-    html+=chips;
   }else if(summaryPhase!=="running"&&summaryPhase!=="failed"&&summaryPhase!=="skipped"){
     html+='<div class="empty">尚未生成关键实体，请先在右侧生成总结</div>';
   }
   setPaneContent("ent",paneFrame(html),pane=>{
-    pane.querySelectorAll(".ent-chip[data-t]").forEach(el=>el.onclick=()=>seek(+el.dataset.t));
+    pane.querySelectorAll(".ent-chip[data-t]").forEach(el=>{
+      el.onclick=()=>seek(+el.dataset.t);
+      el.onkeydown=event=>{
+        if(event.key!=="Enter"&&event.key!==" ")return;
+        event.preventDefault(); seek(+el.dataset.t);
+      };
+    });
+    pane.querySelectorAll("[data-ent-filter]").forEach(button=>{
+      button.onclick=()=>{
+        viewState.ent.filter=button.dataset.entFilter==="tool"?"tool":"all";
+        viewState.ent.scrollTop=0;
+        renderEntityView();
+      };
+    });
   });
 }
 function renderSearchResults(){
@@ -1205,14 +1255,15 @@ function renderPane(){
 }
 
 /* ---- 实时转写流（SSE） ---- */
-// 事件定序：快照携带当前 seq 后，早于它的迟到事件绝不能覆盖新状态；
-// 无 seq 的补发段仍按 idx 去重，照常放行。
+// 事件定序：快照携带当前 seq 后，早于它的「状态类」迟到事件绝不能覆盖新状态；
+// 快照不覆盖 ready/speakers/extras/deleted 等一次性事件，握手补发的旧事件仍需放行。
+const STREAM_STATE_EVENTS = new Set(["status","stage","summary"]);
 function acceptStreamEvent(m){
   if(m.seq===null||m.seq===undefined) return true;
   const seq=Number(m.seq);
   if(!Number.isFinite(seq)) return true;
   if(m.type==="snapshot"){ lastSeq=Math.max(lastSeq,seq); return true; }
-  if(seq<=lastSeq) return false;
+  if(seq<=lastSeq) return !STREAM_STATE_EVENTS.has(m.type);
   lastSeq=seq;
   return true;
 }
@@ -1559,6 +1610,7 @@ function renderSummary(){
     `<div class="sum-chapter" data-t="${c.t||0}"><b><span class="t" style="color:var(--accent-ink)">${fmt(c.t||0)}</span> ${esc(c.title||'')}</b>${scoreHtml(c.score||0)}<p>${esc(c.summary||'')}</p></div>`).join("")}</div>`;
   if(s.entities?.length){
     html+='<div class="sum-sec"><h4>关键实体</h4>';
+    html+='<div class="ent-legend" aria-hidden="true">↗ 可打开外部链接 · ▶ 点击跳到对应时间点</div>';
     for(const type of ENTITY_TYPES){
       const arr=s.entities.filter(e=>e.type===type); if(!arr.length)continue;
       html+=`<div style="font-size:var(--fs-aux);color:var(--text-3);margin:var(--s2) 0 var(--s1)">${label(type)} · ${arr.length}</div>`;
@@ -1566,19 +1618,26 @@ function renderSummary(){
     }
     html+='</div>';
   }
-  if(s.tools?.length) html+=`<div class="sum-sec"><h4>工具清单</h4>${s.tools.map(t=>
-    `<span class="ent-chip ent-tool">${esc(typeof t==='string'?t:t.name||'')}</span>`).join("")}</div>`;
   if(s.takeaways?.length) html+=`<div class="sum-sec"><h4>结论与行动项</h4>${s.takeaways.map(t=>
     `<div class="takeaway">${esc(t)}</div>`).join("")}</div>`;
-  if(s.sources?.length) html+=`<div class="sum-sec"><h4>联网参考来源</h4>${s.sources.map(src=>
-    `<a class="src-link" href="${esc(safeUrl(src.url))}" target="_blank" rel="noopener">↗ ${esc(src.title||src.url)}</a>`).join("")}</div>`;
+  const sourceLinks=(s.sources||[]).filter(src=>safeUrl(src.url));
+  if(sourceLinks.length) html+=`<div class="sum-sec"><h4>联网参考来源</h4>${sourceLinks.map(src=>
+    `<a class="src-link" href="${esc(safeUrl(src.url))}" target="_blank" rel="noopener noreferrer">↗ ${esc(src.title||src.url)}</a>`).join("")}</div>`;
   const sc=s.scoring||{};
   html+=`<div class="sum-note">重要度 0–100（实体≥${sc.min_entity||50}、要点≥${sc.min_highlight||45}）：≥85 核心 · 70–84 重点 · 50–69 提及；未通过原文验证的结果已隐藏。</div>`;
   if(Number.isFinite(sc.total_ms)) html+=`<div class="sum-note">总结耗时 ${(sc.total_ms/1000).toFixed(1)}s · 检索 ${(sc.search_ms/1000).toFixed(1)}s · 分段 ${(sc.map_ms/1000).toFixed(1)}s · 汇总 ${(sc.reduce_ms/1000).toFixed(1)}s</div>`;
   if(sc.layered) html+=`<div class="sum-note">已对全部 ${sc.segments_total||0} 段做分层总结（覆盖开头/中间/结尾）${sc.degraded?'；部分分段分析失败，已自动降级为均匀采样':'；耗时与调用次数高于短视频'}。</div>`;
   html+='</div>';
   $("#sumBody").innerHTML=html;
-  $("#sumBody").querySelectorAll("[data-t]").forEach(el=>el.onclick=()=>seek(+el.dataset.t));
+  $("#sumBody").querySelectorAll("[data-t]").forEach(el=>{
+    el.onclick=()=>seek(+el.dataset.t);
+    if(el.classList.contains("ent-chip")){
+      el.onkeydown=event=>{
+        if(event.key!=="Enter"&&event.key!==" ")return;
+        event.preventDefault(); seek(+el.dataset.t);
+      };
+    }
+  });
   setSummaryButtonLabel();
 }
 const refreshBtn=$("#sumRefresh"), refreshHTML=refreshBtn.innerHTML;
@@ -1699,6 +1758,7 @@ $("#search").addEventListener("input",()=>{
   searchTimer=setTimeout(doSearch,300);   // 防抖
 });
 $("#search").addEventListener("keydown",e=>{
+  if(isImeEnter(e))return;
   if(e.key!=="Enter")return;
   e.preventDefault();
   clearTimeout(searchTimer);
@@ -1730,7 +1790,7 @@ $("#go").onclick=async()=>{
   catch(e){ toast("创建失败："+e.message,'warn'); }
   finally{ $("#go").disabled=false; }
 };
-$("#url").addEventListener("keydown",e=>{if(e.key==="Enter")$("#go").click();});
+$("#url").addEventListener("keydown",e=>{if(isImeEnter(e))return;if(e.key==="Enter")$("#go").click();});
 /* 分享文案粘贴即解析：自动改成规范链接，标题/标签写入输入框提示，导入无需二次编辑 */
 let previewSeq=0;
 async function previewLink(){
@@ -1793,6 +1853,7 @@ $("#taskSearch").addEventListener("input",()=>{
   taskFilterTimer=setTimeout(()=>{taskQuery=$("#taskSearch").value.trim().toLowerCase();loadList();},200);
 });
 $("#taskSearch").addEventListener("keydown",e=>{
+  if(isImeEnter(e))return;
   if(e.key!=="Enter")return;
   e.preventDefault();
   clearTimeout(taskFilterTimer);

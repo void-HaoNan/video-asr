@@ -18,6 +18,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 import db
+import entity_merge
 import websearch
 
 # 步骤7：总结并发锁——同一视频同时只允许一次总结（手动+自动共用），防重复扣费
@@ -41,8 +42,9 @@ MIN_HIGHLIGHT_SCORE = 45
 ENTITY_TYPES = ("person", "company", "ai", "tool", "term",
                 "game", "music", "media", "resource")
 
-# 总结输入指纹的 schema 版本前缀：实体类别扩展为固定九类后递增，旧缓存因指纹变化自动重生成。
-SUMMARY_SCHEMA_VERSION = "entity-types-v2"
+# 总结输入指纹的 schema 版本前缀：实体与工具合并为单一通道后递增，
+# 旧缓存因指纹变化在下一次 summarize 时重生成。
+SUMMARY_SCHEMA_VERSION = "entity-unified-v3"
 
 # 实体链接只保留明确可渲染的 http(s) 地址；超长或伪协议一律存空字符串。
 ENTITY_URL_MAX_LEN = 500
@@ -63,10 +65,9 @@ CHUNK_SYSTEM_PROMPT = """你是视频内容分析助手。你会收到一段视�
   "highlights": [{"text":"要点（原话或准确转述）","t":秒数,"score":0-100}],
   "chapters": [{"title":"小标题","summary":"本段在讲什么","t":秒数,"score":0-100}],
   "entities": [{"type":"person|company|ai|tool|term|game|music|media|resource","name":"专名","context":"如何被介绍","evidence":"原文短句","t":秒数,"score":0-100,"url":""}],
-  "tools": ["本段提到的工具名"],
   "digest": "本段150字以内的摘要"
 }
-要求：只依据本段字幕转写与画面内容，不要编造；evidence 必须是本段原文短句；type 只能取固定九类之一——person（人物）、company（公司/组织）、ai（AI 模型/产品/算法/框架）、tool（软件/开发或云服务工具/平台）、term（术语/概念/方法）、game（游戏）、music（音乐）、media（影视书籍）、resource（资料课程）；不得自造类型，无法归类时用 term；url 仅在该名称对应明确官网、项目主页或资料页时填写完整的 http/https 链接，否则为空字符串；每段最多 6 条要点、6 个实体、3 个章节；分数 0-100。只输出 json，不要解释。"""
+要求：只依据本段字幕转写与画面内容，不要编造；evidence 必须是本段原文短句；type 只能取固定九类之一——person（人物）、company（公司/组织）、ai（模型/算法/AI 能力本身）、tool（可安装/运行/调用的软件、开源项目、框架、SDK、语言运行时、平台）、term（被定义或反复讨论的术语/概念/方法）、game（游戏）、music（音乐）、media（影视书籍）、resource（资料课程）；不得自造类型，无法归类时用 term。工具不再单独输出 tools：视频里实际演示或重点介绍的工具，作为 type=tool 的实体输出。同一个名字只输出一次；如果它既是模型又是项目，按视频里实际介绍的对象选一个类型，不要重复。url 仅在该名称对应明确官网、项目主页或资料页时填写完整的 http/https 链接，否则为空字符串；每段最多 6 条要点、6 个实体、3 个章节；分数 0-100。只输出 json，不要解释。"""
 
 
 class SummarizeError(Exception):
@@ -103,13 +104,24 @@ SYSTEM_PROMPT = """你是一位严谨的视频内容分析师。你会收到视�
    - 每个实体必须给出 evidence：从字幕转写或画面文字里原样摘取的短句（不要改写、不要杜撰），并给出首次出现秒数 t。
    - 每个实体可带 url：仅当该名称对应明确的官网、项目主页或权威资料页时填写完整 http/https 链接；分层候选里已给出 url 的可原样沿用。不确定、只有搜索结果或需要猜测域名时一律留空字符串，不得编造网址，也不得输出 javascript:、data: 等非 http(s) 链接。
    - 若视频没有重点介绍某类，该类就返回空数组 []。例如没有介绍人物，person 必须是 []；没有提到公司，company 必须是 []。宁缺毋滥。
-   - 固定九类：person（人物）、company（公司/组织）、ai（AI 模型/产品/算法/框架）、tool（软件/开发或云服务工具/平台）、term（术语/概念/方法）、game（游戏）、music（音乐）、media（影视书籍/番剧/节目）、resource（资料课程/教程/文档）。type 只能取这九类之一，不得自造类型；无法归类的用 term。每类去重，总数不超过 12。
-3. 每个实体、要点、章节都要给 score（整数 0-100）：90-100=核心且反复讲解；70-89=重点介绍；50-69=有提及；低于 50 不要输出。用分数突出重要信息、忽略次要信息。
+   - 固定九类，按「视频里实际指称的对象」判定，不按技术属性猜：
+     person（人物）、company（公司/组织）、game（游戏）、music（音乐）、media（影视书籍/番剧/节目）、resource（资料课程/教程/文档）；
+     ai 只给模型、算法或 AI 能力本身（如 GPT-4、Claude、Whisper 模型能力、Transformer、RAG）；
+     tool 给可安装/可运行/可调用的软件、开源项目、框架、SDK、语言运行时、平台、云服务（如 Python、VS Code、Whisper 仓库、FunASR、WorkBuddy、剪映、OBS）；
+     term 只给视频里被定义、解释或反复讨论的术语/概念/方法/指标；「模型、函数、程序、工具、平台、数据」这类泛化名词单独出现时不要作为实体。
+   - 同一个名字只输出一次；如果它既是模型又是项目，按视频里实际介绍的对象选一个类型，不要同时写进两个类型，也不要另外输出 tools。工具是 type=tool 的实体，由实体列表统一承载。
+   - 每类去重，总数不超过 12；其中 term 最多 4 条。
+3. 每个实体、要点、章节都要给 score（整数 0-100）：90-100=核心且反复讲解；70-89=重点介绍；50-69=有提及；低于 50 不要输出。用分数突出重要信息、忽略次要信息；泛化名词的分数不得高于同视频的具体专名。
 4. highlights 为 3-8 条要点，每条 {text, t, score}，t 为对应秒数。
 5. chapters 为 3-8 个章节，每条 {title, summary, t, score}，按时间顺序。
-6. tools 为数组字符串，只列视频里实际演示或重点介绍的工具名，不要列顺口带过的名字。
-7. takeaways 为 2-5 条可执行的结论或行动项（数组字符串）。
-8. overview 为 150-300 字全文概要。
+6. takeaways 为 2-5 条可执行的结论或行动项（数组字符串）。
+7. overview 为 150-300 字全文概要。
+
+示例（只用于理解边界，不要照抄）：
+- 视频比较 DeepSeek Harness 与 DeepSeek：DeepSeek 作为公司时是 company，作为模型时是 ai；Harness 是可运行的工具/项目，type=tool。
+- 视频用 Whisper、FunASR 做字幕转写：两者都是可安装的开源项目，type=tool；不要再写一条「AI Whisper」，也不要另开工具清单。
+- 视频讲 Agent、RAG 的概念：被解释时 type=term；如果讲的是某个具体 Agent 产品，type=tool 或 ai，按对象本身判定。
+- 视频只顺口说「这个模型很好」：不要因为出现「模型」就输出 term。
 
 只输出严格 json，不要 markdown 代码块，不要任何解释文字。JSON 结构：
 {
@@ -117,7 +129,6 @@ SYSTEM_PROMPT = """你是一位严谨的视频内容分析师。你会收到视�
   "highlights": [{"text":"...","t":0,"score":0}],
   "chapters": [{"title":"...","summary":"...","t":0,"score":0}],
   "entities": [{"type":"person|company|ai|tool|term|game|music|media|resource","name":"...","context":"...","evidence":"...","t":0,"score":0,"url":""}],
-  "tools": ["..."],
   "takeaways": ["..."]
 }"""
 
@@ -413,8 +424,7 @@ def _chunk_has_content(d):
         vals = d.get(key)
         if isinstance(vals, list) and any(isinstance(x, dict) and x for x in vals):
             return True
-    tools = d.get("tools")
-    return isinstance(tools, list) and any(isinstance(x, str) and x.strip() for x in tools)
+    return False
 
 
 def _map_chunks(chunks):
@@ -423,7 +433,7 @@ def _map_chunks(chunks):
     每片可携带字幕转写、画面文字与画面语义；三通道内容都在这里被压缩，
     不再原样堆进 Reduce。合成文本受 REDUCE_CHAR_BUDGET 硬上限约束。
     """
-    merged = {"highlights": [], "chapters": [], "entities": [], "tools": []}
+    merged = {"highlights": [], "chapters": [], "entities": []}
     digests = []
     ok_chunks = 0
     def run_chunk(item):
@@ -457,9 +467,6 @@ def _map_chunks(chunks):
                 vals = d.get(key) or []
                 if isinstance(vals, list):
                     merged[key].extend([x for x in vals if isinstance(x, dict)])
-            tools = d.get("tools") or []
-            if isinstance(tools, list):
-                merged["tools"].extend([str(t) for t in tools if isinstance(t, str)])
             digest = str(d.get("digest") or "").strip()
             if digest:
                 digests.append(f"[{t0}s] {digest[:160]}")
@@ -480,8 +487,6 @@ def _map_chunks(chunks):
     if merged["entities"]:
         parts.append("【各段实体候选（含原文证据）】\n" + "\n".join(
             _entity_candidate_line(e) for e in merged["entities"][:100]))
-    if merged["tools"]:
-        parts.append("【工具候选】" + "、".join(dict.fromkeys(merged["tools"]))[:500])
     return _clip_text("\n\n".join(parts), REDUCE_CHAR_BUDGET), merged, ok_chunks
 
 
@@ -680,7 +685,7 @@ def summarize(vid, save=True):
             timings["map_ms"] = round((time.monotonic() - map_started) * 1000)
             # 降级保护：成功片不足一半时，分层结果不可信，改用三通道合并均匀采样
             # （仍覆盖开头/中间/结尾，优于原 segs[:600] 的纯头部截断）
-            if map_ok < max(1, len(chunks) // 2):
+            if map_ok * 2 < len(chunks):
                 asr_override = _uniform_sample_input(segs, ocrs, visual)
                 degraded = True
     prompt, sources = _build_prompt(vid, asr_override=asr_override, timings=timings)
@@ -714,7 +719,7 @@ def summarize(vid, save=True):
         + [e.get("value", "") for e in tl["entities"]]
     ))
 
-    # 实体：先打分，再做原文证据校验，最后按分数排序并过滤低分
+    # 实体：先打分并做原文证据校验；工具只从 entities 派生，不再单独生成。
     entities = []
     dropped = 0
     for e in arr("entities"):
@@ -739,8 +744,25 @@ def summarize(vid, save=True):
         entities.append({"type": etype, "name": name[:40], "context": context[:60],
                          "evidence": str(e.get("evidence") or "")[:80], "t": t,
                          "score": score, "url": normalize_entity_url(e.get("url"))})
+    # 旧模型仍可能带 tools：只把「实体里没有的名字」补成 type=tool，
+    # 同名项一律按规范化名称合并，工具不再是第二套数据。
+    raw_tools = data.get("tools") or []
+    if isinstance(raw_tools, str):
+        raw_tools = [raw_tools]
+    tool_names = [str(t).strip() for t in raw_tools
+                  if isinstance(t, str) and t.strip() and _in_source(t, "", source_blob)]
+    entities = entity_merge.merge_entities(entities, tool_names, legacy_tools=True)
+    # 泛化名词且没有上下文/原文证据的 term 不占名额；term 最多 4 条。
+    entities = [e for e in entities if not entity_merge.is_weak_term(e)]
     entities.sort(key=lambda x: (-x["score"], x["t"]))
-    entities = entities[:12]
+    kept, term_count = [], 0
+    for entity in entities:
+        if entity["type"] == "term":
+            if term_count >= 4:
+                continue
+            term_count += 1
+        kept.append(entity)
+    entities = kept[:12]
 
     highlights = []
     for h in arr("highlights"):
@@ -768,9 +790,9 @@ def summarize(vid, save=True):
                          "t": t, "score": _score(c.get("score"), 60)})
     chapters.sort(key=lambda x: x["t"])
 
-    raw_tools = data.get("tools") or []
-    tools = [str(t).strip() for t in raw_tools if isinstance(t, str) and t.strip()]
-    tools = [t for t in tools if _in_source(t, "", source_blob)][:10]
+    # tools 只是 entities 中 type=tool 的派生视图，保留给旧客户端；
+    # 前端不再单独渲染工具清单，界面只消费 entities。
+    tools = [e["name"] for e in entities if e.get("type") == "tool"][:10]
 
     result = {
         "overview": str(data.get("overview") or "").strip(),
@@ -781,7 +803,8 @@ def summarize(vid, save=True):
         "takeaways": [str(t) for t in (data.get("takeaways") or []) if t][:8],
         "sources": [{"title": s["title"], "url": s["url"], "snippet": s.get("snippet", "")} for s in sources],
         "scoring": {"min_entity": MIN_ENTITY_SCORE, "min_highlight": MIN_HIGHLIGHT_SCORE,
-                    "dropped": dropped, "rule": "证据校验 + 0-100 重要性评分",
+                    "dropped": dropped,
+                    "rule": "证据校验 + 0-100 重要性评分 + 同名归一 + term 门槛",
                     "layered": bool(layered), "degraded": degraded,
                     "segments_total": len(segs), "chars_total": total_chars,
                     "ocr_total": len(ocrs), "visual_total": len(visual),

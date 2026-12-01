@@ -593,6 +593,23 @@ class Diarizer:
             if os.name == "nt":
                 popen_kw["creationflags"] = _CREATE_NO_WINDOW
             proc = subprocess.Popen(cmd, **popen_kw)
+            stderr_buf = bytearray()
+
+            def _drain_stderr():
+                """持续排空 stderr，避免子进程写满管道后阻塞到超时。"""
+                try:
+                    while True:
+                        chunk = proc.stderr.read(4096) if proc.stderr else b""
+                        if not chunk:
+                            break
+                        stderr_buf.extend(chunk)
+                        if len(stderr_buf) > 64 * 1024:
+                            del stderr_buf[:-16 * 1024]
+                except (OSError, ValueError):
+                    pass
+
+            stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+            stderr_thread.start()
             deadline = time.time() + timeout
             while proc.poll() is None:
                 if should_cancel and should_cancel():
@@ -606,8 +623,9 @@ class Diarizer:
                     proc.kill()
                     raise RuntimeError(f"说话人分离超时（>{timeout}s）")
                 time.sleep(0.3)
+            stderr_thread.join(timeout=5)
             if proc.returncode != 0:
-                err = (proc.stderr.read() or b"").decode("utf-8", "ignore")[-500:] if proc.stderr else ""
+                err = bytes(stderr_buf)[-500:].decode("utf-8", "ignore")
                 raise RuntimeError(f"分离子进程退出码 {proc.returncode}：{err}")
             with open(out_path, encoding="utf-8") as f:
                 return json.load(f)
@@ -849,7 +867,7 @@ def process(vid):
         if not speaker_enabled:
             seg.pop("speaker", None)
         if not db.get(vid):
-            raise _Canceled()
+            raise ASRCancelled("任务已删除")
         if control.is_paused(vid):
             raise _Paused()
         db.append_segment(vid, seg, idx)
@@ -1069,6 +1087,10 @@ def process(vid):
             timings["diarize"] = 0
         if speaker_enabled and segments:
             segments = assign_speakers(segments, diar)
+            # 内存段没有 idx（idx 是落库参数）。补上后再算签名与命名，
+            # 否则 auto 姓名的签名与库内发言段签名永远不一致。
+            for index, segment in enumerate(segments):
+                segment["idx"] = index
             db.update_speakers(vid, segments)
             db.restore_manual_speakers(vid, manual_speakers)
             try:

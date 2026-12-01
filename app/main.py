@@ -26,6 +26,7 @@ for _p in (BASE, os.path.dirname(os.path.abspath(__file__))):
 
 import control
 import db
+import entity_merge
 import events
 import pipeline
 import worker
@@ -191,8 +192,31 @@ class LocalOriginMiddleware:
         await self.app(scope, receive, cors_send)
 
 
+class SecurityHeadersMiddleware:
+    """统一安全响应头：禁止被第三方页面 iframe 套壳，禁止 MIME 嗅探。"""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        async def send_wrapper(message):
+            if message["type"] == "http.response.start":
+                message = dict(message)
+                headers = list(message.get("headers", []))
+                headers.extend([
+                    (b"x-frame-options", b"DENY"),
+                    (b"content-security-policy", b"frame-ancestors 'none'"),
+                    (b"x-content-type-options", b"nosniff"),
+                ])
+                message["headers"] = headers
+            await send(message)
+
+        await self.app(scope, receive, send_wrapper)
+
+
 # 最外层先做 Host 校验，再进入 Origin 防护；GET/SSE 不经过 Origin 检查。
 app.add_middleware(LocalOriginMiddleware)
+app.add_middleware(SecurityHeadersMiddleware)
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=ALLOWED_HOSTS)
 
 
@@ -414,7 +438,10 @@ def parse_link(req: CreateReq):
         if not _is_media_path(raw):
             raise HTTPException(400, "本地导入仅支持明确的视频/音频文件")
         return _meta_for(raw, True)
-    return _meta_for(raw, False)
+    try:
+        return _meta_for(raw, False)
+    except ValueError:
+        raise HTTPException(400, "链接格式无效，请检查后重新粘贴")
 
 
 @app.post("/api/videos")
@@ -873,22 +900,31 @@ def search(q: str, vid: str | None = None, src: str = "all"):
     needle = q.lower()
 
     if src == "ent":
-        # 实体搜索：遍历 summaries.entities（LLM 固定类别），只匹配当前视频（或全部）
+        # 实体搜索：遍历 summaries.entities（LLM 固定类别），旧数据同时合并 tools，
+        # 只匹配当前视频（或全部）。
         items = []
         with db.conn() as c:
             if vid:
                 rows = c.execute(
-                    "SELECT video_id, entities FROM summaries WHERE video_id=? AND entities!=''", (vid,)).fetchall()
+                    "SELECT video_id, entities, tools FROM summaries "
+                    "WHERE video_id=? AND (entities!='' OR tools!='')", (vid,)).fetchall()
             else:
-                rows = c.execute("SELECT video_id, entities FROM summaries WHERE entities!=''").fetchall()
+                rows = c.execute(
+                    "SELECT video_id, entities, tools FROM summaries "
+                    "WHERE entities!='' OR tools!=''").fetchall()
         for r in rows:
             try:
-                ents = json.loads(r["entities"])
+                ents = json.loads(r["entities"]) if r["entities"] else []
             except Exception:
-                continue
+                ents = []
+            try:
+                tools = json.loads(r["tools"]) if r["tools"] else []
+            except Exception:
+                tools = []
+            ents = entity_merge.merge_entities(
+                [e for e in ents if isinstance(e, dict)],
+                [t for t in tools if isinstance(t, str)], legacy_tools=True)
             for e in ents:
-                if not isinstance(e, dict):
-                    continue
                 blob = " ".join(str(e.get(k) or "") for k in ("name", "context", "evidence", "type"))
                 if needle in blob.lower():
                     items.append({"video_id": r["video_id"], "start": float(e.get("t") or 0),

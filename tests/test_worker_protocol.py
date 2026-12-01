@@ -787,6 +787,8 @@ class WorkerProtocolTest(unittest.TestCase):
             def start(self):
                 self.started = True
 
+        old_thread = worker._thread
+        self.addCleanup(setattr, worker, "_thread", old_thread)
         worker._thread = _DeadThread()
         fake_threading = mock.Mock()
         fake_threading.Thread = _FakeThread
