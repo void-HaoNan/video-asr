@@ -37,7 +37,8 @@ SAME_SITE = {"no_restriction": "None", "lax": "Lax", "strict": "Strict", "none":
 def load_cookies():
     if not os.path.isfile(COOKIE_JSON):
         return []
-    data = json.load(open(COOKIE_JSON, encoding="utf-8-sig"))
+    with open(COOKIE_JSON, encoding="utf-8-sig") as file:
+        data = json.load(file)
     items = data.get("cookies", data) if isinstance(data, dict) else data
     out = []
     for c in items:
