@@ -37,6 +37,17 @@
   "num_threads": 2,
   "max_workers": 4
  },
+ "vision": {
+  "enabled": false,
+  "api_base": "",
+  "model": "qwen3.8-omni-flash",
+  "max_frames": 24,
+  "max_batches": 4,
+  "batch_size": 6,
+  "max_retries": 1,
+  "max_tokens": 1200,
+  "timeout_sec": 120
+ },
  "paths": {
   "models": "models"
  },

@@ -3,11 +3,14 @@
 
 只使用临时 SQLite 与临时目录；中间件行为用无依赖 ASGI 调用直测，不启动服务、不联网。
 """
+import io
 import json
 import os
 import sys
 import tempfile
+import threading
 import unittest
+import urllib.error
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -18,6 +21,7 @@ for path in (ROOT, os.path.join(ROOT, "app")):
 import db
 import main
 import secretbox
+from starlette.datastructures import Headers
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 
@@ -45,8 +49,25 @@ def _scope(method="POST", headers=None, path="/api/x"):
     }
 
 
+def _headers(messages, name):
+    """全部同名响应头的值（大小写不敏感），用于断言 Vary 等可重复头。"""
+    values = []
+    for message in messages:
+        if message.get("type") != "http.response.start":
+            continue
+        for key, value in message.get("headers", []):
+            if key.decode("latin-1").lower() == name.lower():
+                values.append(value.decode("latin-1"))
+    return values
+
+
+def _header(messages, name):
+    values = _headers(messages, name)
+    return values[0] if values else None
+
+
 class _MiddlewareRunMixin:
-    async def _run(self, make, method="POST", headers=None, path="/api/x"):
+    async def _collect(self, make, method="POST", headers=None, path="/api/x"):
         app = _CaptureApp()
         mw = make(app)
         scope = _scope(method=method, headers=headers, path=path)
@@ -59,8 +80,13 @@ class _MiddlewareRunMixin:
             return {"type": "http.request", "body": b"", "more_body": False}
 
         await mw(scope, receive, send)
+        return messages, app.called
+
+    async def _run(self, make, method="POST", headers=None, path="/api/x"):
+        messages, called = await self._collect(
+            make, method=method, headers=headers, path=path)
         status = messages[0]["status"] if messages else None
-        return status, app.called
+        return status, called
 
 
 class MiddlewareRegistrationTest(unittest.TestCase):
@@ -157,6 +183,160 @@ class OriginMiddlewareTest(unittest.IsolatedAsyncioTestCase, _MiddlewareRunMixin
         self.assertTrue(called)
 
 
+class ExtensionOriginTest(unittest.IsolatedAsyncioTestCase, _MiddlewareRunMixin):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="video-asr-extension-security-")
+        self.addCleanup(self.temp.cleanup)
+        self.old_path = db.DB_PATH
+        db.DB_PATH = os.path.join(self.temp.name, "app.db")
+        self.addCleanup(setattr, db, "DB_PATH", self.old_path)
+        db.init()
+        self.origin = "chrome-extension://" + "a" * 32
+
+    @staticmethod
+    def _make(app):
+        return main.LocalOriginMiddleware(app)
+
+    async def test_unpaired_extension_write_is_rejected(self):
+        status, called = await self._run(self._make, headers=[
+            (b"origin", self.origin.encode()), (b"sec-fetch-site", b"cross-site")])
+        self.assertEqual(status, 403)
+        self.assertFalse(called)
+
+    async def test_unpaired_write_403_carries_exact_cors_origin(self):
+        """未配对的 403 必须带回精确 Origin，浏览器才能把“插件未配对”读给用户。"""
+        messages, called = await self._collect(self._make, headers=[
+            (b"origin", self.origin.encode()), (b"sec-fetch-site", b"cross-site")])
+
+        self.assertEqual(messages[0]["status"], 403)
+        self.assertFalse(called)
+        self.assertEqual(_header(messages, "access-control-allow-origin"), self.origin)
+        self.assertIn("origin", " ".join(_headers(messages, "vary")).lower())
+        body = json.loads(b"".join(m.get("body", b"") for m in messages
+                                   if m.get("type") == "http.response.body").decode("utf-8"))
+        self.assertEqual(body["detail"], "插件未配对")
+
+    async def test_unpaired_options_403_carries_exact_cors_origin(self):
+        messages, called = await self._collect(
+            self._make, method="OPTIONS", headers=[(b"origin", self.origin.encode())])
+
+        self.assertEqual(messages[0]["status"], 403)
+        self.assertFalse(called)
+        self.assertEqual(_header(messages, "access-control-allow-origin"), self.origin)
+        # 预检需要的放行声明一并带上，否则浏览器只报 CORS 失败、读不到 403 正文
+        self.assertIn("POST", _header(messages, "access-control-allow-methods") or "")
+        self.assertIn("Authorization", _header(messages, "access-control-allow-headers") or "")
+        self.assertIn("origin", " ".join(_headers(messages, "vary")).lower())
+
+    async def test_foreign_origin_403_never_gets_cors_allow_origin(self):
+        """只对插件 Origin 回显；普通跨站来源不得借 403 获得 CORS 放行。"""
+        messages, _ = await self._collect(
+            self._make, headers=[(b"origin", b"https://evil.example.com")])
+
+        self.assertEqual(messages[0]["status"], 403)
+        self.assertIsNone(_header(messages, "access-control-allow-origin"))
+
+    async def test_get_is_not_granted_cors_by_unpaired_origin(self):
+        """GET 不受 Origin 过滤，也不得因为带插件 Origin 就新增 CORS 放行。"""
+        messages, called = await self._collect(
+            self._make, method="GET", headers=[(b"origin", self.origin.encode())])
+
+        self.assertEqual(messages[0]["status"], 200)
+        self.assertTrue(called)
+        self.assertIsNone(_header(messages, "access-control-allow-origin"))
+
+    async def test_paired_success_cors_is_unchanged(self):
+        db.save_settings({"extension_token": "paired-token", "extension_origin": self.origin})
+        messages, called = await self._collect(self._make, headers=[
+            (b"origin", self.origin.encode()), (b"sec-fetch-site", b"cross-site"),
+            (b"authorization", b"Bearer paired-token")])
+
+        self.assertEqual(messages[0]["status"], 200)
+        self.assertTrue(called)
+        self.assertEqual(_header(messages, "access-control-allow-origin"), self.origin)
+        self.assertEqual(_header(messages, "access-control-allow-headers"),
+                         "Authorization, Content-Type")
+
+    async def test_paired_options_is_200_with_cors(self):
+        db.save_settings({"extension_token": "paired-token", "extension_origin": self.origin})
+        messages, called = await self._collect(
+            self._make, method="OPTIONS", headers=[
+                (b"origin", self.origin.encode()),
+                (b"authorization", b"Bearer paired-token")])
+
+        self.assertEqual(messages[0]["status"], 200)
+        self.assertFalse(called)
+        self.assertEqual(_header(messages, "access-control-allow-origin"), self.origin)
+
+    async def test_pair_path_error_response_keeps_cors(self):
+        """配对路径的错误响应（错误码/无效码）同样带 CORS，插件才能读到原因。"""
+        async def rejecting_app(scope, receive, send):
+            await send({"type": "http.response.start", "status": 403, "headers": []})
+            await send({"type": "http.response.body", "body": b"{}"})
+
+        messages = []
+
+        async def send(message):
+            messages.append(message)
+
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        await main.LocalOriginMiddleware(rejecting_app)(
+            _scope(method="POST", path="/api/extension/pair",
+                   headers=[(b"origin", self.origin.encode())]), receive, send)
+
+        self.assertEqual(messages[0]["status"], 403)
+        self.assertEqual(_header(messages, "access-control-allow-origin"), self.origin)
+
+    async def test_paired_origin_requires_correct_bearer_token(self):
+        db.save_settings({"extension_token": "paired-token", "extension_origin": self.origin})
+        headers = [(b"origin", self.origin.encode()), (b"sec-fetch-site", b"cross-site"),
+                   (b"authorization", b"Bearer paired-token")]
+        status, called = await self._run(self._make, headers=headers)
+        self.assertEqual(status, 200)
+        self.assertTrue(called)
+        status, called = await self._run(self._make, headers=[
+            (b"origin", self.origin.encode()), (b"authorization", b"Bearer wrong")])
+        self.assertEqual(status, 403)
+        self.assertFalse(called)
+
+    async def test_pair_route_reaches_token_validation(self):
+        status, called = await self._run(self._make, path="/api/extension/pair", headers=[
+            (b"origin", self.origin.encode()), (b"sec-fetch-site", b"cross-site")])
+        self.assertEqual(status, 200)
+        self.assertTrue(called)
+
+    async def test_non_ascii_bearer_is_rejected_not_crashed(self):
+        db.save_settings({"extension_token": "paired-token", "extension_origin": self.origin})
+        for value in ("Bearer 密钥", "Bearer sk-密钥-123", "Bearer " + "é" * 5):
+            with self.subTest(value=value):
+                status, called = await self._run(self._make, headers=[
+                    (b"origin", self.origin.encode()),
+                    (b"authorization", value.encode("utf-8"))])
+                self.assertEqual(status, 403)
+                self.assertFalse(called)
+
+    async def test_non_ascii_bearer_never_breaks_paired_ascii_token(self):
+        db.save_settings({"extension_token": "paired-token", "extension_origin": self.origin})
+        status, called = await self._run(self._make, headers=[
+            (b"origin", self.origin.encode()),
+            (b"authorization", b"Bearer paired-token")])
+        self.assertEqual(status, 200)
+        self.assertTrue(called)
+
+    def test_pairing_token_is_shown_once_and_origin_is_recorded(self):
+        generated = main.generate_extension_token()
+        token = generated["token"]
+        self.assertNotEqual(db.get_settings()["extension_token"], token)
+        request = mock.Mock(headers={"origin": self.origin})
+        result = main.pair_extension(main.ExtensionPairReq(token=token), request)
+        self.assertTrue(result["ok"])
+        self.assertEqual(db.get_setting("extension_origin"), self.origin)
+        with self.assertRaises(main.HTTPException):
+            main.pair_extension(main.ExtensionPairReq(token="wrong"), request)
+
+
 class _SecurityDbTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="video-asr-sec-")
@@ -178,6 +358,127 @@ class _SecurityDbTest(unittest.TestCase):
     def _stored(self, key):
         with db.conn() as c:
             return c.execute("SELECT 1 FROM settings WHERE key=?", (key,)).fetchone()
+
+
+class ExtensionPairingTest(_SecurityDbTest):
+    """配对码真正一次性：新码作废旧配对，配对成功即清码并保留 Bearer token 与 Origin。"""
+    origin = "chrome-extension://" + "b" * 32
+    other = "chrome-extension://" + "c" * 32
+
+    def _request(self, origin=None):
+        return mock.Mock(headers={"origin": self.origin if origin is None else origin})
+
+    def _pair(self, code, origin=None):
+        return main.pair_extension(main.ExtensionPairReq(token=code), self._request(origin))
+
+    def _paired(self, origin, token):
+        return main._paired_extension(origin, Headers({"authorization": f"Bearer {token}"}))
+
+    def test_pair_code_is_single_use(self):
+        code = main.generate_extension_token()["token"]
+        self.assertTrue(self._pair(code)["ok"])
+        self.assertEqual(db.get_setting("extension_origin"), self.origin)
+        self.assertEqual(db.get_setting("extension_pair_code"), "")
+        self.assertEqual(db.get_setting("extension_token"), code)   # Bearer token 保留
+        self.assertTrue(self._paired(self.origin, code))
+
+        with self.assertRaises(main.HTTPException) as caught:
+            self._pair(code, self.other)
+        self.assertEqual(caught.exception.status_code, 403)
+        self.assertEqual(db.get_setting("extension_origin"), self.origin)
+
+    def test_regenerating_before_use_invalidates_unused_code(self):
+        first = main.generate_extension_token()["token"]
+        second = main.generate_extension_token()["token"]
+        self.assertNotEqual(first, second)
+        with self.assertRaises(main.HTTPException) as caught:
+            self._pair(first)
+        self.assertEqual(caught.exception.status_code, 403)
+        self.assertTrue(self._pair(second)["ok"])
+
+    def test_new_code_invalidates_previous_pairing_and_code(self):
+        first = main.generate_extension_token()["token"]
+        self._pair(first)
+        second = main.generate_extension_token()["token"]
+
+        self.assertNotEqual(first, second)
+        self.assertEqual(db.get_setting("extension_origin"), "")
+        self.assertFalse(self._paired(self.origin, first))
+        with self.assertRaises(main.HTTPException) as caught:
+            self._pair(first)
+        self.assertEqual(caught.exception.status_code, 403)
+        self.assertTrue(self._pair(second)["ok"])
+        self.assertTrue(self._paired(self.origin, second))
+
+    def test_wrong_origin_does_not_consume_pair_code(self):
+        code = main.generate_extension_token()["token"]
+        for bad in ("https://evil.example.com", "", "chrome-extension://" + "z" * 32):
+            with self.subTest(origin=bad):
+                with self.assertRaises(main.HTTPException) as caught:
+                    self._pair(code, bad)
+                self.assertEqual(caught.exception.status_code, 403)
+                self.assertEqual(db.get_setting("extension_pair_code"), code)
+        self.assertTrue(self._pair(code)["ok"])
+
+    def test_non_ascii_pair_code_is_403(self):
+        main.generate_extension_token()
+        with self.assertRaises(main.HTTPException) as caught:
+            self._pair("配对码-密钥")
+        self.assertEqual(caught.exception.status_code, 403)
+        self.assertNotEqual(db.get_setting("extension_pair_code"), "")
+
+    def test_pair_without_generated_code_is_403(self):
+        with self.assertRaises(main.HTTPException) as caught:
+            self._pair("anything")
+        self.assertEqual(caught.exception.status_code, 403)
+        self.assertEqual(db.get_setting("extension_origin"), "")
+
+    def test_concurrent_pair_requests_consume_code_once(self):
+        code = main.generate_extension_token()["token"]
+        barrier = threading.Barrier(2)
+        results, errors = [], []
+
+        def run():
+            barrier.wait(10)
+            try:
+                results.append(self._pair(code))
+            except Exception as exc:        # noqa: BLE001 - 测试需要收集 HTTPException
+                errors.append(exc)
+
+        threads = [threading.Thread(target=run) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(20)
+
+        self.assertFalse(any(thread.is_alive() for thread in threads), "配对请求未在 20s 内结束")
+        self.assertEqual(len(results), 1)
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(errors[0].status_code, 403)
+
+    def test_put_settings_rejects_extension_control_keys(self):
+        main.generate_extension_token()
+        code = db.get_setting("extension_pair_code")
+        db.save_settings({"extension_token": "keep-token",
+                          "extension_origin": "chrome-extension://" + "d" * 32})
+
+        for key, value in (("extension_token", "hijack-token"),
+                           ("extension_origin", "chrome-extension://" + "e" * 32),
+                           ("extension_pair_code", "injected-code")):
+            with self.subTest(key=key):
+                with self.assertRaises(main.HTTPException) as caught:
+                    self._put({key: value})
+                self.assertEqual(caught.exception.status_code, 400)
+
+        self.assertEqual(db.get_setting("extension_token"), "keep-token")
+        self.assertEqual(db.get_setting("extension_origin"), "chrome-extension://" + "d" * 32)
+        self.assertEqual(db.get_setting("extension_pair_code"), code)
+
+    def test_settings_read_never_exposes_pair_code(self):
+        code = main.generate_extension_token()["token"]
+        payload = json.dumps(db.get_settings(), ensure_ascii=False)
+        self.assertNotIn("extension_pair_code", payload)
+        self.assertNotIn(code, payload)
 
 
 class SettingsValidationTest(_SecurityDbTest):
@@ -242,6 +543,36 @@ class SettingsValidationTest(_SecurityDbTest):
         self.assertEqual(caught.exception.status_code, 400)
         self.assertIsNone(self._stored("model"))
 
+    def test_task_preset_whitelist_and_expands_to_switches(self):
+        for bad in ("bogus", "", "字幕转写", None):
+            with self.subTest(bad=bad):
+                with self.assertRaises(main.HTTPException) as caught:
+                    self._put({"task_preset": bad})
+                self.assertEqual(caught.exception.status_code, 400)
+                self.assertIsNone(self._stored("task_preset"))
+        result = self._put({"task_preset": "full"})
+        self.assertEqual(result["task_preset"], "full")
+        for key in ("asr_enabled", "ocr_enabled", "vision_enabled", "diarization_enabled"):
+            self.assertTrue(result[key])
+            self.assertTrue(db.get_setting(key))
+
+    def test_switch_save_derives_task_preset(self):
+        self._put({"asr_enabled": False, "ocr_enabled": True,
+                   "vision_enabled": True, "diarization_enabled": False})
+        self.assertEqual(db.get_setting("task_preset"), "ocr_vision")
+        self._put({"asr_enabled": True, "ocr_enabled": True,
+                   "vision_enabled": True, "diarization_enabled": False})
+        self.assertEqual(db.get_setting("task_preset"), "custom")
+
+    def test_custom_preset_keeps_existing_switches(self):
+        before = {key: db.get_setting(key)
+                  for key in ("asr_enabled", "ocr_enabled",
+                              "vision_enabled", "diarization_enabled")}
+        result = self._put({"task_preset": "custom"})
+        self.assertEqual(result["task_preset"], "custom")
+        for key, value in before.items():
+            self.assertEqual(db.get_setting(key), value)
+
     def test_valid_save_round_trips_and_masks_secret(self):
         result = self._put({"provider": "openai", "web_search": False,
                             "api_key": "sk-abcdef123456"})
@@ -257,6 +588,87 @@ class SettingsValidationTest(_SecurityDbTest):
         self.assertEqual(db.get_setting("asr_doubao_key"), "dk-original")
         self._put({"api_key": "__CLEAR__"})
         self.assertFalse(db.has_setting("api_key"))
+
+
+class ProviderApiSecurityTest(_SecurityDbTest):
+    def test_providers_endpoint_has_no_secret_material(self):
+        secret = "sk-provider-must-not-leak"
+        db.save_settings({"api_key": secret})
+        with mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": secret}):
+            payload = json.dumps(main.list_providers(), ensure_ascii=False)
+        self.assertNotIn(secret, payload)
+        for preset in main.list_providers()["providers"]:
+            self.assertNotIn("api_key", preset)
+            self.assertNotIn("api_key_set", preset)
+
+    def test_models_rejects_invalid_base_without_network_or_settings_write(self):
+        db.save_settings({"api_base": "https://saved.example.com/v1",
+                          "api_key": "sk-saved", "model": "saved-model"})
+        with mock.patch.object(main.urllib.request, "urlopen") as urlopen:
+            result = main.list_models(main.SettingsReq(values={
+                "api_base": "http://evil.example.com/v1", "api_key": "sk-draft"}))
+        self.assertFalse(result["ok"])
+        self.assertIn("api_base", result["error"])
+        urlopen.assert_not_called()
+        self.assertEqual(db.get_setting("api_base"), "https://saved.example.com/v1")
+        self.assertEqual(db.get_setting("model"), "saved-model")
+        self.assertEqual(db.get_setting("api_key"), "sk-saved")
+
+    def test_models_error_response_does_not_echo_key(self):
+        error = urllib.error.HTTPError(
+            "https://api.example.com/v1/models", 401, "Unauthorized",
+            {}, io.BytesIO(b'{"error":"sk-echoed-secret"}'))
+        with mock.patch.object(main.urllib.request, "urlopen", side_effect=error):
+            result = main.list_models(main.SettingsReq(values={
+                "api_base": "https://api.example.com/v1",
+                "api_key": "sk-echoed-secret"}))
+        self.assertFalse(result["ok"])
+        self.assertNotIn("sk-echoed-secret", json.dumps(result, ensure_ascii=False))
+
+
+class TaskRowOcrToggleTest(_SecurityDbTest):
+    def _vid(self, **fields):
+        vid = db.create_video("local://ocr-toggle-" + self.id(), "local")
+        if fields:
+            db.update(vid, **fields)
+        return vid
+
+    def test_toggle_without_customization_updates_global_only(self):
+        vid = self._vid()
+        self.assertTrue(db.get_setting("ocr_enabled"))
+        result = main.set_ocr(vid, main.ControlReq(enabled=False))
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["ocr_enabled"])
+        self.assertFalse(db.get_setting("ocr_enabled"))
+        row = db.get(vid)
+        self.assertIsNone(row["ocr_enabled"])
+        self.assertEqual(row["options_customized"], 0)
+        self.assertEqual(db.get_setting("task_preset"), "asr")
+
+    def test_toggle_on_customized_task_is_rejected_without_changing_global(self):
+        vid = self._vid(ocr_enabled=1)
+        db.save_settings({"ocr_enabled": True})
+        self.assertEqual(db.get(vid)["options_customized"], 1)
+        with self.assertRaises(main.HTTPException) as caught:
+            main.set_ocr(vid, main.ControlReq(enabled=False))
+        self.assertEqual(caught.exception.status_code, 409)
+        self.assertIn("重新处理", caught.exception.detail)
+        self.assertTrue(db.get_setting("ocr_enabled"))
+        self.assertEqual(db.get(vid)["ocr_enabled"], 1)
+
+
+class VisionSettingsTest(_SecurityDbTest):
+    def test_vision_settings_validate_and_key_is_masked(self):
+        self.assertIn("vision_api_key", db.SECRET_SETTINGS)
+        self._put({"vision_enabled": True, "vision_model": "qwen3.8-omni-flash",
+                   "vision_api_base": "https://vision.example.com/v1",
+                   "vision_api_key": "vision-secret-key"})
+        result = db.get_settings()
+        self.assertTrue(result["vision_enabled"])
+        self.assertIn("***", result["vision_api_key"])
+        self.assertEqual(db.get_setting("vision_api_key"), "vision-secret-key")
+        with self.assertRaises(main.HTTPException):
+            self._put({"vision_api_base": "http://evil.example.com/v1"})
 
 
 class DbSecretDefenseTest(_SecurityDbTest):

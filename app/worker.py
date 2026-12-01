@@ -14,6 +14,8 @@ _thread = None                  # 当前 worker 线程，start() 用它判断是
 _start_lock = threading.Lock()
 _queued = set()                 # 队列中待处理的 vid（submit 去重）
 _queued_lock = threading.Lock()
+_running = set()                # 已出队、正在执行的 vid；执行中可能被“继续”重新入队
+_running_lock = threading.Lock()
 
 
 def _take():
@@ -44,6 +46,8 @@ def _handle(vid):
     # 不可运行状态：排队期间被暂停/完成/失败，取出后直接跳过
     if v["status"] not in db.RUNNABLE_STATUSES:
         return
+    with _running_lock:
+        _running.add(vid)
     try:
         try:
             pipeline.process(vid)
@@ -52,12 +56,17 @@ def _handle(vid):
             v2 = db.get(vid)
             if v2 and v2["status"] == "paused":
                 raise pipeline._Paused()
-            # 步骤5：重跑成功（done）提交备份；其它终态统一回滚，绝不丢旧结果
-            if db.has_staging(vid):
-                if v2 and v2["status"] == "done":
-                    db.commit_staging(vid)
-                else:
-                    db.rollback_staging(vid)
+            # 步骤5：重跑成功（done）提交备份；其它终态统一回滚，绝不丢旧结果。
+            # done 已经落库，提交/查询备份失败只记录：不回滚新结果，也不把
+            # done 改写成 failed，备份残留保持原样。
+            if v2 and v2["status"] == "done":
+                try:
+                    if db.has_staging(vid):
+                        db.commit_staging(vid)
+                except Exception:
+                    traceback.print_exc()
+            elif db.has_staging(vid):
+                db.rollback_staging(vid)
         except pipeline._Canceled:
             pass                        # 任务被删除，正常退出
         except pipeline._Paused:
@@ -66,6 +75,9 @@ def _handle(vid):
     except Exception as e:
         _fail(vid, e)
     finally:
+        # 执行结束（含异常逃逸）先解除运行标记，队列视图才不会永久少这一项
+        with _running_lock:
+            _running.discard(vid)
         _clear_finished_pause(vid)
 
 
@@ -141,7 +153,8 @@ def pause(vid):
 def resume(vid):
     """继续：清标志；只要回到可运行状态就无条件重新入队（submit 内部去重）。
 
-    让出与 resume 的任何交错都通过队列去重收口，不额外维护运行集合。
+    执行中“继续”会先把 vid 重新入队，worker 在下个检查点让出后接着跑；
+    运行集合只服务于队列视图与计数，不改变这里重新入队的行为。
     """
     ok = control.resume(vid)
     if ok:
@@ -151,5 +164,29 @@ def resume(vid):
     return ok
 
 
+def pending_ids():
+    """等待中的任务快照（FIFO）：只保留还会执行、且不重复的 vid。
+
+    列表接口用同一份快照同时算队列计数和 queue_position，两者必须同源。
+    已删除、暂停/终态的任务不会再执行；正在执行的 vid 可能因“继续”被重新
+    入队，但此刻它不在等待，同样不能计入。
+    """
+    with _q.mutex:
+        raw = list(_q.queue)
+    with _running_lock:
+        running = set(_running)
+    out, seen = [], set()
+    for vid in raw:
+        if vid in seen or vid in running:
+            continue
+        seen.add(vid)
+        row = db.get(vid)
+        if row and row["status"] in db.RUNNABLE_STATUSES:
+            out.append(vid)
+    # 快照之后才被取走的任务可能刚好开始执行：以最新运行集合再收一次口
+    with _running_lock:
+        return [vid for vid in out if vid not in _running]
+
+
 def pending():
-    return _q.qsize()
+    return len(pending_ids())

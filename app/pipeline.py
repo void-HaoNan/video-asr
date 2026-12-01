@@ -1,12 +1,25 @@
 # -*- coding: utf-8 -*-
-"""处理流水线：下载 → 探时长 → 抽音频 → 转写 → 说话人分离 → 画面识别 → 实体抽取"""
+"""处理流水线：下载后按依赖就绪并行执行音频、字幕转写、说话人分离、共享抽帧、
+画面文字转写与画面语义转写。
+
+并行规则：音频提取与共享抽帧可同时跑；字幕转写/说话人分离等音频就绪后启动，
+画面文字转写/画面语义转写等共享帧就绪后启动。本地字幕转写、说话人分离与画面
+文字转写共用任务内 CPU 许可，同一时刻只有一个真正占用 CPU；云端字幕转写是
+网络提交/轮询，画面语义转写是网络请求，二者都不取许可，可与本地计算重叠。
+云端字幕转写失败回退本地时重新取得同一许可，回退后的本地转写仍不与画面文字
+转写重叠。
+"""
 import json
+import inspect
+import math
 import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -21,6 +34,8 @@ import metadata
 import asr_config
 from asr_backends import ASRError, ASRConfigError, ASRCancelled, transcribe
 import ocr_frames
+import vision_understanding
+import speaker_names
 
 
 class _Canceled(Exception):
@@ -31,8 +46,8 @@ class _Paused(BaseException):
     """协作式暂停：让出唯一 worker，不阻塞队列。
 
     继承 BaseException 是有意为之：ASR 段回调出错会被 asr_backends 包装成
-    ASRError（段落没落库即整体转写失败，且不触发云→本地回退），只有
-    BaseException 才能让暂停从回调里逃逸，不被误判为转写失败。
+    ASRError（段落没落库即整体字幕转写失败，且不触发云端→本地回退），只有
+    BaseException 才能让暂停从回调里逃逸，不被误判为字幕转写失败。
     """
 
 
@@ -43,14 +58,178 @@ def _checkpoint(vid):
     if control.is_paused(vid):
         raise _Paused()
 
+
+class _Timings(dict):
+    """阶段计时表：并行模块各自写入时用自身锁串行，JSON 序列化不会撞上并发修改。"""
+
+    def __init__(self):
+        super().__init__()
+        self.lock = threading.Lock()
+
+
+def _set_timing(timings, name, ms):
+    lock = getattr(timings, "lock", None)
+    if lock is None:
+        timings[name] = ms
+        return
+    with lock:
+        timings[name] = ms
+
+
+def _dump_timings(timings):
+    lock = getattr(timings, "lock", None)
+    if lock is None:
+        return json.dumps(timings, ensure_ascii=False)
+    with lock:
+        return json.dumps(timings, ensure_ascii=False)
+
+
 @contextmanager
 def _stage_timer(vid, timings, name):
     started = time.monotonic()
     try:
         yield
     finally:
-        timings[name] = max(0, round((time.monotonic() - started) * 1000))
-        db.update(vid, stage_timings=json.dumps(timings, ensure_ascii=False))
+        _set_timing(timings, name, max(0, round((time.monotonic() - started) * 1000)))
+        db.update(vid, stage_timings=_dump_timings(timings))
+
+
+class _CpuGate:
+    """任务内 CPU 重模块许可：同一时刻只允许一个本地计算模块占用 CPU。
+
+    取许可的是本地字幕转写、说话人分离（独立子进程，但同样吃满 CPU）和
+    画面文字转写：三者并行只会互相抢核，合起来并不比串行快。云端字幕转写的
+    网络提交/轮询与画面语义转写的网络请求都不取许可，可与本地计算重叠；云端
+    字幕转写失败回退本地时，回退段通过 local_context 钩子重新取得同一许可，
+    因此回退后的本地 ASR 仍不会与画面文字转写重叠。
+
+    许可只属于一个任务（process 内新建），不同任务之间互不阻塞。
+    """
+
+    def __init__(self):
+        self._sem = threading.BoundedSemaphore(1)
+
+    def acquire(self, should_stop=None, poll=0.1):
+        """取许可；排队期间轮询 should_stop，命中则放弃并返回 False。
+
+        取到后再确认一次：许可恰好在暂停瞬间释放时，不能把模块放进去执行。
+        """
+        return self.acquire_wait(should_stop, poll)[0]
+
+    def acquire_wait(self, should_stop=None, poll=0.1):
+        """取许可并返回 (是否取到, 真实排队毫秒)。
+
+        只有真正在信号量上排队时才返回等待毫秒；空闲时返回 (True, None)，
+        调用方可据此区分“没排队”和“排了 0ms”。等待只统计信号量阻塞，
+        不含 should_stop 检查等周边开销。
+        """
+        if should_stop and should_stop():
+            return False, None
+        if self._sem.acquire(blocking=False):
+            if should_stop and should_stop():
+                self._sem.release()
+                return False, None
+            return True, None
+        started = time.monotonic()
+        while True:
+            if should_stop and should_stop():
+                return False, None
+            if self._sem.acquire(timeout=poll):
+                waited_ms = max(0, round((time.monotonic() - started) * 1000))
+                if should_stop and should_stop():
+                    self._sem.release()
+                    return False, None
+                return True, waited_ms
+
+    def release(self):
+        self._sem.release()
+
+    @contextmanager
+    def hold(self, should_stop=None):
+        """持许可执行；未取到（任务已暂停/删除）时 yield False，由调用方收尾。"""
+        if not self.acquire(should_stop):
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            self.release()
+
+
+def _mark_abandoned(vid, status_field, setter, abandoned_statuses=("running",)):
+    """中止流水线时把仍停在等待/运行态的模块落为 cancelled。
+
+    这些模块的结果不会再落库，留着 running（或等许可时的 pending）会让前端
+    一直显示“处理中/等待中”。默认只处理 running；OCR 在等许可期间保持
+    pending，因此它的调用方要显式传入 ("pending", "running")。
+    """
+    row = db.get(vid) or {}
+    if row.get(status_field) in abandoned_statuses:
+        setter(vid, "cancelled")
+
+
+_OCR_ABANDONED_STATUSES = ("pending", "running")
+
+
+def _real_number(value):
+    """只接受真实非负有限数字（排除 bool/NaN/负数）；非法值返回 None，不补造。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    rounded = int(round(value))
+    return rounded if rounded >= 0 else None
+
+
+def _ocr_progress_event(vid, progress):
+    """把 run_ocr 的 on_progress 汇报原样转成 SSE；缺失字段不补造。
+
+    run_ocr 汇报的键名以 frames_total/frames_done/frames_reused 为准，
+    同时兼容 done/reused/reused_frames 几种写法。
+    """
+    if not isinstance(progress, dict):
+        return None
+    event = {"type": "ocr_progress", "id": vid}
+    pairs = (
+        ("frames_total", progress.get("frames_total")),
+        ("frames_done", progress.get("frames_done", progress.get("done"))),
+        ("frames_reused", progress.get(
+            "frames_reused", progress.get("reused", progress.get("reused_frames")))),
+    )
+    for name, raw in pairs:
+        value = _real_number(raw)
+        if value is not None:
+            event[name] = value
+    return event if len(event) > 2 else None
+
+
+_OCR_METRIC_KEYS = (
+    ("init_ms", "ocr_init_ms"),
+    ("inference_ms", "ocr_inference_ms"),
+    ("frames_reused", "ocr_reused_frames"),
+    ("reused_frames", "ocr_reused_frames"),
+    ("engines_initialized", "ocr_engines_initialized"),
+    ("frames_total", "ocr_frames_total"),
+    ("frames_done", "ocr_frames_done"),
+)
+
+
+def _accepts_keyword(fn, name):
+    """目标可调用对象是否显式声明了该关键字参数（用于可选回调的兼容调用）。"""
+    try:
+        return name in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _record_ocr_metrics(timings, result):
+    """把 run_ocr 汇报的真实耗时/复用指标落到独立计时键；缺失不写占位。"""
+    if not isinstance(result, dict):
+        return
+    for source, target in _OCR_METRIC_KEYS:
+        value = _real_number(result.get(source))
+        if value is not None:
+            _set_timing(timings, target, value)
 
 
 def _set_ocr_status(vid, status, error=None):
@@ -59,13 +238,58 @@ def _set_ocr_status(vid, status, error=None):
                          "status": status, "error": error or ""})
 
 
+def _set_vision_status(vid, status, error=None):
+    db.update(vid, vision_status=status, vision_error=error or None)
+    events.publish(vid, {"type": "vision_status", "id": vid,
+                         "status": status, "error": error or ""})
+
+
+def _measure(timings, name, fn):
+    started = time.monotonic()
+    try:
+        return fn()
+    finally:
+        _set_timing(timings, name, max(0, round((time.monotonic() - started) * 1000)))
+
+
 CONFIG_PATH = os.path.join(BASE, "config.json")
+CONFIG_EXAMPLE_PATH = os.path.join(BASE, "config.example.json")
 PY = sys.executable
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)   # Windows 下不弹黑窗
 
+
+class ConfigError(RuntimeError):
+    """配置文件缺失或损坏：消息直接作为任务失败原因展示给用户。"""
+
+
 def load_config():
-    with open(CONFIG_PATH, encoding="utf-8") as f:
-        return json.load(f)
+    """读取运行配置；缺 config.json 时回退 config.example.json。
+
+    配置文件损坏时抛出带中文说明的 ConfigError，而不是把
+    FileNotFoundError/JSONDecodeError 抛给每个任务。
+    """
+    path = CONFIG_PATH
+    if not os.path.isfile(path):
+        if not os.path.isfile(CONFIG_EXAMPLE_PATH):
+            raise ConfigError(
+                f"缺少配置文件：{os.path.basename(path)} 与 "
+                f"{os.path.basename(CONFIG_EXAMPLE_PATH)} 均不存在，请恢复默认配置后重试")
+        path = CONFIG_EXAMPLE_PATH
+    name = os.path.basename(path)
+    try:
+        with open(path, encoding="utf-8") as f:
+            cfg = json.load(f)
+    except json.JSONDecodeError as exc:
+        raise ConfigError(
+            f"配置文件 {name} 不是合法的 JSON（第 {exc.lineno} 行第 {exc.colno} 列：{exc.msg}），"
+            "请修正 JSON 格式后重试") from exc
+    except UnicodeDecodeError as exc:
+        raise ConfigError(f"配置文件 {name} 不是 UTF-8 编码，请转存为 UTF-8 后重试") from exc
+    except OSError as exc:
+        raise ConfigError(f"无法读取配置文件 {name}：{exc}") from exc
+    if not isinstance(cfg, dict):
+        raise ConfigError(f"配置文件 {name} 的内容必须是 JSON 对象")
+    return cfg
 
 
 # 第2批-2：detect_platform 统一用 metadata.detect_platform（规则更全、大小写安全）
@@ -184,7 +408,36 @@ def probe_streams(path):
         return []
 
 
+def has_audio_track(path):
+    streams = probe_streams(path)
+    return not streams or any(s.get("codec_type") == "audio" for s in streams)
+
+
 # ------------------------------------------------------------------ 下载
+MEDIA_EXTS = {".3gp", ".aac", ".ac3", ".avi", ".flac", ".flv", ".m4a", ".m4v",
+              ".mkv", ".mov", ".mp3", ".mp4", ".ogg", ".opus", ".ts", ".wav",
+              ".webm", ".wma", ".wmv"}
+
+
+def _is_media_file(path):
+    """真实媒体成品：扩展名受支持，且不是下载器未完成的 .part/.ytdl 中间文件。"""
+    name = os.path.basename(path or "")
+    if name.lower().endswith((".part", ".ytdl")):
+        return False
+    if os.path.splitext(name)[1].lower() not in MEDIA_EXTS:
+        return False
+    return os.path.isfile(path)
+
+
+def _printed_media_path(stdout):
+    """取 yt-dlp `--print after_move:filepath` 输出中最后一条真实落盘的媒体路径。"""
+    for line in reversed((stdout or "").splitlines()):
+        path = line.strip().strip('"')
+        if path and _is_media_file(path):
+            return path
+    return None
+
+
 def download_generic(url, workdir, cfg, checkpoint=None):
     exe = metadata.yt_dlp_exe()          # 第2批-2：复用 metadata 的实现
     if not exe:
@@ -198,10 +451,21 @@ def download_generic(url, workdir, cfg, checkpoint=None):
         cmd[1:1] = ["--cookies-from-browser", ck]
 
     p = run(cmd, 3600, checkpoint=checkpoint)
-    files = [f for f in os.listdir(workdir) if f.startswith("source.")]
-    if not files:
-        raise RuntimeError(f"下载失败：{(p.stderr or p.stdout)[-500:]}")
-    return os.path.join(workdir, sorted(files)[0])
+    if p.returncode != 0:
+        raise RuntimeError(f"下载失败：{(p.stderr or p.stdout or '')[-500:]}")
+
+    printed = _printed_media_path(p.stdout)
+    if printed:
+        return printed
+
+    candidates = [os.path.join(workdir, name) for name in os.listdir(workdir)
+                  if name.startswith("source.") and _is_media_file(os.path.join(workdir, name))]
+    if len(candidates) == 1:
+        return candidates[0]
+    if not candidates:
+        raise RuntimeError(f"下载失败：未找到媒体文件 {(p.stderr or p.stdout or '')[-500:]}")
+    names = "、".join(sorted(os.path.basename(c) for c in candidates))
+    raise RuntimeError(f"下载完成但无法确定成品文件（存在多个候选：{names}）")
 
 
 def download_douyin(url, workdir, cfg, checkpoint=None):
@@ -278,11 +542,23 @@ def extract_audio(video, workdir, checkpoint=None):
     out = os.path.join(workdir, "audio.16k.wav")
     if os.path.isfile(out) and os.path.getsize(out) > 1024:
         return out
-    p = run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", video,
-             "-vn", "-map", "0:a:0", "-af", "highpass=f=80,loudnorm=I=-16:TP=-1.5:LRA=11",
-             "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", out], 3600, checkpoint=checkpoint)
-    if p.returncode != 0:
-        raise RuntimeError(f"抽音频失败：{p.stderr[-300:]}")
+    # 先写同目录临时 WAV（扩展名不变，ffmpeg 才能按 WAV 封装），成功后原子发布：
+    # 失败/取消只留下可清理的临时文件，audio.16k.wav 永远要么不存在要么完整。
+    fd, tmp = tempfile.mkstemp(suffix=".wav", prefix=".audio.16k.", dir=workdir)
+    os.close(fd)
+    try:
+        p = run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", video,
+                 "-vn", "-map", "0:a:0", "-af", "highpass=f=80,loudnorm=I=-16:TP=-1.5:LRA=11",
+                 "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", tmp], 3600, checkpoint=checkpoint)
+        if p.returncode != 0:
+            raise RuntimeError(f"抽音频失败：{p.stderr[-300:]}")
+        os.replace(tmp, out)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
     return out
 
 
@@ -418,23 +694,38 @@ def extract_entities(segments, ocr_blocks, max_terms=40, max_links=30, max_metho
     return out
 
 
-# ------------------------------------------------------------------ 后台总结
+# ------------------------------------------------------------------ 自动总结
 def _auto_summary(vid):
-    """任务完成后的后台总结：把 running → done/failed/skipped 广播给前端。
+    """任务完成后的自动总结：把 running → done/failed/skipped 广播给前端。
 
-    llm_summary.summarize_async 的返回契约：成功=结果 dict；手动总结占用锁=
-    {"status":"skipped","error":""}；真实失败=None（原因已落库）。跳过不是失败，
-    不能广播成 failed 让前端显示错误；真实失败但 DB 仍保留上次成功总结
-    （done+overview）时广播 done+error，与 GET /summary 的 done 保持一致。
+    llm_summary.summarize_async 的返回契约：成功=结果 dict；手动总结占用锁或
+    结果属于已作废的旧轮次={"status":"skipped","error":""}；真实失败=None
+    （原因已落库）。跳过不是失败，不能广播成 failed 让前端显示错误；真实失败
+    但 DB 仍保留上次成功总结（done+overview）时广播 done+error，与 GET /summary
+    的 done 保持一致。
+
+    轮次栅栏：任务已删除或已进入新一轮处理（重处理/重建）时不再启动总结；
+    旧轮次的结果迟到返回时，既不广播也不清事件缓冲，避免把新轮次的 SSE 清掉。
     """
     import llm_summary                 # 延迟导入：总结依赖只在真正总结时加载
 
-    events.publish(vid, {"type": "summary", "status": "running", "id": vid})
+    v = db.get(vid)
+    if not v or v["status"] != "done":
+        return                         # 已删除或新一轮已接管：旧轮次不得再启动总结
+    epoch = int(v.get("result_epoch") or 0)
+    started_at = db.start_summary(vid, expected_epoch=epoch)
+    if started_at is None:
+        return                         # 检查后轮次已被推进：旧轮次直接作废
+    events.publish(vid, {"type": "summary", "status": "running", "id": vid,
+                         "started_at": started_at})
     result = None
     try:
         result = llm_summary.summarize_async(vid)
-    except Exception:
-        pass
+    except Exception as exc:
+        db.save_summary(vid, {"status": "failed", "error": llm_summary.friendly_error(exc),
+                              "model": "", "provider": "", "epoch": epoch})
+    if db.result_epoch(vid) != epoch:
+        return                         # 旧轮次迟到结果：不广播、不清新轮次缓冲
     status = (result or {}).get("status")
     if status == "done":
         event = {"status": "done", "error": ""}
@@ -442,8 +733,8 @@ def _auto_summary(vid):
         event = {"status": "skipped", "error": ""}
     else:
         s = db.get_summary(vid) or {}
-        if s.get("status") == "done" and s.get("overview"):
-            # 真实失败但 DB 仍保留上次成功总结（done+overview）：广播 done+error，
+        if s.get("status") in ("done", "running") and s.get("overview"):
+            # running 也可能包着上次成功总结；真实失败或异常时仍广播旧结果与错误，
             # 与 GET /summary 返回的 done 保持一致，避免前端误判为全新失败
             event = {"status": "done", "error": s.get("error", "")}
         else:
@@ -458,6 +749,22 @@ def _diarization_enabled(cfg):
     return bool(cfg.get("diarization", {}).get("enabled", False))
 
 
+def _task_option_enabled(video, key, cfg):
+    """任务有效开关：仅 options_customized=1 时读取任务局部值，否则读最新全局。
+
+    旧库迁移留下的非空四项值没有定制标记，不能覆盖全局设置。
+    """
+    if video and video.get("options_customized") and video.get(key) is not None:
+        return bool(video[key])
+    if key == "diarization_enabled":
+        return _diarization_enabled(cfg)
+    if key == "ocr_enabled":
+        return bool(db.get_setting(key, cfg.get("ocr", {}).get("enabled", True)))
+    if key == "vision_enabled":
+        return bool(db.get_setting(key, cfg.get("vision", {}).get("enabled", False)))
+    return bool(db.get_setting(key, key == "asr_enabled"))
+
+
 # ------------------------------------------------------------------ 主流程
 def process(vid):
     v = db.get(vid)
@@ -470,12 +777,13 @@ def process(vid):
     workdir = os.path.join(BASE, "work", vid)
     os.makedirs(workdir, exist_ok=True)
     _checkpoint(vid)                      # 排队中暂停：下载前停住
-    timings = {}
+    timings = _Timings()
     db.update(vid, workdir=workdir, status="downloading", stage="下载视频中", progress=10,
-              started_at=db.now(), stage_timings="{}", ocr_status="pending", ocr_error=None)
+              started_at=db.now(), stage_timings="{}", ocr_status="pending", ocr_error=None,
+              vision_status="pending", vision_error=None)
 
     with _stage_timer(vid, timings, "download"):
-        # 复用已有下载产物：重识别与暂停后重跑都从磁盘上的视频继续，避免重复下载
+        # 复用已有下载产物：重新处理与暂停后继续都从磁盘上的视频继续，避免重复下载
         reused_video = v.get("video_path")
         if reused_video and os.path.isfile(reused_video):
             video, platform = reused_video, (v.get("platform") or metadata.detect_platform(v["source"]))
@@ -490,6 +798,7 @@ def process(vid):
         title = os.path.basename(video)
     else:
         title = v.get("title") or os.path.splitext(os.path.basename(video))[0]
+    title = metadata.clean_title(title) or title
     db.update(vid, video_path=video, platform=platform, duration=duration, title=title,
               status="processing", stage="下载完成", progress=25)
     # 播放器可以开始加载了（下载阶段选中的任务此刻才拿到可播放地址）
@@ -507,24 +816,31 @@ def process(vid):
         db.update(vid, status="awaiting_confirm", stage=f"时长 {duration/3600:.1f} 小时，等待确认", progress=25)
         return
 
-    db.update(vid, stage="提取音频中", progress=30)
-    with _stage_timer(vid, timings, "extract_audio"):
-        audio = extract_audio(video, workdir, checkpoint)
+    asr_on = _task_option_enabled(v, "asr_enabled", cfg)
+    if asr_on and not has_audio_track(video):
+        asr_on = False
+        db.update(vid, error="未检测到音轨，已跳过字幕转写")
+    speaker_enabled = asr_on and _task_option_enabled(v, "diarization_enabled", cfg)
+    vision_on = _task_option_enabled(v, "vision_enabled", cfg)
 
-    _checkpoint(vid)
-    db.update(vid, stage="转写", progress=40)
-    # 增量写入前先清空旧结果，避免与上次处理的段落混杂
+    def ocr_current():
+        row = db.get(vid)
+        if not row:
+            return False
+        return (_task_option_enabled(row, "ocr_enabled", cfg)
+                and bool(cfg.get("ocr", {}).get("enabled", True)))
+
+    ocr_on = ocr_current()
+    manual_speakers = [a for a in db.get_speaker_aliases(vid) if a.get("source") == "manual"]
     db.clear_results(vid)
-    # 用户设置覆盖 config.json：后端选择 / 云 Key / 开关均来自数据库
+    db.update(vid, backend=None, stage="处理中", progress=40)
     asr_cfg = asr_config.resolve(cfg)
-    # 步骤5：任务级引擎覆盖（重新识别时选择，不污染全局设置）
     override = (v.get("asr_backend_override") or "").strip()
     if override in ("local", "doubao"):
         asr_cfg["backend"] = override
     backend_actual = (asr_cfg.get("backend") or "local").lower()
-    speaker_enabled = _diarization_enabled(cfg)
     asr_cfg.setdefault("doubao", {})["enable_speaker_info"] = speaker_enabled
-    work_stage = "实时处理中" if backend_actual == "local" else "云端处理中"
+    work_stage = "本地字幕转写中" if backend_actual == "local" else "云端字幕转写中"
     db.update(vid, stage=work_stage)
     events.publish(vid, {"type": "stage", "stage": work_stage, "progress": 40})
 
@@ -532,105 +848,282 @@ def process(vid):
         seg = dict(seg)
         if not speaker_enabled:
             seg.pop("speaker", None)
-        # 每段之间是可暂停点；暂停则中止本次转写并让出 worker，resume 后从头重跑
         if not db.get(vid):
             raise _Canceled()
         if control.is_paused(vid):
             raise _Paused()
-        # 每段一产出就落库并广播，前端无需等整段完成
         db.append_segment(vid, seg, idx)
-        pct = 40 + int(20 * min(seg["end"] / max(duration, 1), 1))
-        db.update(vid, progress=pct, stage=f"转写 {int(seg['end'])}s / {int(duration)}s")
+        pct = 40 + int(30 * min(seg["end"] / max(duration, 1), 1))
+        db.update(vid, progress=pct, stage=f"字幕转写 {int(seg['end'])}s / {int(duration)}s")
         events.publish(vid, {"type": "segment", "idx": idx, "segment": seg, "progress": pct})
 
-    with _stage_timer(vid, timings, "asr"):
+    models_dir = cfg["paths"]["models"]
+    if not os.path.isabs(models_dir):
+        models_dir = os.path.join(BASE, models_dir)
+    dcfg = cfg.get("diarization", {})
+    vision_cfg = dict(cfg.get("vision", {}))
+    for key in ("api_base", "model"):
+        saved = db.get_setting("vision_" + key, None)
+        if saved:
+            vision_cfg[key] = saved
+    vision_cfg["api_key"] = db.get_setting("vision_api_key", "")
+    abort = threading.Event()
+    module_should_stop = lambda: abort.is_set() or should_stop()
+    asr = None
+    segments = []
+    diar = []
+    ocr = {"blocks": [], "status": "skipped"}
+    vision = {"blocks": [], "status": "skipped"}
+
+    gate = _CpuGate()
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        # 阶段一（外部进程 / IO）：音频提取与共享抽帧互不依赖，可以并行。
+        # 二者不占 CPU 许可——ffmpeg 在子进程里跑，这里只轮询。
+        audio_future = None
+        frames_future = None
+        if asr_on:
+            audio_future = pool.submit(
+                _measure, timings, "extract_audio",
+                lambda: extract_audio(video, workdir, checkpoint))
+        if ocr_on or vision_on:
+            frames_future = pool.submit(
+                _measure, timings, "frames",
+                lambda: ocr_frames.sample_changed_frames(
+                    video, os.path.join(workdir, "frames"), **{
+                        "fps": cfg.get("ocr", {}).get("fps", 0.2),
+                        "max_frames": cfg.get("ocr", {}).get("max_frames", 400),
+                        "max_width": cfg.get("ocr", {}).get("max_width", 1280),
+                        "should_stop": module_should_stop,
+                    }))
+
+        # 阶段二（依赖音频）：字幕转写与本地分离都要等音频就绪。本地字幕转写、
+        # 本地分离与画面文字转写共用任务内 CPU 许可，任意时刻只有一个真正占 CPU。
+        # 云端字幕转写只是网络提交/轮询，不取许可，可让 OCR 并行；只有失败回退
+        # 本地时才通过 local_context 重新取同一许可。本地入口自身等许可的时间不
+        # 计入 asr 阶段；云端回退等许可的时间属于该次转写墙钟，仍计入 asr。
+        audio = audio_future.result() if audio_future else None
+        _checkpoint(vid)
+
+        @contextmanager
+        def local_context():
+            """云端回退本地时取同一 CPU 许可；拿不到（暂停/删除）抛 ASRCancelled。"""
+            with gate.hold(module_should_stop) as granted:
+                if not granted:
+                    raise ASRCancelled("等待 CPU 许可时任务已暂停或删除")
+                yield
+
+        def _transcribe():
+            extra = {}
+            if backend_actual != "local":
+                # 只有云端才可能需要回退，本地入口已由 run_asr 持许可
+                extra["local_context"] = local_context
+            return transcribe(
+                audio, asr_cfg, models_dir, on_segment=_on_segment,
+                effective_backend=backend_actual, should_stop=module_should_stop,
+                **extra)
+
+        def run_asr():
+            if backend_actual != "local":
+                # 云端网络期不持许可：画面文字转写可同时跑
+                return _measure(timings, "asr", _transcribe)
+            with gate.hold(module_should_stop) as granted:
+                if not granted:
+                    raise ASRCancelled("等待 CPU 许可时任务已暂停或删除")
+                stage = "本地模型准备中（首次运行可能下载）"
+                db.update(vid, stage=stage)
+                events.publish(vid, {"type": "stage", "stage": stage})
+                return _measure(timings, "asr", _transcribe)
+
+        def run_diarization():
+            with gate.hold(module_should_stop) as granted:
+                if not granted:
+                    return []
+                engine = Diarizer(os.path.join(BASE, dcfg["segmentation_model"]),
+                                  os.path.join(BASE, dcfg["embedding_model"]),
+                                  float(dcfg.get("threshold", 0.5)))
+                return _measure(timings, "diarize",
+                                lambda: engine.run(audio, should_cancel=module_should_stop))
+
+        asr_future = pool.submit(run_asr) if asr_on else None
+        diar_future = (pool.submit(run_diarization)
+                       if speaker_enabled and backend_actual == "local" else None)
+        frame_error = None
         try:
-            models_dir = cfg["paths"]["models"]
-            if not os.path.isabs(models_dir):
-                models_dir = os.path.join(BASE, models_dir)
-            asr = transcribe(audio, asr_cfg, models_dir,
-                             on_segment=_on_segment, effective_backend=backend_actual,
-                             should_stop=should_stop)
+            sampled = frames_future.result() if frames_future else None
+        except Exception as e:
+            checkpoint()
+            frame_error = e
+            sampled = None
+        ocr_on = ocr_current()
+        if ocr_on and sampled is None and frames_future is None:
+            sampled = _measure(timings, "frames", lambda: ocr_frames.sample_changed_frames(
+                video, os.path.join(workdir, "frames"), should_stop=module_should_stop))
+
+        # 阶段三（依赖共享帧）：画面文字转写与画面语义转写。前者是 CPU 重模块，
+        # 等许可；后者是网络请求，不占许可，因此每个批次都能与本地计算重叠。
+        def on_ocr_progress(progress):
+            event = _ocr_progress_event(vid, progress)
+            if event:
+                events.publish(vid, event)
+
+        # on_progress 是可选参数：run_ocr 声明了才传，避免旧实现/旧替身因未知关键字失败
+        pass_progress = _accepts_keyword(ocr_frames.run_ocr, "on_progress")
+
+        def run_ocr():
+            ready_at = time.monotonic()
+            granted, queued_ms = gate.acquire_wait(module_should_stop)
+            if not granted:
+                # 等许可期间保持 pending；放弃时直接清成 cancelled，不写 running
+                _set_ocr_status(vid, "cancelled")
+                return {"status": "cancelled", "blocks": [], "error": None}
+            # OCR 就绪到取得许可的真实等待；从未排队就不写这个键（不伪造 0 等待）
+            waited_ms = (None if queued_ms is None
+                         else max(0, round((time.monotonic() - ready_at) * 1000)))
+            try:
+                if waited_ms is not None and waited_ms >= 100:
+                    # 只有实质排队（≥ 一个轮询周期）才落库；纯调度抖动不算等待
+                    _set_timing(timings, "ocr_wait_ms", waited_ms)
+                _set_ocr_status(vid, "running")
+                if module_should_stop():
+                    # 取到许可后、写 running 之前恰好被中止：立即纠正，不留 running
+                    _set_ocr_status(vid, "cancelled")
+                    return {"status": "cancelled", "blocks": [], "error": None}
+                kwargs = {"should_stop": module_should_stop, "sampled": sampled}
+                if pass_progress:
+                    kwargs["on_progress"] = on_ocr_progress
+                return _measure(timings, "ocr", lambda: ocr_frames.run_ocr(
+                    video, os.path.join(workdir, "frames"), cfg.get("ocr", {}), **kwargs))
+            finally:
+                gate.release()
+
+        def run_vision():
+            return _measure(timings, "vision", lambda: vision_understanding.run_vision(
+                sampled, vision_cfg, should_stop=module_should_stop))
+
+        if ocr_on and frame_error is None:
+            # 状态保持 pending：真正拿到许可后由 run_ocr 写 running
+            ocr_future = pool.submit(run_ocr)
+        elif ocr_on:
+            timings["ocr"] = 0
+            _set_ocr_status(vid, "failed", f"共享抽帧失败（已跳过）：{frame_error}"[:300])
+        else:
+            timings["ocr"] = 0
+            _set_ocr_status(vid, "skipped")
+        if vision_on and frame_error is None:
+            _set_vision_status(vid, "running")
+            vision_future = pool.submit(run_vision)
+        elif vision_on:
+            timings["vision"] = 0
+            _set_vision_status(vid, "failed", f"共享抽帧失败（已降级）：{frame_error}"[:300])
+        else:
+            timings["vision"] = 0
+            _set_vision_status(vid, "skipped")
+
+        try:
+            if asr_future:
+                asr = asr_future.result()
+        except (_Paused, _Canceled):
+            # 段落回调里抛出的暂停/删除：让仍在跑的模块停下，并把它们标成 cancelled
+            abort.set()
+            _mark_abandoned(vid, "ocr_status", _set_ocr_status, _OCR_ABANDONED_STATUSES)
+            _mark_abandoned(vid, "vision_status", _set_vision_status)
+            raise
         except ASRCancelled:
+            abort.set()
+            _mark_abandoned(vid, "ocr_status", _set_ocr_status, _OCR_ABANDONED_STATUSES)
+            _mark_abandoned(vid, "vision_status", _set_vision_status)
             checkpoint()
             return
         except (ASRConfigError, ASRError) as e:
+            abort.set()
+            _mark_abandoned(vid, "ocr_status", _set_ocr_status, _OCR_ABANDONED_STATUSES)
+            _mark_abandoned(vid, "vision_status", _set_vision_status)
             if control.is_paused(vid):
                 raise _Paused()
-            db.update(vid, status="failed", error=str(e)[:500], stage="转写失败",
+            db.update(vid, status="failed", error=str(e)[:500], stage="字幕转写失败",
                       finished_at=db.now())
             events.publish(vid, {"type": "status", "status": "failed", "error": str(e)[:300]})
             return
-    _checkpoint(vid)
-    # step44：云转写失败自动回退本地时，把回退提示落到任务行（error 字段兼作 warning 展示）
-    if asr.get("fallback_from"):
-        warn = f"云转写失败，已自动回退本地：{asr.get('fallback_reason', '')}"[:300]
-        db.update(vid, error=warn)
-        events.publish(vid, {"type": "status", "status": "processing", "error": warn})
-    segments = asr["segments"]
-    if not speaker_enabled:
-        for segment in segments:
-            segment.pop("speaker", None)
-    db.update(vid, backend=asr["backend"])
 
-    diar = []
-    dcfg = cfg.get("diarization", {})
-    with _stage_timer(vid, timings, "diarize"):
-        if speaker_enabled:
-            events.publish(vid, {"type": "stage", "stage": "说话人分离", "progress": 60})
-            db.update(vid, stage="说话人分离", progress=60)
-            if asr["backend"] != "doubao":
-                try:
-                    d = Diarizer(os.path.join(BASE, dcfg["segmentation_model"]),
-                                 os.path.join(BASE, dcfg["embedding_model"]),
-                                 float(dcfg.get("threshold", 0.5)))
-                    diar = d.run(audio, should_cancel=should_stop)
-                except Exception as e:
-                    checkpoint()
-                    db.update(vid, error=f"说话人分离失败（已跳过）：{e}"[:300])
-    if not db.get(vid):
-        return
-    _checkpoint(vid)
-    if speaker_enabled:
-        segments = assign_speakers(segments, diar)
-        db.update_speakers(vid, segments)
-        events.publish(vid, {"type": "speakers", "speakers": [r.get("speaker") for r in segments]})
+        if asr is not None:
+            if asr.get("fallback_from"):
+                warn = f"云端字幕转写失败，已自动回退本地字幕转写：{asr.get('fallback_reason', '')}"[:300]
+                db.update(vid, error=warn)
+                events.publish(vid, {"type": "status", "status": "processing", "error": warn})
+            segments = asr["segments"]
+            if not speaker_enabled:
+                for segment in segments:
+                    segment.pop("speaker", None)
+            db.update(vid, backend=asr["backend"])
+            if speaker_enabled and asr["backend"] != "doubao" and diar_future is None:
+                diar_future = pool.submit(run_diarization)
 
-    # OCR：任务级开关（NULL=跟随全局）；关闭时不启动昂贵的画面识别
-    # 第3批-2：实时读数据库，不用启动时的快照，也不写回——运行中改开关立即生效
-    ocr_on = db.get(vid).get("ocr_enabled")
-    if ocr_on is None:
-        ocr_on = bool(db.get_setting("ocr_enabled", cfg.get("ocr", {}).get("enabled", True)))
-    ocr_on = bool(ocr_on) and bool(cfg.get("ocr", {}).get("enabled", True))
-    ocr = {"blocks": [], "status": "skipped"}
-    with _stage_timer(vid, timings, "ocr"):
-        db.update(vid, stage="识别画面中" if ocr_on else "画面识别已关闭", progress=70)
-        if ocr_on:
-            _set_ocr_status(vid, "running")
+        if diar_future:
             try:
-                ocr = ocr_frames.run_ocr(video, os.path.join(workdir, "frames"), cfg.get("ocr", {}),
-                                         should_stop=should_stop)
+                diar = diar_future.result()
+            except Exception as e:
+                # 分离失败是降级跳过，不 abort：画面文字/画面语义转写仍在跑，不能连带取消它们
+                checkpoint()
+                db.update(vid, error=f"说话人分离失败（已跳过）：{e}"[:300])
+        else:
+            timings["diarize"] = 0
+        if speaker_enabled and segments:
+            segments = assign_speakers(segments, diar)
+            db.update_speakers(vid, segments)
+            db.restore_manual_speakers(vid, manual_speakers)
+            try:
+                speaker_names.resolve_names(vid, segments)
+            except Exception:
+                pass
+            events.publish(vid, {"type": "speakers", "speaker_defs": db.get_speakers(vid),
+                                 "speakers": [r.get("speaker") for r in segments]})
+
+        if ocr_on and frame_error is None:
+            try:
+                ocr = ocr_future.result()
+                _record_ocr_metrics(timings, ocr)
                 if ocr.get("status") == "cancelled":
+                    _set_ocr_status(vid, "cancelled", ocr.get("error"))
                     checkpoint()
                 _set_ocr_status(vid, ocr.get("status", "failed"), ocr.get("error"))
             except Exception as e:
                 checkpoint()
-                _set_ocr_status(vid, "failed", f"画面识别失败（已跳过）：{e}"[:300])
-        else:
-            _set_ocr_status(vid, "skipped")
-            events.publish(vid, {"type": "stage", "stage": "画面识别已关闭", "progress": 70})
+                _set_ocr_status(vid, "failed", f"画面文字转写失败（已跳过）：{e}"[:300])
+        if vision_on and frame_error is None:
+            try:
+                vision = vision_future.result()
+                if vision.get("status") == "cancelled":
+                    _set_vision_status(vid, "cancelled", vision.get("error"))
+                    checkpoint()
+                _set_vision_status(vid, vision.get("status", "failed"), vision.get("error"))
+            except Exception as e:
+                checkpoint()
+                _set_vision_status(vid, "failed", f"画面语义转写失败（已降级）：{e}"[:300])
 
     _checkpoint(vid)
+    db.update(vid, stage_timings=_dump_timings(timings))
     with _stage_timer(vid, timings, "finalize"):
         db.update(vid, stage="整理结果中", progress=90)
         db.save_ocr(vid, [{"start": b["start"], "end": b["end"], "text": b["text"],
                            "score": sum(l["score"] for l in b["lines"]) / max(len(b["lines"]), 1)}
                           for b in ocr.get("blocks", [])])
+        db.save_visual(vid, vision.get("blocks", []))
         db.save_entities(vid, extract_entities(segments, ocr.get("blocks", [])))
         events.publish(vid, {"type": "extras", "progress": 96})
         _checkpoint(vid)
+    # 真正走完才落 done：db.update 会同时把本轮标记为完整（result_complete=1），
+    # 备份的提交/丢弃据此区分“本轮已完成”和“本轮中断”
     db.update(vid, status="done", stage="", progress=100,
               finished_at=db.now())
+
+    # 复核真实状态：暂停若恰好落在最后一个检查点与 done 之间，暂停保护会让状态
+    # 仍停在 paused（本轮结果并未完整落库）。此时既不能广播 done，也不能启动
+    # 自动总结，按让出处理，保留 paused 与 staging 等 resume。
+    final = db.get(vid)
+    if not final:
+        raise _Canceled()               # 落 done 前后被删除
+    if final["status"] != "done":
+        raise _Paused()
 
     # 自动总结：核心功能，任务完成即无条件触发（step44 废止原总结开关与 summary.auto 配置），
     # 在后台线程执行；结果通过 SSE 通知前端自动呈现

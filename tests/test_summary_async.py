@@ -122,6 +122,43 @@ class SummaryAsyncLockTest(unittest.TestCase):
         self.assertTrue(lock.acquire(blocking=False))
         lock.release()
 
+    # ------------------------------------------------------ 轮次栅栏
+    def test_stale_round_result_is_reported_skipped(self):
+        self._segments()
+
+        def generate(vid):
+            db.backup_results(vid)          # 总结进行中任务被重新处理，轮次已前进
+            return {"status": "done", "overview": "旧轮次总结"}
+
+        with mock.patch.object(llm_summary, "summarize", side_effect=generate):
+            result = llm_summary.summarize_async(self.vid)
+
+        self.assertEqual(result, {"status": "skipped", "error": ""})
+        self.assertIsNone(db.get_summary(self.vid))
+
+    def test_stale_round_failure_is_not_persisted_as_failed(self):
+        def generate(vid):
+            db.backup_results(vid)
+            raise llm_summary.SummarizeError("Insufficient Balance")
+
+        with mock.patch.object(llm_summary, "summarize", side_effect=generate):
+            result = llm_summary.summarize_async(self.vid)
+
+        self.assertEqual(result, {"status": "skipped", "error": ""})
+        self.assertIsNone(db.get_summary(self.vid))
+
+    def test_deleted_video_returns_skipped_without_llm_call(self):
+        with db.conn() as c:
+            c.execute("DELETE FROM videos WHERE id=?", (self.vid,))
+
+        with mock.patch.object(llm_summary, "summarize") as generate:
+            result = llm_summary.summarize_async(self.vid)
+
+        generate.assert_not_called()
+        self.assertEqual(result, {"status": "skipped", "error": ""})
+        self.assertIsNone(db.get_summary(self.vid))
+        self.assertFalse(llm_summary.summary_lock(self.vid).locked())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -105,6 +105,17 @@ class CleanTitleTest(unittest.TestCase):
             "手机如何复制链接到剪贴板",
         )
 
+    def test_douyin_share_metric_prefix_is_removed(self):
+        for separator in ("·", ":"):
+            with self.subTest(separator=separator):
+                title = metadata.clean_title(
+                    f"4.64 P 03/13 {separator}2pm Bgo:/ 一个视频讲清AI产品经理的本质 "
+                    "我会用自己的亲身经验分析这个职位")
+                self.assertEqual(title, "一个视频讲清AI产品经理的本质 我会用自己的亲身经验分析这个职位")
+
+    def test_normal_date_title_is_not_removed(self):
+        self.assertEqual(metadata.clean_title("2024/05 年度总结"), "2024/05 年度总结")
+
     def test_share_title_keeps_copy_link_phrase(self):
         share = metadata.clean_share_text(
             "手机如何复制链接到剪贴板 https://example.com/watch?v=1"
@@ -134,6 +145,34 @@ class CleanShareTextTest(unittest.TestCase):
         )
         self.assertEqual(share["url"], "https://v.douyin.com/iRNBho6/")
         self.assertEqual(share["title"], "看看这个视频")
+
+    def test_douyin_copy_link_context_selects_video_not_github_repository(self):
+        share = metadata.clean_share_text(
+            "GitHub 上的项目，改一改就能卖钱？（附免费下载器） "
+            "读取仓库：https://github.com/Lyee0011/leetools，然后按项目说明安装。"
+            " # GitHub # 开源协议 # 视频下载器 "
+            " https://v.douyin.com/zP0_ZDPhaTw/ 复制此链接，打开Dou音搜索，直接观看视频！"
+        )
+        self.assertEqual(share["url"], "https://v.douyin.com/zP0_ZDPhaTw/")
+
+    def test_other_platforms_use_their_own_share_context(self):
+        cases = (
+            (
+                "先读文档 https://example.com/docs，再看 https://b23.tv/AbCdEf 来自哔哩哔哩",
+                "https://b23.tv/AbCdEf",
+            ),
+            (
+                "资料 https://example.com/guide 与 https://youtu.be/AbCdEf Watch on YouTube",
+                "https://youtu.be/AbCdEf",
+            ),
+        )
+        for raw, expected in cases:
+            with self.subTest(expected=expected):
+                self.assertEqual(metadata.clean_share_text(raw)["url"], expected)
+
+    def test_context_words_inside_unrelated_prose_do_not_capture_link(self):
+        raw = "https://example.com/a 这是复制此链接教程 https://example.com/b"
+        self.assertEqual(metadata.clean_share_text(raw)["url"], "https://example.com/a")
 
 
 if __name__ == "__main__":

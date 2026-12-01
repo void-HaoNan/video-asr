@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""大模型总结：转写 + 画面文字 + 规则候选 + 联网资料 → 结构化中文纪要。
+"""大模型总结：字幕转写 + 画面文字 + 画面语义 + 规则候选 + 联网资料 → 结构化中文纪要。
 
 抽取策略参考：
 - UIE（ACL 2022）：用固定 schema 约束实体类型；
@@ -8,6 +8,7 @@
 
 支持 DeepSeek / 任意 OpenAI 兼容接口。失败时抛 SummarizeError，由调用方记录。
 """
+import hashlib
 import json
 import os
 import re
@@ -35,23 +36,37 @@ def summary_lock(vid):
 MIN_ENTITY_SCORE = 50
 MIN_HIGHLIGHT_SCORE = 45
 
+# 固定实体类别：只认这九类。模型输出其他 type 一律回退 term，不做自动分类，
+# 也不把类型集合交给模型自由生成。
+ENTITY_TYPES = ("person", "company", "ai", "tool", "term",
+                "game", "music", "media", "resource")
+
+# 总结输入指纹的 schema 版本前缀：实体类别扩展为固定九类后递增，旧缓存因指纹变化自动重生成。
+SUMMARY_SCHEMA_VERSION = "entity-types-v2"
+
+# 实体链接只保留明确可渲染的 http(s) 地址；超长或伪协议一律存空字符串。
+ENTITY_URL_MAX_LEN = 500
+ENTITY_URL_RE = re.compile(r"^https?://[^\s<>\"'`]+$", re.IGNORECASE)
+_ENTITY_URL_STRIP = " \t\r\n\"'`“”‘’<>《》"
+
 # 全文能放入单次请求时不做 Map，避免短句很多但实际字数很少的视频被无谓压缩。
-# 600 与 _build_prompt 的单次全量段数上限一致；超出段数或字符预算才真正分层。
+# 分层阈值按字幕转写 + 画面文字 + 画面语义的总条目数与总字符数判断；任一超出即分层。
 LAYER_SEG_THRESHOLD = 600
-LAYER_CHAR_THRESHOLD = 20000     # 留出系统提示词、OCR 与输出空间
-CHUNK_CHARS = 9000               # 单片转写字符预算（保守，避免超上下文）
+LAYER_CHAR_THRESHOLD = 20000     # 三通道合计字符预算（留出系统提示词与输出空间）
+CHUNK_CHARS = 9000               # 单片字符预算（保守，避免超上下文）
 MAX_CHUNKS = 24                  # 片数上限，防止超长视频调用次数失控
+REDUCE_CHAR_BUDGET = 28000       # Reduce 输入内容上限；分层合成与降级采样共用
 
 # Map 阶段：从单片提取要点/实体/章节候选的轻量 prompt
-CHUNK_SYSTEM_PROMPT = """你是视频内容分析助手。你会收到一段视频的转写片段（带时间戳）。请从这一段中提取核心信息，输出严格 json：
+CHUNK_SYSTEM_PROMPT = """你是视频内容分析助手。你会收到一段视频片段：带时间戳的字幕转写，可能还有同一时间窗的画面文字和画面语义（有些视频没有字幕转写，只有画面内容）。请从这一段中提取核心信息，输出严格 json：
 {
   "highlights": [{"text":"要点（原话或准确转述）","t":秒数,"score":0-100}],
   "chapters": [{"title":"小标题","summary":"本段在讲什么","t":秒数,"score":0-100}],
-  "entities": [{"type":"person|company|ai|term|tool","name":"专名","context":"如何被介绍","evidence":"原文短句","t":秒数,"score":0-100}],
+  "entities": [{"type":"person|company|ai|tool|term|game|music|media|resource","name":"专名","context":"如何被介绍","evidence":"原文短句","t":秒数,"score":0-100,"url":""}],
   "tools": ["本段提到的工具名"],
   "digest": "本段150字以内的摘要"
 }
-要求：只依据本段转写，不要编造；evidence 必须是本段原文短句；每段最多 6 条要点、6 个实体、3 个章节；分数 0-100。只输出 json，不要解释。"""
+要求：只依据本段字幕转写与画面内容，不要编造；evidence 必须是本段原文短句；type 只能取固定九类之一——person（人物）、company（公司/组织）、ai（AI 模型/产品/算法/框架）、tool（软件/开发或云服务工具/平台）、term（术语/概念/方法）、game（游戏）、music（音乐）、media（影视书籍）、resource（资料课程）；不得自造类型，无法归类时用 term；url 仅在该名称对应明确官网、项目主页或资料页时填写完整的 http/https 链接，否则为空字符串；每段最多 6 条要点、6 个实体、3 个章节；分数 0-100。只输出 json，不要解释。"""
 
 
 class SummarizeError(Exception):
@@ -79,15 +94,16 @@ def friendly_error(raw):
     return "生成失败，请检查 API 配置或稍后重试｜详情：" + s[:300]
 
 
-SYSTEM_PROMPT = """你是一位严谨的视频内容分析师。你会收到视频标题、标签、转写全文、画面文字、规则抽取的候选实体，以及可选的联网检索资料。请生成一份结构化中文纪要。
+SYSTEM_PROMPT = """你是一位严谨的视频内容分析师。你会收到视频标题、标签、字幕转写全文、画面文字、带帧证据的画面语义、规则抽取的候选实体，以及可选的联网检索资料。请生成一份结构化中文纪要。
 
 铁律：
-1. 只依据视频转写与画面内容作答；联网资料仅用于校正专名的拼写、全称与背景，不得据此编造视频里没提到的观点、数据或结论。
+1. 只依据视频字幕转写与画面内容作答；联网资料仅用于校正专名的拼写、全称与背景，不得据此编造视频里没提到的观点、数据或结论。
 2. 实体抽取采用「证据优先」原则（self-verification）：
    - 只输出视频里明确提到且被展开介绍/演示的专名；一闪而过的词、网址里的词、水印/字幕噪声、你自己凭常识想到的名字一律不要输出。
-   - 每个实体必须给出 evidence：从转写或画面文字里原样摘取的短句（不要改写、不要杜撰），并给出首次出现秒数 t。
+   - 每个实体必须给出 evidence：从字幕转写或画面文字里原样摘取的短句（不要改写、不要杜撰），并给出首次出现秒数 t。
+   - 每个实体可带 url：仅当该名称对应明确的官网、项目主页或权威资料页时填写完整 http/https 链接；分层候选里已给出 url 的可原样沿用。不确定、只有搜索结果或需要猜测域名时一律留空字符串，不得编造网址，也不得输出 javascript:、data: 等非 http(s) 链接。
    - 若视频没有重点介绍某类，该类就返回空数组 []。例如没有介绍人物，person 必须是 []；没有提到公司，company 必须是 []。宁缺毋滥。
-   - 五类固定为 person（人物）、company（公司/组织）、ai（AI 模型/产品/算法/框架）、term（术语/概念/方法）、tool（软件/开发或云服务工具/平台）。每类去重，总数不超过 12。
+   - 固定九类：person（人物）、company（公司/组织）、ai（AI 模型/产品/算法/框架）、tool（软件/开发或云服务工具/平台）、term（术语/概念/方法）、game（游戏）、music（音乐）、media（影视书籍/番剧/节目）、resource（资料课程/教程/文档）。type 只能取这九类之一，不得自造类型；无法归类的用 term。每类去重，总数不超过 12。
 3. 每个实体、要点、章节都要给 score（整数 0-100）：90-100=核心且反复讲解；70-89=重点介绍；50-69=有提及；低于 50 不要输出。用分数突出重要信息、忽略次要信息。
 4. highlights 为 3-8 条要点，每条 {text, t, score}，t 为对应秒数。
 5. chapters 为 3-8 个章节，每条 {title, summary, t, score}，按时间顺序。
@@ -100,7 +116,7 @@ SYSTEM_PROMPT = """你是一位严谨的视频内容分析师。你会收到视�
   "overview": "string",
   "highlights": [{"text":"...","t":0,"score":0}],
   "chapters": [{"title":"...","summary":"...","t":0,"score":0}],
-  "entities": [{"type":"person|company|ai|term|tool","name":"...","context":"...","evidence":"...","t":0,"score":0}],
+  "entities": [{"type":"person|company|ai|tool|term|game|music|media|resource","name":"...","context":"...","evidence":"...","t":0,"score":0,"url":""}],
   "tools": ["..."],
   "takeaways": ["..."]
 }"""
@@ -168,35 +184,133 @@ def _norm(s):
     return re.sub(r"[，。；、,.!！?？:：\"'`“”‘’()（）\[\]【】<>《》\-_/\\]", "", s)
 
 
-def _split_chunks(segs, ocrs):
-    """把全部段落按字符预算切成 N 片，覆盖开头/中间/结尾，不丢内容。
-    返回 [(seg_lines_text, ocr_lines_text, t_start), ...]
-    """
-    if not segs:
-        return []
-    # 先算总字符，动态确定每片预算，保证片数不超过 MAX_CHUNKS
-    total = sum(len(s.get("text") or "") for s in segs)
-    budget = max(CHUNK_CHARS, (total // MAX_CHUNKS) + 1)
-    chunks = []
-    cur, cur_len, t0 = [], 0, int(segs[0]["start"])
-    for s in segs:
-        line = f"[{int(s['start'])}s] {s.get('text','')}"
-        if cur and cur_len + len(line) > budget:
-            chunks.append(cur)
-            cur, cur_len, t0 = [], 0, int(s["start"])
-        cur.append(s)
-        cur_len += len(line)
-    if cur:
-        chunks.append(cur)
+def _asr_line(seg):
+    return f"[{int(seg['start'])}s] {seg.get('text','')}"
 
-    # 每片配对应时间窗的 OCR
+
+def _ocr_line(block):
+    return f"[{int(block['start'])}s] {block.get('text','')}"
+
+
+def _visual_line(block):
+    return (f"[{int(block['start'])}s] {block.get('text','')}"
+            + (f"（画面原文：{block.get('verbatim')}）" if block.get("verbatim") else "")
+            + f"（帧：{block.get('frame','')}）")
+
+
+def _line_for(kind, item):
+    if kind == "asr":
+        return _asr_line(item)
+    if kind == "ocr":
+        return _ocr_line(item)
+    return _visual_line(item)
+
+
+def normalize_entity_url(raw):
+    """把模型给出的实体链接收敛成可直接渲染的 http(s) 地址。
+
+    去掉首尾空白、引号（含中文引号）与尖括号；只接受完整的 http/https 链接，
+    长度上限 ENTITY_URL_MAX_LEN。空值、伪协议（javascript:/data: 等）与超长值
+    一律返回空字符串，绝不把不可信内容写进 href。
+    """
+    s = str(raw or "").strip().strip(_ENTITY_URL_STRIP).strip()
+    if not s or len(s) > ENTITY_URL_MAX_LEN:
+        return ""
+    return s if ENTITY_URL_RE.match(s) else ""
+
+
+def _safe_t(value):
+    """模型给的时间戳不可信：字符串、非法值或容器一律回退 0 秒，避免单片合成报废。"""
+    try:
+        seconds = float(value or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    if seconds != seconds or seconds in (float("inf"), float("-inf")):
+        return 0.0
+    return seconds
+
+
+def _entity_candidate_line(e):
+    """Reduce 的实体候选行：带 url 时一起传下去，避免分层路径丢链接。"""
+    line = (f"{e.get('type','term')}|{str(e.get('name',''))[:40]}|"
+            f"{str(e.get('evidence',''))[:80]}@{int(_safe_t(e.get('t')))}s")
+    url = normalize_entity_url(e.get("url"))
+    return f"{line}|url={url}" if url else line
+
+
+def input_digest(timeline):
+    """总结输入指纹：字幕转写/画面文字/画面语义三通道的条目数、时间与文本内容。
+
+    缓存校验只有拿它和当前输入逐一比对，才能发现「字幕转写段数没变、但画面文字
+    或画面语义已被重新处理改写」的旧总结；画面语义通道连 verbatim 原文一起计入。
+    指纹以 SUMMARY_SCHEMA_VERSION 开头：总结 schema 或字段语义变化时递增版本，
+    旧缓存因指纹不同自动重新生成。返回 16 进制 SHA1 字符串。
+    """
+    h = hashlib.sha1()
+    h.update(f"schema:{SUMMARY_SCHEMA_VERSION}\n".encode("utf-8"))
+    for kind, key in (("asr", "segments"), ("ocr", "ocr"), ("visual", "visual")):
+        items = timeline.get(key) or []
+        h.update(f"{kind}:{len(items)}\n".encode("utf-8"))
+        for item in items:
+            try:
+                start = float(item.get("start") or 0)
+            except (TypeError, ValueError):
+                start = 0.0
+            h.update(f"{start:.3f}".encode("utf-8"))
+            h.update(b"\x1f")
+            h.update(str(item.get("text") or "").encode("utf-8"))
+            if kind == "visual":
+                h.update(b"\x1f")
+                h.update(str(item.get("verbatim") or "").encode("utf-8"))
+            h.update(b"\x1e")
+    return h.hexdigest()
+
+
+def _split_chunks(segs, ocrs, visual=None):
+    """把字幕转写/画面文字/画面语义按时间轴合并，再按字符预算切片。
+
+    三个通道都进入 Map：每片同时携带该时间窗内的字幕转写、画面文字与画面语义；
+    纯画面（无字幕转写）视频同样可以切片分层。
+    返回 [(seg_text, ocr_text, visual_text, t_start), ...]
+    """
+    items = []
+    for seg in segs:
+        items.append((int(seg["start"]), 0, "asr", seg))
+    for block in ocrs or []:
+        items.append((int(block["start"]), 1, "ocr", block))
+    for block in visual or []:
+        items.append((int(block["start"]), 2, "visual", block))
+    if not items:
+        return []
+    items.sort(key=lambda item: (item[0], item[1]))
+
+    def pack(budget):
+        groups, cur, cur_len = [], [], 0
+        for item in items:
+            line_len = len(_line_for(item[2], item[3])) + 1
+            if cur and cur_len + line_len > budget:
+                groups.append(cur)
+                cur, cur_len = [], 0
+            cur.append(item)
+            cur_len += line_len
+        if cur:
+            groups.append(cur)
+        return groups
+
+    total = sum(len(_line_for(kind, item)) + 1 for _, _, kind, item in items)
+    budget = max(CHUNK_CHARS, -(-total // MAX_CHUNKS))
+    groups = pack(budget)
+    # 贪心装箱可能因每片尾部浪费多出 1-2 片，逐步放大预算直到片数真正受控。
+    while len(groups) > MAX_CHUNKS:
+        budget = int(budget * 1.2) + 1
+        groups = pack(budget)
+
     out = []
-    for ch in chunks:
-        lo, hi = int(ch[0]["start"]), int(ch[-1]["end"])
-        seg_text = "\n".join(f"[{int(s['start'])}s] {s.get('text','')}" for s in ch)
-        ocr_text = "\n".join(f"[{int(b['start'])}s] {b.get('text','')}"
-                             for b in ocrs if lo - 5 <= int(b["start"]) <= hi + 5)
-        out.append((seg_text, ocr_text[:3000], lo))
+    for group in groups:
+        seg_text = "\n".join(_asr_line(item) for _, _, kind, item in group if kind == "asr")
+        ocr_text = "\n".join(_ocr_line(item) for _, _, kind, item in group if kind == "ocr")
+        visual_text = "\n".join(_visual_line(item) for _, _, kind, item in group if kind == "visual")
+        out.append((seg_text, ocr_text, visual_text, group[0][0]))
     return out
 
 
@@ -231,16 +345,99 @@ def _uniform_sample_text(segs):
     return text[:half] + "\n" + text[-(budget - half):] + marker
 
 
+def _sample_items(items, max_chars, marker):
+    """按条目均匀采样（首尾必含），超字符预算时继续降低密度。"""
+    if not items:
+        return ""
+
+    def render(max_lines):
+        step = max(1, (len(items) + max_lines - 1) // max_lines)
+        picked = items[::step]
+        if picked[-1] is not items[-1]:
+            picked.append(items[-1])
+        return "\n".join(_line_for(kind, item) for _, _, kind, item in picked)
+
+    max_lines = min(600, len(items))
+    sampled = max_lines < len(items)
+    text = render(max_lines)
+    if len(text) <= max_chars:
+        return text + (marker if sampled else "")
+    while max_lines > 2 and len(text) + len(marker) > max_chars:
+        max_lines = max(2, int(max_lines * 0.8))
+        text = render(max_lines)
+    if len(text) + len(marker) <= max_chars:
+        return text + marker
+    budget = max_chars - len(marker) - 1
+    half = budget // 2
+    return text[:half] + "\n" + text[-(budget - half):] + marker
+
+
+def _uniform_sample_input(segs, ocrs, visual):
+    """降级路径：三通道合并后均匀采样，首/中/尾都保留，不只截头部。"""
+    if not ocrs and not visual:
+        return _uniform_sample_text(segs)
+    items = []
+    for seg in segs:
+        items.append((int(seg["start"]), 0, "asr", seg))
+    for block in ocrs or []:
+        items.append((int(block["start"]), 1, "ocr", block))
+    for block in visual or []:
+        items.append((int(block["start"]), 2, "visual", block))
+    items.sort(key=lambda item: (item[0], item[1]))
+    return _sample_items(items, REDUCE_CHAR_BUDGET, "\n…（降级采样，已截断）")
+
+
+def _clip_text(text, budget, marker="\n…（内容过长，已保留首/中/尾）"):
+    """硬上限保护：超预算时保留首/中/尾，避免 Reduce 再次被单通道撑爆。"""
+    if len(text) <= budget:
+        return text
+    inner = budget - len(marker)
+    if inner <= 30:
+        return text[:budget]
+    third = inner // 3
+    head = text[:third]
+    mid_start = max(third, len(text) // 2 - third // 2)
+    middle = text[mid_start:mid_start + third]
+    remaining = inner - len(head) - len(middle)
+    tail = text[-remaining:] if remaining > 0 else ""
+    return head + "\n" + middle + "\n" + tail + marker
+
+
+def _chunk_has_content(d):
+    """Map 分片是否产出有效内容：空对象、全空数组、空白摘要都不算成功片。"""
+    if not isinstance(d, dict):
+        return False
+    if str(d.get("digest") or "").strip():
+        return True
+    for key in ("highlights", "chapters", "entities"):
+        vals = d.get(key)
+        if isinstance(vals, list) and any(isinstance(x, dict) and x for x in vals):
+            return True
+    tools = d.get("tools")
+    return isinstance(tools, list) and any(isinstance(x, str) and x.strip() for x in tools)
+
+
 def _map_chunks(chunks):
-    """Map：对每片调用 LLM 提取要点/实体/章节，聚合成合成转写文本供 Reduce。"""
+    """Map：对每片调用 LLM 提取要点/实体/章节，聚合成合成文本供 Reduce。
+
+    每片可携带字幕转写、画面文字与画面语义；三通道内容都在这里被压缩，
+    不再原样堆进 Reduce。合成文本受 REDUCE_CHAR_BUDGET 硬上限约束。
+    """
     merged = {"highlights": [], "chapters": [], "entities": [], "tools": []}
     digests = []
     ok_chunks = 0
     def run_chunk(item):
-        i, (seg_text, ocr_text, t0) = item
-        user = f"【第 {i+1}/{len(chunks)} 段 · 起点 {t0}s】\n转写：\n{seg_text}"
+        i, chunk = item
+        if len(chunk) == 4:
+            seg_text, ocr_text, visual_text, t0 = chunk
+        else:
+            seg_text, ocr_text, t0 = chunk
+            visual_text = ""
+        user = f"【第 {i+1}/{len(chunks)} 段 · 起点 {t0}s】\n字幕转写：\n{seg_text or '（无）'}"
         if ocr_text:
             user += f"\n画面文字：\n{ocr_text}"
+        if visual_text:
+            user += f"\n画面语义：\n{visual_text}"
         try:
             content, _, _ = _call_llm([
                 {"role": "system", "content": CHUNK_SYSTEM_PROMPT},
@@ -253,7 +450,7 @@ def _map_chunks(chunks):
     with ThreadPoolExecutor(max_workers=2) as executor:
         results = executor.map(run_chunk, enumerate(chunks))
         for t0, d in results:
-            if d is None:
+            if not _chunk_has_content(d):
                 continue
             ok_chunks += 1
             for key in ("highlights", "chapters", "entities"):
@@ -263,53 +460,62 @@ def _map_chunks(chunks):
             tools = d.get("tools") or []
             if isinstance(tools, list):
                 merged["tools"].extend([str(t) for t in tools if isinstance(t, str)])
-            if d.get("digest"):
-                digests.append(f"[{t0}s] {d['digest']}")
+            digest = str(d.get("digest") or "").strip()
+            if digest:
+                digests.append(f"[{t0}s] {digest[:160]}")
 
     # 合成文本：片摘要 + 各片要点（保留时间戳，供 Reduce 生成 chapters/highlights）
-    parts = ["【分段摘要（按时间顺序）】\n" + "\n".join(digests)]
+    # 每个字段有独立截断，最后再套总预算，防止单条超长输出撑爆 Reduce。
+    parts = []
+    if digests:
+        parts.append("【分段摘要（按时间顺序）】\n" + "\n".join(digests))
     if merged["highlights"]:
         parts.append("【各段要点候选】\n" + "\n".join(
-            f"[{int(h.get('t') or 0)}s] {h.get('text','')}（{h.get('score',60)}分）"
+            f"[{int(_safe_t(h.get('t')))}s] {str(h.get('text',''))[:100]}（{h.get('score',60)}分）"
             for h in merged["highlights"][:120]))
     if merged["chapters"]:
         parts.append("【各段章节候选】\n" + "\n".join(
-            f"[{int(c.get('t') or 0)}s] {c.get('title','')}：{c.get('summary','')}"
+            f"[{int(_safe_t(c.get('t')))}s] {str(c.get('title',''))[:60]}：{str(c.get('summary',''))[:120]}"
             for c in merged["chapters"][:60]))
     if merged["entities"]:
         parts.append("【各段实体候选（含原文证据）】\n" + "\n".join(
-            f"{e.get('type','term')}|{e.get('name','')}|{e.get('evidence','')}@{int(e.get('t') or 0)}s"
-            for e in merged["entities"][:100]))
+            _entity_candidate_line(e) for e in merged["entities"][:100]))
     if merged["tools"]:
         parts.append("【工具候选】" + "、".join(dict.fromkeys(merged["tools"]))[:500])
-    return "\n\n".join(parts), merged, ok_chunks
+    return _clip_text("\n\n".join(parts), REDUCE_CHAR_BUDGET), merged, ok_chunks
 
 
-def _build_prompt(vid, asr_override=None, ocr_override=None, hint=None, timings=None):
+def _build_prompt(vid, asr_override=None, ocr_override=None, visual_override=None,
+                  hint=None, timings=None):
     tl = db.get_timeline(vid)
     segs = tl["segments"]
     ocrs = tl["ocr"]
+    visual = tl.get("visual", [])
     ents = tl["entities"]
     v = db.get(vid) or {}
+    layered = asr_override is not None
 
-    if not segs and not ocrs:
-        raise SummarizeError("该任务还没有转写或画面文字，无法生成总结")
+    if not segs and not ocrs and not visual:
+        raise SummarizeError("该任务还没有字幕转写、画面文字或画面语义，无法生成总结")
 
-    if asr_override is not None:
-        # 步骤6：长视频走分层合成文本（不截断，覆盖开头/中间/结尾）
-        asr_text = asr_override
+    if layered:
+        # 长内容走分层合成文本：字幕转写、画面文字、画面语义均已由 Map 覆盖。
+        asr_text = _clip_text(asr_override, REDUCE_CHAR_BUDGET)
     else:
         seg_lines = [f"[{int(s['start'])}s] {s.get('text','')}" for s in segs[:600]]
         asr_text = "\n".join(seg_lines)
-        if len(asr_text) > 28000:
-            asr_text = asr_text[:28000] + "\n…（转写内容过长，已截断）"
+        if len(asr_text) > REDUCE_CHAR_BUDGET:
+            # 兜底不再硬切头部：均匀采样保留开头/中间/结尾。
+            asr_text = _uniform_sample_text(segs)
 
-    if ocr_override is not None:
-        ocr_text = ocr_override
+    if layered:
+        # 分层路径不再拼接原始画面文字/画面语义全文，内容已由 Map 摘要覆盖。
+        ocr_text, visual_text = ocr_override or "", visual_override or ""
     else:
-        ocr_text = "\n".join(f"[{int(b['start'])}s] {b.get('text','')}" for b in ocrs[:120])
-        if len(ocr_text) > 6000:
-            ocr_text = ocr_text[:6000] + "…"
+        ocr_text = ocr_override if ocr_override is not None \
+            else "\n".join(_ocr_line(b) for b in ocrs)
+        visual_text = visual_override if visual_override is not None \
+            else "\n".join(_visual_line(b) for b in visual)
 
     cand = {}
     for e in ents:
@@ -345,14 +551,22 @@ def _build_prompt(vid, asr_override=None, ocr_override=None, hint=None, timings=
             f"【作者】{v.get('author') or ''}\n"
             f"【标签】{'、'.join(tags) if tags else '（无）'}\n")
 
-    trans_title = ("【视频转写·分层摘要（覆盖全部 %d 段，按时间顺序）】" % len(segs)) if asr_override is not None \
-                  else f"【视频转写（共 {len(segs)} 段）】"
-    parts = [
-        head,
-        f"{trans_title}\n{asr_text or '（无）'}",
-        f"\n【画面文字（共 {len(ocrs)} 块）】\n{ocr_text or '（无）'}",
-        f"\n【规则抽取的候选实体（仅作拼写参考，不是必选项，不要照抄）】\n{cand_text or '（无）'}",
-    ]
+    if layered:
+        trans_title = (f"【视频内容·分层摘要（已覆盖字幕转写、画面文字、画面语义；"
+                       f"{len(segs)} 段字幕转写 / {len(ocrs)} 块画面文字 / {len(visual)} 块画面语义，"
+                       f"按时间顺序）】")
+    else:
+        trans_title = f"【视频字幕转写（共 {len(segs)} 段）】"
+    parts = [head, f"{trans_title}\n{asr_text or '（无）'}"]
+    if layered:
+        parts.append(f"\n【画面文字与画面语义】已并入上方分层摘要"
+                     f"（共 {len(ocrs)} 块画面文字、{len(visual)} 块画面语义），此处不再重复原文。")
+    else:
+        parts.extend([
+            f"\n【画面文字（共 {len(ocrs)} 块）】\n{ocr_text or '（无）'}",
+            f"\n【画面语义转写（视觉大模型，共 {len(visual)} 块，需结合帧证据谨慎使用）】\n{visual_text or '（无）'}",
+        ])
+    parts.append(f"\n【规则抽取的候选实体（仅作拼写参考，不是必选项，不要照抄）】\n{cand_text or '（无）'}")
     if sources:
         parts.append("\n" + websearch.format_for_prompt(sources))
     parts.append("\n请按系统要求输出严格 json。")
@@ -360,7 +574,11 @@ def _build_prompt(vid, asr_override=None, ocr_override=None, hint=None, timings=
 
 
 def _parse_llm_json(content):
-    """容错解析：先整体解析，再截取最外层 JSON，最后尝试补齐被截断的尾括号。"""
+    """容错解析：优先最外层对象，再截取最外层 JSON，最后补齐被截断的尾括号。
+
+    从第一个 `{` 开始尝试（最外层优先），避免完整对象前后带解释文字时
+    误把最后一个内层实体/要点对象当成整体结果返回。
+    """
     text = (content or "").strip()
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*", "", text)
@@ -370,7 +588,7 @@ def _parse_llm_json(content):
     except Exception:
         pass
     starts = [m.start() for m in re.finditer(r"\{", text)]
-    for start in reversed(starts):
+    for start in starts:
         chunk = text[start:]
         try:
             return json.loads(chunk)
@@ -397,6 +615,18 @@ def _parse_llm_json(content):
     raise SummarizeError("大模型输出无法解析为 JSON：" + text[:200])
 
 
+def _parse_summary(content):
+    """解析 Reduce 输出并做落库前结构校验：必须是对象且 overview 非空。
+
+    完整 JSON 前后带解释文字时，解析只能命中内层实体/要点片段；这种结果
+    没有 overview，必须按解析失败处理，走既有的一次重试，不能当作成功总结落库。
+    """
+    data = _parse_llm_json(content)
+    if not isinstance(data, dict) or not str(data.get("overview") or "").strip():
+        raise SummarizeError("大模型输出不是完整的总结结构（缺少非空 overview）")
+    return data
+
+
 def _score(value, default=60):
     try:
         return max(0, min(100, int(float(value))))
@@ -405,7 +635,7 @@ def _score(value, default=60):
 
 
 def _in_source(name, context, source_blob):
-    """self-verification：实体名或原文证据必须真的出现在转写/画面文字里。"""
+    """self-verification：实体名或原文证据必须真的出现在字幕转写/画面文字里。"""
     name_n = _norm(name)
     if len(name_n) >= 2 and name_n in source_blob:
         return True
@@ -418,28 +648,40 @@ def _in_source(name, context, source_blob):
 def summarize(vid, save=True):
     """执行总结；成功时写入 summaries 表并返回 dict。
     步骤6：长视频自动走分层（map-reduce），短视频保持原单次调用。
+
+    进入时钉住本次尝试所属的结果轮次：LLM 调用可能在途很久，期间任务若被
+    重处理/重建/删除，轮次校验会让这次结果无法落库（返回的 dict 只是本次
+    计算的产物，调用方应以 db.result_epoch 复核后再当作当前结果使用）。
     """
+    epoch = db.summary_attempt_epoch(vid)
     total_started = time.monotonic()
     timings = {"search_ms": 0, "map_ms": 0, "reduce_ms": 0}
-    # 判断是否需要分层
+    # 判断是否需要分层：字幕转写、画面文字、画面语义合计的条目数与字符数都计入
     tl = db.get_timeline(vid)
     segs = tl["segments"]
-    total_chars = sum(len(s.get("text") or "") for s in segs)
-    layered = len(segs) > LAYER_SEG_THRESHOLD or total_chars > LAYER_CHAR_THRESHOLD
+    ocrs = tl["ocr"]
+    visual = tl.get("visual", [])
+    asr_chars = sum(len(s.get("text") or "") for s in segs)
+    ocr_chars = sum(len(b.get("text") or "") for b in ocrs)
+    visual_chars = sum(len(b.get("text") or "") + len(b.get("verbatim") or "") for b in visual)
+    total_chars = asr_chars + ocr_chars + visual_chars
+    total_items = len(segs) + len(ocrs) + len(visual)
+    input_version = input_digest(tl)
+    layered = total_items > LAYER_SEG_THRESHOLD or total_chars > LAYER_CHAR_THRESHOLD
     asr_override = None
     map_ok = 0
     degraded = False
     chunks = []
     if layered:
-        chunks = _split_chunks(segs, tl["ocr"])
+        chunks = _split_chunks(segs, ocrs, visual)
         if chunks:
             map_started = time.monotonic()
             asr_override, _, map_ok = _map_chunks(chunks)
             timings["map_ms"] = round((time.monotonic() - map_started) * 1000)
-            # 降级保护：成功片不足一半时，分层结果不可信，改用全量均匀采样文本
+            # 降级保护：成功片不足一半时，分层结果不可信，改用三通道合并均匀采样
             # （仍覆盖开头/中间/结尾，优于原 segs[:600] 的纯头部截断）
             if map_ok < max(1, len(chunks) // 2):
-                asr_override = _uniform_sample_text(segs)
+                asr_override = _uniform_sample_input(segs, ocrs, visual)
                 degraded = True
     prompt, sources = _build_prompt(vid, asr_override=asr_override, timings=timings)
     reduce_started = time.monotonic()
@@ -449,15 +691,15 @@ def summarize(vid, save=True):
         {"role": "user", "content": prompt},
     ])
     try:
-        data = _parse_llm_json(content)
+        data = _parse_summary(content)
     except SummarizeError:
         parse_retries += 1
-        # 偶发输出截断：重来一次，明确要求完整 JSON
+        # 偶发输出截断/夹带解释文字：重来一次，明确要求完整 JSON
         content, model, provider = _call_llm([
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": prompt + "\n上次输出不是合法 JSON，请只输出一个完整、合法的 JSON 对象，不要省略引号或括号。"},
         ])
-        data = _parse_llm_json(content)
+        data = _parse_summary(content)
     timings["reduce_ms"] = round((time.monotonic() - reduce_started) * 1000)
 
     def arr(k):
@@ -468,6 +710,7 @@ def summarize(vid, save=True):
     source_blob = _norm(" ".join(
         [s.get("text", "") for s in tl["segments"]]
         + [b.get("text", "") for b in tl["ocr"]]
+        + [b.get("text", "") + " " + b.get("verbatim", "") for b in tl.get("visual", [])]
         + [e.get("value", "") for e in tl["entities"]]
     ))
 
@@ -479,7 +722,7 @@ def summarize(vid, save=True):
         if not name:
             continue
         etype = str(e.get("type") or "term").lower()
-        if etype not in ("person", "company", "ai", "term", "tool"):
+        if etype not in ENTITY_TYPES:
             etype = "term"
         score = _score(e.get("score"), 60)
         context = str(e.get("context") or "")
@@ -494,7 +737,8 @@ def summarize(vid, save=True):
         except Exception:
             t = 0.0
         entities.append({"type": etype, "name": name[:40], "context": context[:60],
-                         "evidence": str(e.get("evidence") or "")[:80], "t": t, "score": score})
+                         "evidence": str(e.get("evidence") or "")[:80], "t": t,
+                         "score": score, "url": normalize_entity_url(e.get("url"))})
     entities.sort(key=lambda x: (-x["score"], x["t"]))
     entities = entities[:12]
 
@@ -540,6 +784,10 @@ def summarize(vid, save=True):
                     "dropped": dropped, "rule": "证据校验 + 0-100 重要性评分",
                     "layered": bool(layered), "degraded": degraded,
                     "segments_total": len(segs), "chars_total": total_chars,
+                    "ocr_total": len(ocrs), "visual_total": len(visual),
+                    "input_digest": input_version,
+                    "asr_chars": asr_chars, "ocr_chars": ocr_chars, "visual_chars": visual_chars,
+                    "input_items": total_items,
                     **timings, "total_ms": round((time.monotonic() - total_started) * 1000),
                     "parse_retries": parse_retries,
                     "chunks_total": len(chunks), "chunks_ok": map_ok},
@@ -549,23 +797,39 @@ def summarize(vid, save=True):
         "status": "done",
     }
     if save:
-        db.save_summary(vid, result)
+        db.save_summary(vid, dict(result, epoch=epoch) if epoch is not None else result)
     return result
 
 
 def summarize_async(vid):
     """供流水线调用：失败只记录，不抛异常阻断任务完成。
     步骤7：若手动总结正在进行（拿到锁失败），跳过自动总结，避免重复扣费。
-    返回契约：成功=summarize() 的结果；锁被占用={"status":"skipped","error":""}；
-    真实失败=None（失败原因已落库），调用方用 status 区分「跳过」与「失败」。
+    返回契约：成功=summarize() 的结果；锁被占用或结果属于已作废的旧轮次=
+    {"status":"skipped","error":""}；真实失败=None（失败原因已落库）。
+    任务已删除时直接返回 skipped，不发起任何 LLM 调用。
     """
     lock = summary_lock(vid)
     if not lock.acquire(blocking=False):
         return {"status": "skipped", "error": ""}
+    epoch = None
     try:
-        return summarize(vid)
+        v = db.get(vid)
+        if not v:                              # 任务已删除：不启动总结
+            return {"status": "skipped", "error": ""}
+        epoch = int(v.get("result_epoch") or 0)
+        if db.start_summary(vid, expected_epoch=epoch) is None:
+            return {"status": "skipped", "error": ""}   # 检查后轮次已推进
+        result = summarize(vid)
+        if db.result_epoch(vid) != epoch:
+            return {"status": "skipped", "error": ""}
+        return result
     except Exception as e:
-        db.save_summary(vid, {"status": "failed", "error": friendly_error(e), "model": "", "provider": ""})
+        # 总结期间任务被重处理/重建/删除：失败也不落库（save_summary 的轮次校验
+        # 会拒绝），并按可识别的 skipped 返回，绝不把新轮次标成失败
+        if epoch is not None and db.result_epoch(vid) != epoch:
+            return {"status": "skipped", "error": ""}
+        db.save_summary(vid, {"status": "failed", "error": friendly_error(e),
+                              "model": "", "provider": "", "epoch": epoch})
         return None
     finally:
         lock.release()

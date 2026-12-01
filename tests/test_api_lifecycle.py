@@ -3,6 +3,8 @@
 
 只使用临时数据库与临时目录，外部依赖全部 mock；不联网、不启动服务。
 """
+import asyncio
+import json
 import os
 import queue
 import sys
@@ -129,6 +131,151 @@ class DbUpdateTest(_ApiTestBase):
         self.assertEqual((v["status"], v["stage"], v["progress"]), ("processing", "重试中", 10))
 
 
+class QueuePositionTest(_ApiTestBase):
+    def test_list_uses_one_fifo_snapshot_for_queue_count_and_positions(self):
+        running = self._create(status="processing", source="local://queue-running")
+        first = self._create(status="pending", source="local://queue-first")
+        second = self._create(status="pending", source="local://queue-second")
+        old_queue = main.worker._q
+        real_queue = queue.Queue()
+        main.worker._q = real_queue
+        self.addCleanup(setattr, main.worker, "_q", old_queue)
+        real_queue.put(first)
+        real_queue.put(second)
+
+        result = main.list_videos()
+        by_id = {row["id"]: row for row in result["items"]}
+
+        self.assertEqual(result["queue"], 2)
+        self.assertEqual(by_id[first]["queue_position"], 1)
+        self.assertEqual(by_id[second]["queue_position"], 2)
+        self.assertIsNone(by_id[running]["queue_position"])
+
+    def test_list_skips_paused_deleted_and_running_entries_in_one_snapshot(self):
+        paused = self._create(status="paused", source="local://q-paused")
+        deleted = self._create(status="pending", source="local://q-deleted")
+        running = self._create(status="processing", source="local://q-running")
+        first = self._create(status="pending", source="local://q-first")
+        second = self._create(status="pending", source="local://q-second")
+        with db.conn() as conn:
+            conn.execute("DELETE FROM videos WHERE id=?", (deleted,))
+
+        old_queue = main.worker._q
+        real_queue = queue.Queue()
+        main.worker._q = real_queue
+        self.addCleanup(setattr, main.worker, "_q", old_queue)
+        # running 重复出现：执行中“继续”会把它重新入队，但它并不是在等待
+        for vid in (paused, deleted, running, first, running, second):
+            real_queue.put(vid)
+
+        started, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def process(vid):
+            started.set()
+            release.wait(5)
+
+        with mock.patch.object(pipeline, "process", side_effect=process):
+            thread = threading.Thread(target=main.worker._handle, args=(running,), daemon=True)
+            thread.start()
+            self.assertTrue(started.wait(5), "worker 未在 5s 内开始执行")
+            try:
+                result = main.list_videos()
+                positions = {row["id"]: row["queue_position"] for row in result["items"]}
+                self.assertEqual(result["queue"], 2)
+                self.assertEqual(main.worker.pending(), 2)
+                self.assertEqual(positions[first], 1)
+                self.assertEqual(positions[second], 2)
+                self.assertIsNone(positions[paused])
+                self.assertIsNone(positions[running])
+                self.assertNotIn(deleted, positions)
+            finally:
+                release.set()
+                thread.join(5)
+        self.assertFalse(thread.is_alive(), "worker 线程未在 5s 内结束")
+
+
+class StartupRecoveryTest(_ApiTestBase):
+    """服务重启恢复：活跃任务落 interrupted，辅助模块不能残留 pending/running。"""
+
+    def _restart(self):
+        with mock.patch.object(main.worker, "start"):
+            main._startup()
+
+    def test_restart_cancels_leftover_running_aux_modules(self):
+        vid = self._create(status="processing")
+        db.update(vid, ocr_status="running", ocr_error=None,
+                  vision_status="running", vision_error=None)
+
+        self._restart()
+
+        v = db.get(vid)
+        self.assertEqual(v["status"], "interrupted")
+        self.assertEqual(v["ocr_status"], "cancelled")
+        self.assertEqual(v["vision_status"], "cancelled")
+        self.assertIn("服务重启", v["ocr_error"])
+        self.assertIn("服务重启", v["vision_error"])
+
+    def test_restart_cancels_pending_aux_modules(self):
+        vid = self._create(status="downloading")   # 建表默认就是 pending
+        self.assertEqual(db.get(vid)["ocr_status"], "pending")
+
+        self._restart()
+
+        v = db.get(vid)
+        self.assertEqual(v["status"], "interrupted")
+        self.assertEqual(v["ocr_status"], "cancelled")
+        self.assertEqual(v["vision_status"], "cancelled")
+        self.assertTrue(v["ocr_error"])
+        self.assertTrue(v["vision_error"])
+
+    def test_restart_keeps_closed_aux_modules_and_their_errors(self):
+        vid = self._create(status="processing")
+        db.update(vid, ocr_status="skipped", vision_status="partial",
+                  vision_error="画面语义转写部分完成")
+
+        self._restart()
+
+        v = db.get(vid)
+        self.assertEqual(v["status"], "interrupted")
+        self.assertEqual(v["ocr_status"], "skipped")
+        self.assertIsNone(v["ocr_error"])
+        self.assertEqual(v["vision_status"], "partial")
+        self.assertEqual(v["vision_error"], "画面语义转写部分完成")
+
+    def test_restart_cancels_legacy_unset_aux_modules(self):
+        vid = self._create(status="processing")
+        with db.conn() as conn:                     # 旧库补列后遗留的 NULL
+            conn.execute("UPDATE videos SET ocr_status=NULL, vision_status=NULL WHERE id=?", (vid,))
+
+        self._restart()
+
+        v = db.get(vid)
+        self.assertEqual(v["status"], "interrupted")
+        self.assertEqual(v["ocr_status"], "cancelled")
+        self.assertEqual(v["vision_status"], "cancelled")
+        self.assertTrue(v["ocr_error"])
+        self.assertTrue(v["vision_error"])
+
+    def test_restart_does_not_touch_done_or_failed_history(self):
+        done = self._create(status="done", source="local://startup-done")
+        db.update(done, stage="已完成", error=None,
+                  ocr_status="running", vision_status="running")
+        failed = self._create(status="failed", source="local://startup-failed")
+        db.update(failed, stage="字幕转写失败", error="上次失败原因",
+                  ocr_status="pending", vision_status="running")
+
+        self._restart()
+
+        d = db.get(done)
+        self.assertEqual((d["status"], d["stage"], d["ocr_status"], d["vision_status"]),
+                         ("done", "已完成", "running", "running"))
+        f = db.get(failed)
+        self.assertEqual((f["status"], f["stage"], f["error"]),
+                         ("failed", "字幕转写失败", "上次失败原因"))
+        self.assertEqual((f["ocr_status"], f["vision_status"]), ("pending", "running"))
+
+
 class ProceedReprocessAtomicTest(_ApiTestBase):
     def test_concurrent_continue_enqueues_exactly_once(self):
         vid = self._create(status="interrupted")
@@ -154,6 +301,65 @@ class ProceedReprocessAtomicTest(_ApiTestBase):
         self.assertEqual(errors[0].status_code, 409)
         self.assertEqual(submitted, [vid])
         self.assertEqual(db.get(vid)["status"], "processing")
+
+    def test_reprocess_pins_latest_global_options_as_custom(self):
+        vid = self._create(status="done")
+        db.save_settings({"asr_enabled": False, "ocr_enabled": True,
+                          "vision_enabled": True, "diarization_enabled": False})
+        with mock.patch.object(main.worker, "submit"):
+            main.reprocess(vid, main.ReprocessReq())
+        row = db.get(vid)
+        self.assertEqual((row["asr_enabled"], row["ocr_enabled"],
+                          row["vision_enabled"], row["diarization_enabled"]),
+                         (0, 1, 1, 0))
+        self.assertEqual(row["options_customized"], 1)
+
+    def test_reprocess_keeps_custom_options_when_omitted(self):
+        vid = self._create(status="done")
+        db.update(vid, asr_enabled=1, ocr_enabled=0,
+                  vision_enabled=1, diarization_enabled=0)
+        with mock.patch.object(main.worker, "submit"):
+            main.reprocess(vid, main.ReprocessReq())
+        row = db.get(vid)
+        self.assertEqual((row["asr_enabled"], row["ocr_enabled"],
+                          row["vision_enabled"], row["diarization_enabled"]),
+                         (1, 0, 1, 0))
+        self.assertEqual(row["options_customized"], 1)
+
+    def test_force_create_clears_task_option_customization(self):
+        local = os.path.join(self.temp.name, "customized.mp4")
+        with open(local, "wb") as f:
+            f.write(b"fake video")
+        with mock.patch.object(main.worker, "submit"):
+            created = main.create(main.CreateReq(url=local))
+        vid = created["id"]
+        self.vids.append(vid)
+        db.update(vid, status="done", asr_enabled=1, ocr_enabled=0,
+                  vision_enabled=1, diarization_enabled=0)
+        self.assertEqual(db.get(vid)["options_customized"], 1)
+
+        with mock.patch.object(main.worker, "submit"):
+            main.create(main.CreateReq(url=local, force=True))
+        row = db.get(vid)
+        self.assertEqual((row["asr_enabled"], row["ocr_enabled"],
+                          row["vision_enabled"], row["diarization_enabled"]),
+                         (None, None, None, None))
+        self.assertEqual(row["options_customized"], 0)
+
+    def test_new_task_has_no_local_option_overrides(self):
+        local = os.path.join(self.temp.name, "plain.mp4")
+        with open(local, "wb") as f:
+            f.write(b"fake video")
+        with mock.patch.object(main.worker, "submit"):
+            created = main.create(main.CreateReq(
+                url=local, asr_enabled=False, ocr_enabled=True,
+                vision_enabled=False, diarization_enabled=False))
+        self.vids.append(created["id"])
+        row = db.get(created["id"])
+        self.assertEqual((row["asr_enabled"], row["ocr_enabled"],
+                          row["vision_enabled"], row["diarization_enabled"]),
+                         (None, None, None, None))
+        self.assertEqual(row["options_customized"], 0)
 
     def test_continue_on_running_task_returns_conflict(self):
         vid = self._create(status="processing")
@@ -316,6 +522,49 @@ class AutoSummaryEventTest(_ApiTestBase):
         self.assertEqual([e["status"] for e in summaries], ["running", "done"])
         self.assertEqual(summaries[-1]["error"], "自动总结失败")
 
+    def test_auto_summary_persists_running_and_start_before_generation(self):
+        vid = self._create(status="done")
+        observed = {}
+
+        def inspect(task_id):
+            observed.update(db.get_summary(task_id) or {})
+            return {"status": "done", "overview": "概要"}
+
+        q = events.subscribe(vid)
+        self.addCleanup(events.unsubscribe, vid, q)
+        with mock.patch.object(llm_summary, "summarize_async", side_effect=inspect):
+            pipeline._auto_summary(vid)
+        self.assertEqual(observed["status"], "running")
+        self.assertTrue(observed["started_at"])
+        running = next(e for e in self._drain(q)
+                       if e.get("type") == "summary" and e.get("status") == "running")
+        self.assertEqual(running["started_at"], observed["started_at"])
+
+
+class SummarySnapshotTest(_ApiTestBase):
+    def test_sse_first_frame_contains_current_video_and_summary_state(self):
+        vid = self._create(status="done")
+        db.update(vid, stage="已完成", progress=100)
+        db.save_summary(vid, {"status": "done", "overview": "已保存概要",
+                              "started_at": "2026-11-29 10:00:00"})
+        request = mock.Mock()
+        request.is_disconnected = mock.AsyncMock(return_value=True)
+
+        async def collect():
+            response = await main.video_events(vid, request)
+            return [chunk async for chunk in response.body_iterator]
+
+        chunks = asyncio.run(collect())
+        payloads = [json.loads(line[6:]) for chunk in chunks
+                    for line in chunk.splitlines() if line.startswith("data: ")]
+        self.assertEqual(payloads[0]["type"], "snapshot")
+        self.assertEqual(payloads[0]["id"], vid)
+        self.assertEqual(payloads[0]["status"], "done")
+        self.assertEqual(payloads[0]["stage"], "已完成")
+        self.assertEqual(payloads[0]["progress"], 100)
+        self.assertEqual(payloads[0]["summary"]["status"], "done")
+        self.assertEqual(payloads[0]["summary"]["started_at"], "2026-11-29 10:00:00")
+
 
 class RemovedRouteTest(unittest.TestCase):
     def test_unused_routes_are_not_registered(self):
@@ -324,6 +573,44 @@ class RemovedRouteTest(unittest.TestCase):
                           if getattr(route, "path", "") == "/api/videos/{vid}/summary"
                           and "DELETE" in getattr(route, "methods", set())]
         self.assertEqual(summary_delete, [])
+
+
+class HealthzTest(unittest.TestCase):
+    """启动脚本依赖的固定服务标识：GET /healthz。"""
+
+    def _get(self, path="/healthz"):
+        messages = []
+
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message):
+            messages.append(message)
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode("ascii"),
+            "query_string": b"",
+            "root_path": "",
+            "headers": [(b"host", b"127.0.0.1:8000")],
+            "server": ("127.0.0.1", 8000),
+            "client": ("127.0.0.1", 12345),
+        }
+        asyncio.run(main.app(scope, receive, send))
+        status = next(m["status"] for m in messages if m["type"] == "http.response.start")
+        body = b"".join(m.get("body", b"") for m in messages
+                        if m["type"] == "http.response.body")
+        return status, json.loads(body)
+
+    def test_healthz_returns_fixed_service_identifier(self):
+        status, payload = self._get()
+        self.assertEqual(status, 200)
+        self.assertEqual(payload, {"service": "video-asr", "status": "ok"})
 
 
 if __name__ == "__main__":

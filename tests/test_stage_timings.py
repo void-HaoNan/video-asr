@@ -67,8 +67,11 @@ class StageTimingPipelineTest(unittest.TestCase):
 
     def test_pipeline_records_all_stages_and_api_returns_objects(self):
         with mock.patch.object(pipeline, "load_config", return_value=self.cfg), \
+                mock.patch.object(pipeline, "probe_streams", return_value=[{"codec_type": "audio"}]), \
                 mock.patch.object(pipeline, "probe_duration", return_value=60.0), \
                 mock.patch.object(pipeline.metadata, "cover_from_video", return_value=None), \
+                mock.patch.object(pipeline.ocr_frames, "sample_changed_frames",
+                                  return_value=([], 5.0, 60.0)), \
                 mock.patch.object(pipeline, "extract_audio", return_value="audio.wav"), \
                 mock.patch.object(pipeline.asr_config, "resolve", return_value={"backend": "local"}), \
                 mock.patch.object(pipeline, "transcribe", return_value={
@@ -77,13 +80,14 @@ class StageTimingPipelineTest(unittest.TestCase):
                 mock.patch.object(pipeline.ocr_frames, "run_ocr", return_value={
                     "status": "ok", "blocks": [], "error": None
                 }), \
-                mock.patch.object(pipeline.threading, "Thread"):
+                mock.patch.object(pipeline, "_auto_summary"):
             pipeline.process(self.vid)
 
         row = db.get(self.vid)
         self.assertEqual(row["status"], "done")
         timings = json.loads(row["stage_timings"])
-        self.assertEqual(set(timings), {"download", "extract_audio", "asr", "diarize", "ocr", "finalize"})
+        self.assertEqual(set(timings), {"download", "extract_audio", "asr", "diarize",
+                                        "frames", "ocr", "vision", "finalize"})
         self.assertTrue(all(isinstance(value, int) and value >= 0 for value in timings.values()))
         listed = db.list_videos()[0]
         self.assertEqual(listed["stage_timings"], timings)
@@ -95,8 +99,11 @@ class DiarizationDefaultTest(StageTimingPipelineTest):
     def test_missing_diarization_config_never_constructs_engine(self):
         self.cfg.pop("diarization")
         with mock.patch.object(pipeline, "load_config", return_value=self.cfg), \
+                mock.patch.object(pipeline, "probe_streams", return_value=[{"codec_type": "audio"}]), \
                 mock.patch.object(pipeline, "probe_duration", return_value=60.0), \
                 mock.patch.object(pipeline.metadata, "cover_from_video", return_value=None), \
+                mock.patch.object(pipeline.ocr_frames, "sample_changed_frames",
+                                  return_value=([], 5.0, 60.0)), \
                 mock.patch.object(pipeline, "extract_audio", return_value="audio.wav"), \
                 mock.patch.object(pipeline.asr_config, "resolve", return_value={"backend": "local"}), \
                 mock.patch.object(pipeline, "transcribe", return_value={
@@ -104,7 +111,7 @@ class DiarizationDefaultTest(StageTimingPipelineTest):
                 }), \
                 mock.patch.object(pipeline.ocr_frames, "run_ocr", return_value={
                     "status": "ok", "blocks": [], "error": None
-                }), mock.patch.object(pipeline.threading, "Thread"), \
+                }), mock.patch.object(pipeline, "_auto_summary"), \
                 mock.patch.object(pipeline, "Diarizer") as diarizer:
             pipeline.process(self.vid)
         diarizer.assert_not_called()

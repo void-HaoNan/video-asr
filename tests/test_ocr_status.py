@@ -58,12 +58,17 @@ class OcrStatusTest(unittest.TestCase):
             return asr_value
 
         with mock.patch.object(pipeline, "load_config", return_value=self.cfg), \
+                mock.patch.object(pipeline, "probe_streams", return_value=[{"codec_type": "audio"}]), \
                 mock.patch.object(pipeline, "probe_duration", return_value=60.0), \
                 mock.patch.object(pipeline.metadata, "cover_from_video", return_value=None), \
+                mock.patch.object(pipeline.ocr_frames, "sample_changed_frames",
+                                  return_value=([], 5.0, 60.0)), \
                 mock.patch.object(pipeline, "extract_audio", return_value="audio.wav"), \
-                mock.patch.object(pipeline.asr_config, "resolve", return_value={"backend": "local"}), \
+                mock.patch.object(pipeline.asr_config, "resolve", return_value={
+                    "backend": "doubao" if asr_value.get("backend") == "doubao"
+                    or asr_value.get("fallback_from") == "doubao" else "local"}), \
                 mock.patch.object(pipeline, "transcribe", side_effect=run_asr), \
-                ocr_patch, mock.patch.object(pipeline.threading, "Thread"):
+                ocr_patch, mock.patch.object(pipeline, "_auto_summary"):
             pipeline.process(self.vid)
         return db.get(self.vid), events.recent(self.vid)
 
@@ -95,12 +100,17 @@ class OcrStatusTest(unittest.TestCase):
     def test_enabled_cloud_speakers_do_not_run_local_diarization(self):
         db.save_settings({"diarization_enabled": True})
         self.cfg["diarization"] = {"segmentation_model": "seg", "embedding_model": "emb"}
-        with mock.patch.object(pipeline, "Diarizer") as diarizer:
+        with mock.patch.object(pipeline, "Diarizer") as diarizer, \
+                mock.patch.object(pipeline.speaker_names, "resolve_names",
+                                  return_value={}) as resolve:
             self._run(asr_result={
                 "backend": "doubao",
                 "segments": [{"start": 0.0, "end": 1.0, "text": "hello", "speaker": "1"}],
             })
         diarizer.assert_not_called()
+        resolve.assert_called_once()
+        self.assertEqual(resolve.call_args.args[0], self.vid)
+        self.assertEqual(resolve.call_args.args[1][0]["speaker"], "1")
         self.assertEqual(db.get_timeline(self.vid)["segments"][0]["speaker"], "1")
 
     def test_disabled_ocr_is_explicitly_skipped(self):

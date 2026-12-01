@@ -6,6 +6,7 @@
 import contextlib
 import io
 import os
+import queue
 import sys
 import tempfile
 import threading
@@ -103,6 +104,16 @@ class WorkerProtocolTest(unittest.TestCase):
                 worker._loop()
         return stderr.getvalue()
 
+    def _use_queue(self, items):
+        """用真实 queue.Queue 替换录队列：pending_ids 需要真实的队列锁与快照。"""
+        q = queue.Queue()
+        for vid in items:
+            q.put(vid)
+        old = worker._q
+        worker._q = q
+        self.addCleanup(setattr, worker, "_q", old)
+        return q
+
     # ---------------------------------------------------------------- 队列去重
     def test_submit_dedupes_same_video_while_queued(self):
         vid = self._task("pending")
@@ -131,6 +142,56 @@ class WorkerProtocolTest(unittest.TestCase):
 
         self.assertEqual(calls, [vid])
         self.assertEqual(worker._q.done, 1)
+
+    # ------------------------------------------------------ 等待队列快照语义
+    def test_pending_ids_skip_deleted_and_paused_entries(self):
+        paused = self._task("paused")
+        deleted = self._task("pending")
+        queued = self._task("pending")
+        with db.conn() as conn:
+            conn.execute("DELETE FROM videos WHERE id=?", (deleted,))
+        self._use_queue([paused, deleted, queued])
+
+        # 暂停/删除的任务还在队列里，但不会再执行，不能显示成排队等待
+        self.assertEqual(worker.pending_ids(), [queued])
+        self.assertEqual(worker.pending(), 1)
+
+    def test_pending_ids_dedupe_repeated_queue_entries(self):
+        vid = self._task("pending")
+        self._use_queue([vid, vid])
+
+        self.assertEqual(worker.pending_ids(), [vid])
+        self.assertEqual(worker.pending(), 1)
+
+    def test_pending_ids_hide_running_video_even_if_requeued(self):
+        vid = self._task("processing")
+        q = self._use_queue([vid])
+        observed = {}
+
+        def process(task_id):
+            q.put(task_id)                 # 执行中“继续”：vid 被重新入队
+            observed["during"] = worker.pending_ids()
+
+        with mock.patch.object(worker.pipeline, "process", side_effect=process):
+            worker._handle(vid)
+
+        # 正在执行的 vid 不算等待；执行结束后重新入队的那一份才可见
+        self.assertEqual(observed["during"], [])
+        self.assertEqual(worker.pending_ids(), [vid])
+
+    def test_pending_ids_restore_video_after_aborted_execution(self):
+        vid = self._task("processing")
+        self._use_queue([vid])
+
+        class _Boom(BaseException):
+            pass
+
+        with mock.patch.object(worker.pipeline, "process", side_effect=_Boom()):
+            with self.assertRaises(_Boom):
+                worker._handle(vid)
+
+        # 异常逃逸也要解除“正在执行”标记，否则该 vid 会永久从队列视图消失
+        self.assertEqual(worker.pending_ids(), [vid])
 
     # ------------------------------------------------------------ 状态入口守卫
     def test_worker_skips_non_runnable_statuses(self):
@@ -218,6 +279,50 @@ class WorkerProtocolTest(unittest.TestCase):
 
         self.assertIn("模拟事件发布失败", stderr)
         self.assertEqual(db.get(healthy)["status"], "pending")
+
+    def test_done_commit_staging_failure_keeps_done_and_new_results(self):
+        vid = self._task("processing")
+        self._seed_staging(vid)
+
+        def process(task_id):
+            db.append_segment(task_id, {"start": 2.0, "end": 3.0, "text": "新结果"}, 0)
+            db.update(task_id, status="done", progress=100)
+
+        stderr = io.StringIO()
+        with mock.patch.object(worker.pipeline, "process", side_effect=process), \
+                mock.patch.object(worker.db, "commit_staging",
+                                  side_effect=RuntimeError("模拟提交备份失败")), \
+                contextlib.redirect_stderr(stderr):
+            worker._handle(vid)
+
+        # done 已落库：提交失败只记录，不回滚新结果、不改写状态
+        self.assertEqual(db.get(vid)["status"], "done")
+        self.assertEqual([r["text"] for r in db.segments_since(vid)], ["新结果"])
+        self.assertIn("模拟提交备份失败", stderr.getvalue())
+
+    def test_done_has_staging_failure_keeps_done_and_new_results(self):
+        vid = self._task("processing")
+        self._seed_staging(vid)
+        real_has_staging = db.has_staging
+
+        def probe_once(task_id):
+            if task_id == vid:
+                raise RuntimeError("模拟查询备份失败")
+            return real_has_staging(task_id)
+
+        def process(task_id):
+            db.append_segment(task_id, {"start": 2.0, "end": 3.0, "text": "新结果"}, 0)
+            db.update(task_id, status="done", progress=100)
+
+        stderr = io.StringIO()
+        with mock.patch.object(worker.pipeline, "process", side_effect=process), \
+                mock.patch.object(worker.db, "has_staging", side_effect=probe_once), \
+                contextlib.redirect_stderr(stderr):
+            worker._handle(vid)
+
+        self.assertEqual(db.get(vid)["status"], "done")
+        self.assertEqual([r["text"] for r in db.segments_since(vid)], ["新结果"])
+        self.assertIn("模拟查询备份失败", stderr.getvalue())
 
     def test_worker_loop_survives_base_exception_from_handler(self):
         class _Boom(BaseException):
@@ -346,6 +451,7 @@ class WorkerProtocolTest(unittest.TestCase):
                 outcome["exc"] = exc
 
         with mock.patch.object(pipeline, "load_config", return_value={}), \
+                mock.patch.object(pipeline, "probe_streams", return_value=[{"codec_type": "audio"}]), \
                 mock.patch.object(pipeline, "probe_duration", side_effect=fake_probe), \
                 mock.patch.object(pipeline.metadata, "cover_from_video", return_value=None), \
                 mock.patch.object(pipeline, "extract_audio",
@@ -434,6 +540,7 @@ class WorkerProtocolTest(unittest.TestCase):
         with mock.patch.object(pipeline, "load_config", return_value={}), \
                 mock.patch.object(pipeline, "download",
                                   side_effect=AssertionError("已有产物时不应重新下载")), \
+                mock.patch.object(pipeline, "probe_streams", return_value=[{"codec_type": "audio"}]), \
                 mock.patch.object(pipeline, "probe_duration", side_effect=_Stop):
             with self.assertRaises(_Stop):
                 pipeline.process(vid)
@@ -455,7 +562,6 @@ class WorkerProtocolTest(unittest.TestCase):
 
         fake_diarizer = mock.Mock()
         fake_diarizer.return_value.run.return_value = []
-        fake_thread = mock.Mock()
         cfg = {
             "download": {"format": "bv*+ba/b"},
             "paths": {"models": self.temp.name},
@@ -465,6 +571,7 @@ class WorkerProtocolTest(unittest.TestCase):
         }
         with mock.patch.object(pipeline, "load_config", return_value=cfg), \
                 mock.patch.object(pipeline, "download", return_value=(video, "local")), \
+                mock.patch.object(pipeline, "probe_streams", return_value=[{"codec_type": "audio"}]), \
                 mock.patch.object(pipeline, "probe_duration", return_value=60.0), \
                 mock.patch.object(pipeline.metadata, "cover_from_video", return_value=None), \
                 mock.patch.object(pipeline, "extract_audio",
@@ -477,7 +584,6 @@ class WorkerProtocolTest(unittest.TestCase):
                 mock.patch.object(pipeline.ocr_frames, "run_ocr",
                                   return_value={"blocks": [], "status": "skipped"}), \
                 mock.patch.object(pipeline, "_auto_summary"), \
-                mock.patch.object(pipeline.threading, "Thread", fake_thread), \
                 mock.patch.object(pipeline.db, "update", side_effect=spy_update):
             pipeline.process(vid)
 
@@ -511,6 +617,7 @@ class WorkerProtocolTest(unittest.TestCase):
         }
         with mock.patch.object(pipeline, "load_config", return_value=cfg), \
                 mock.patch.object(pipeline, "download", return_value=(video, "local")), \
+                mock.patch.object(pipeline, "probe_streams", return_value=[{"codec_type": "audio"}]), \
                 mock.patch.object(pipeline, "probe_duration", return_value=60.0), \
                 mock.patch.object(pipeline.metadata, "cover_from_video", return_value=None), \
                 mock.patch.object(pipeline, "extract_audio",
@@ -523,7 +630,6 @@ class WorkerProtocolTest(unittest.TestCase):
                 mock.patch.object(pipeline.ocr_frames, "run_ocr",
                                   return_value={"blocks": [], "status": "skipped"}), \
                 mock.patch.object(pipeline, "_auto_summary"), \
-                mock.patch.object(pipeline.threading, "Thread", mock.Mock()), \
                 mock.patch.object(pipeline.events, "publish", side_effect=pause_on_extras):
             worker._handle(vid)
 
@@ -535,6 +641,65 @@ class WorkerProtocolTest(unittest.TestCase):
         self.assertTrue(worker.resume(vid))
         self.assertEqual(worker._q.items, [vid])
         self.assertEqual(db.get(vid)["status"], "processing")
+
+    def test_pause_in_final_window_neither_broadcasts_done_nor_summarizes(self):
+        vid = self._task("processing")
+        self._seed_staging(vid)
+        video = os.path.join(self.temp.name, "work", vid, "source.mp4")
+        with open(video, "wb") as file:
+            file.write(b"fake video")
+        db.update(vid, video_path=video, platform="local")
+
+        real_update = db.update
+        pause_hit = {}
+
+        def pause_before_done_write(task_id, **fields):
+            # 暂停恰好落在最后一个检查点之后、done 落库之前
+            if fields.get("status") == "done":
+                pause_hit["ok"] = control.pause(task_id)
+            return real_update(task_id, **fields)
+
+        fake_diarizer = mock.Mock()
+        fake_diarizer.return_value.run.return_value = []
+        cfg = {
+            "download": {"format": "bv*+ba/b"},
+            "paths": {"models": self.temp.name},
+            "ocr": {"enabled": False},
+            "diarization": {"enabled": True, "segmentation_model": "seg",
+                            "embedding_model": "emb", "threshold": 0.5},
+        }
+        with mock.patch.object(pipeline, "load_config", return_value=cfg), \
+                mock.patch.object(pipeline, "download", return_value=(video, "local")), \
+                mock.patch.object(pipeline, "probe_streams", return_value=[{"codec_type": "audio"}]), \
+                mock.patch.object(pipeline, "probe_duration", return_value=60.0), \
+                mock.patch.object(pipeline.metadata, "cover_from_video", return_value=None), \
+                mock.patch.object(pipeline, "extract_audio",
+                                  return_value=os.path.join(self.temp.name, "work", vid, "audio.wav")), \
+                mock.patch.object(pipeline.asr_config, "resolve", return_value={"backend": "local"}), \
+                mock.patch.object(pipeline, "transcribe",
+                                  return_value={"segments": [{"start": 0.0, "end": 1.0, "text": "hi"}],
+                                                "backend": "local"}), \
+                mock.patch.object(pipeline, "Diarizer", fake_diarizer), \
+                mock.patch.object(pipeline.ocr_frames, "run_ocr",
+                                  return_value={"blocks": [], "status": "skipped"}), \
+                mock.patch.object(pipeline, "_auto_summary") as auto_summary, \
+                mock.patch.object(pipeline.db, "update", side_effect=pause_before_done_write):
+            worker._handle(vid)
+
+        self.assertTrue(pause_hit.get("ok"), "测试必须先真实命中最终 done 前的暂停窗口")
+        v = db.get(vid)
+        self.assertEqual(v["status"], "paused")
+        self.assertIsNone(v["error"])
+        # 状态没变成 done：不得广播 done、不得启动自动总结、本轮结果不完整
+        self.assertFalse(any(e.get("type") == "done" for e in events.recent(vid)))
+        auto_summary.assert_not_called()
+        self.assertEqual(int(v["result_complete"] or 0), 0)
+        # 暂停保护仍生效：staging 保留，resume 能重新入队继续
+        self.assertTrue(db.has_staging(vid))
+        self.assertTrue(worker.resume(vid))
+        self.assertEqual(worker._q.items, [vid])
+        self.assertEqual(db.get(vid)["status"], "processing")
+
 
     def test_pipeline_asr_failure_yields_when_paused_before_handler(self):
         vid = self._task("processing")
@@ -556,11 +721,13 @@ class WorkerProtocolTest(unittest.TestCase):
         }
         with mock.patch.object(pipeline, "load_config", return_value=cfg), \
                 mock.patch.object(pipeline, "download", return_value=(video, "local")), \
+                mock.patch.object(pipeline, "probe_streams", return_value=[{"codec_type": "audio"}]), \
                 mock.patch.object(pipeline, "probe_duration", return_value=60.0), \
                 mock.patch.object(pipeline.metadata, "cover_from_video", return_value=None), \
                 mock.patch.object(pipeline, "extract_audio",
                                   return_value=os.path.join(self.temp.name, "work", vid, "audio.wav")), \
                 mock.patch.object(pipeline.asr_config, "resolve", return_value={"backend": "local"}), \
+                mock.patch.object(pipeline, "Diarizer"), \
                 mock.patch.object(pipeline, "transcribe", side_effect=transcribe_then_fail):
             with self.assertRaises(pipeline._Paused):
                 pipeline.process(vid)
@@ -586,11 +753,13 @@ class WorkerProtocolTest(unittest.TestCase):
         }
         with mock.patch.object(pipeline, "load_config", return_value=cfg), \
                 mock.patch.object(pipeline, "download", return_value=(video, "local")), \
+                mock.patch.object(pipeline, "probe_streams", return_value=[{"codec_type": "audio"}]), \
                 mock.patch.object(pipeline, "probe_duration", return_value=60.0), \
                 mock.patch.object(pipeline.metadata, "cover_from_video", return_value=None), \
                 mock.patch.object(pipeline, "extract_audio",
                                   return_value=os.path.join(self.temp.name, "work", vid, "audio.wav")), \
                 mock.patch.object(pipeline.asr_config, "resolve", return_value={"backend": "local"}), \
+                mock.patch.object(pipeline, "Diarizer"), \
                 mock.patch.object(pipeline, "transcribe",
                                   side_effect=pipeline.ASRError("模拟转写失败")):
             pipeline.process(vid)

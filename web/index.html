@@ -1,10 +1,10 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-theme="light" data-accent="blue">
+<html lang="zh-CN" data-theme="light" data-accent="miku">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>视频信息提取台</title>
-<link rel="icon" href="data:," />
+<link rel="icon" type="image/svg+xml" href="/brand.svg" />
 <link rel="stylesheet" href="app.css" />
 </head>
 <body>
@@ -21,67 +21,94 @@
   <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
   <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
   <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12m0 0 4-4m-4 4-4-4M4 17v3h16v-3"/></symbol>
+  <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></symbol>
 </svg>
 <header class="glass-nav">
-  <h1>视频信息提取台</h1>
-  <input id="url" placeholder="粘贴视频链接（抖音 / B站 / YouTube），或本地文件路径" aria-label="视频链接" />
+  <h1><img class="brand-mark" src="/brand.svg" alt="" width="24" height="24" /><span class="brand-text">视频信息提取台</span></h1>
+  <input id="url" name="url" type="url" inputmode="url" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="go" placeholder="粘贴视频链接（B站 / 抖音 / YouTube），或本地文件路径" aria-label="视频链接" />
   <button class="btn" id="go"><svg class="ico sm"><use href="#i-download"/></svg> 导入</button>
   <div class="top-actions">
     <button class="icon-btn" id="settingsBtn" aria-label="打开设置" title="设置" aria-haspopup="dialog" aria-expanded="false"><svg class="ico"><use href="#i-gear"/></svg></button>
   </div>
+</header>
 
-  <div class="settings glass-panel" id="settings" role="dialog" aria-label="设置面板">
-    <h3>设置 <button id="settingsClose" aria-label="关闭设置"><svg class="ico"><use href="#i-close"/></svg></button></h3>
+<div class="settings glass-panel" id="settings" role="dialog" aria-label="设置面板">
+  <h3>设置 <button id="settingsClose" aria-label="关闭设置"><svg class="ico"><use href="#i-close"/></svg></button></h3>
 
-    <div class="sec accent sec-base">基础设置</div>
-    <div class="card">
-      <div class="setting-row"><label class="switch" for="setWeb">联网检索背景资料 <input type="checkbox" id="setWeb" /></label><button class="hint-icon" type="button" data-tip="为总结补充公开背景资料，来源链接随总结展示。" aria-label="联网检索说明">!</button></div>
-      <div class="setting-row"><label class="switch" for="setDiarization">说话人分离 <input type="checkbox" id="setDiarization" /></label><button class="hint-icon" type="button" data-tip="默认关闭；开启后会增加处理时长。豆包使用云端标签，本地转写才运行本地分离。" aria-label="说话人分离说明">!</button></div>
-      <div class="setting-row"><label class="switch" for="setOcr">画面文字识别 <input type="checkbox" id="setOcr" /></label><button class="hint-icon" type="button" data-tip="识别视频画面中的文字；任务行可单独覆盖。" aria-label="画面识别说明">!</button></div>
+  <div class="sec accent sec-base">处理方式</div>
+  <div class="card task-options-card">
+    <div class="field"><label for="taskPreset">默认处理方式</label>
+      <select id="taskPreset" name="task_preset" aria-label="处理方式"></select>
     </div>
+    <fieldset class="task-custom" id="taskCustom">
+      <legend>处理项</legend>
+      <label><input type="checkbox" id="taskAsr" name="asr_enabled" checked><span>字幕转写</span></label>
+      <label><input type="checkbox" id="taskOcr" name="ocr_enabled"><span>画面文字转写</span></label>
+      <label><input type="checkbox" id="taskVision" name="vision_enabled"><span>画面语义转写</span></label>
+      <label><input type="checkbox" id="taskDiarization" name="diarization_enabled"><span>说话人分离</span></label>
+    </fieldset>
+    <div class="task-option-summary" id="taskOptionSummary" role="status"></div>
+  </div>
+
+  <div class="sec accent sec-base">基础设置</div>
+  <div class="card">
+    <div class="setting-row"><label class="switch" for="setWeb">联网检索背景资料 <input type="checkbox" id="setWeb" /></label><button class="hint-icon" type="button" data-tip="为总结补充公开背景资料，来源链接随总结展示。" aria-label="联网检索说明">!</button></div>
+    <div class="setting-row"><span title="视频信息提取台插件配对">插件配对</span><button class="btn ghost" id="setExtensionToken" type="button" aria-label="生成插件配对码">生成配对码</button></div>
+    <div class="field" id="extensionPairField" hidden><label for="extensionPairCode">插件配对码（仅本次显示）</label><input id="extensionPairCode" readonly /></div>
+  </div>
 
     <div class="sec accent sec-sum">AI 总结模型</div>
     <div class="card">
       <div class="field-row">
-        <div class="field"><label for="setProvider">服务商</label><select id="setProvider"><option value="deepseek">DeepSeek</option><option value="openai">OpenAI 兼容</option></select></div>
-        <div class="field"><label for="setModel">模型</label><input id="setModel" value="deepseek-chat" /></div>
+        <div class="field"><label for="setProvider">服务商</label><select id="setProvider" name="provider"></select></div>
+        <div class="field"><label for="setModel">模型</label><select id="setModel" name="model"></select></div>
       </div>
-      <div class="field"><label for="setBase">API 地址</label><input id="setBase" value="https://api.deepseek.com/v1" /></div>
-      <div class="field"><div class="field-label"><label for="setKey">API Key</label><button class="hint-icon" type="button" id="keyHint" data-tip="留空则使用已保存密钥或环境变量。" aria-label="总结密钥说明">!</button></div><input id="setKey" type="password" placeholder="sk-..." /></div>
+      <div class="field"><label for="setBase">API 地址</label><input id="setBase" name="api_base" value="https://api.deepseek.com/v1" autocomplete="off" spellcheck="false" /></div>
+      <button class="btn ghost" id="setModelFetch" type="button">获取模型列表</button>
+      <div class="field"><label for="setModelManual">手动添加模型 ID</label><div class="field-inline"><input id="setModelManual" name="model_manual" type="text" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="中转站模型 ID" /><button class="btn ghost" id="setModelAdd" type="button">添加</button></div></div>
+      <div class="field"><div class="field-label"><label for="setKey">AI 总结 API Key</label><button class="hint-icon" type="button" id="keyHint" data-tip="留空则使用已保存密钥或环境变量。" aria-label="AI 总结密钥说明">!</button></div><input id="setKey" name="summary_api_key" type="password" autocomplete="current-password" placeholder="sk-..." /></div>
       <button class="btn ghost keyclear" id="setKeyClear" type="button">清除密钥</button>
       <button class="btn ghost model-test" id="setTest" type="button">测试连接</button>
-      <div class="set-msg" id="sumTestMsg" role="status"></div>
     </div>
 
-    <div class="sec accent sec-asr">字幕转写模型</div>
+    <div class="sec accent sec-asr">字幕转写引擎</div>
     <div class="card">
-      <div class="field"><div class="field-label"><label for="setAsrBackend">转写引擎</label><button class="hint-icon" type="button" data-tip="本地转写逐段上屏；豆包为云端批处理。云失败时自动回退本地。" aria-label="转写引擎说明">!</button></div>
-        <select id="setAsrBackend"><option value="local">本地 faster-whisper</option><option value="doubao">豆包云 ASR</option></select></div>
-      <div id="asrCloudBox">
-        <div class="field"><div class="field-label"><label for="setAsrKey">豆包 API Key</label><button class="hint-icon" type="button" id="asrKeyHint" data-tip="留空则使用已保存密钥或环境变量。" aria-label="豆包密钥说明">!</button></div><input id="setAsrKey" type="password" placeholder="火山引擎 API Key" /></div>
+      <div class="field"><div class="field-label"><label for="setAsrBackend">引擎</label><button class="hint-icon" type="button" data-tip="本地字幕转写逐段上屏；云端字幕转写为批处理。云端失败时自动回退本地。" aria-label="字幕转写引擎说明">!</button></div>
+        <select id="setAsrBackend"><option value="local">本地字幕转写</option><option value="doubao">云端字幕转写</option></select></div>
+      <div id="asrCloudBox" hidden>
+        <div class="field"><div class="field-label"><label for="setAsrKey">豆包 API Key</label><button class="hint-icon" type="button" id="asrKeyHint" data-tip="留空则使用已保存密钥或环境变量。" aria-label="豆包密钥说明">!</button></div><input id="setAsrKey" name="doubao_api_key" type="password" autocomplete="current-password" placeholder="火山引擎 API Key" /></div>
         <button class="btn ghost keyclear" id="setAsrKeyClear" type="button">清除密钥</button>
-        <details class="adv"><summary>高级选项</summary><div class="field-row">
-          <div class="field"><label for="setAsrBoosting">热词表 ID</label><input id="setAsrBoosting" /></div>
-          <div class="field"><label for="setAsrCorrect">替换词表 ID</label><input id="setAsrCorrect" /></div>
-        </div></details>
         <button class="btn ghost model-test" id="setAsrTest" type="button">测试连接</button>
-        <div class="set-msg" id="asrTestMsg" role="status"></div>
       </div>
     </div>
 
-    <div class="sec accent sec-ocr">画面识别模型</div>
-    <div class="card model-info"><span>RapidOCR</span><span class="sub">本地 ONNX</span><button class="hint-icon" type="button" data-tip="使用本地 RapidOCR 模型识别画面文字，无需云端密钥。" aria-label="画面模型说明">!</button></div>
+    <div class="sec accent sec-ocr">画面转写模型</div>
+    <div class="card model-info"><span>RapidOCR</span><span class="sub">本地 ONNX</span><button class="hint-icon" type="button" data-tip="使用本地 RapidOCR 模型转写画面文字，无需云端密钥。" aria-label="画面转写模型说明">!</button></div>
+    <div class="card">
+      <div class="model-info"><span>画面语义转写</span><span class="sub">云端配置</span><button class="hint-icon" type="button" data-tip="在「处理方式」中勾选「画面语义转写」后显示；会上传抽帧并产生云端费用。" aria-label="画面语义配置说明">!</button></div>
+      <div id="visionBox" hidden>
+        <div class="field"><label for="setVisionBase">API 地址</label><input id="setVisionBase" placeholder="https://…/v1" /></div>
+        <div class="field"><label for="setVisionModel">画面语义模型</label><input id="setVisionModel" value="qwen3.8-omni-flash" /></div>
+        <div class="field"><div class="field-label"><label for="setVisionKey">API Key</label><button class="hint-icon" type="button" id="visionKeyHint" data-tip="留空则使用已保存密钥或 VISION_API_KEY 环境变量。" aria-label="画面语义密钥说明">!</button></div><input id="setVisionKey" type="password" placeholder="画面语义模型 API Key" /></div>
+        <button class="btn ghost keyclear" id="setVisionKeyClear" type="button">清除密钥</button>
+        <button class="btn ghost model-test" id="setVisionTest" type="button">测试连接</button>
+      </div>
+    </div>
 
     <div class="sec accent sec-theme">主题外观</div>
-    <div class="card"><div class="field"><label>强调色</label><div class="swatches" style="display:flex;gap:var(--s2)">
-      <button class="swatch" data-a="blue" aria-label="蓝色主题"></button><button class="swatch" data-a="violet" aria-label="靛紫主题"></button>
-      <button class="swatch" data-a="teal" aria-label="青色主题"></button><button class="swatch" data-a="amber" aria-label="琥珀色主题"></button>
-      <button class="icon-btn" id="darkToggle" aria-label="切换深浅模式" style="margin-left:auto"><svg class="ico"><use href="#i-contrast"/></svg></button>
+    <div class="card"><div class="field"><label>强调色</label><div class="swatches">
+      <button class="swatch" type="button" data-a="miku" aria-label="初音绿" title="初音绿"></button>
+      <button class="swatch" type="button" data-a="orange" aria-label="暖橙" title="暖橙"></button>
+      <button class="swatch" type="button" data-a="sky" aria-label="天蓝" title="天蓝"></button>
+      <button class="swatch" type="button" data-a="cream" aria-label="奶油黄" title="奶油黄"></button>
+      <button class="swatch" type="button" data-a="lavender" aria-label="薰衣草" title="薰衣草"></button>
+      <button class="swatch" type="button" data-a="sakura" aria-label="樱花粉" title="樱花粉"></button>
+      <button class="swatch" type="button" data-a="rose" aria-label="玫瑰红" title="玫瑰红"></button>
+      <button class="icon-btn" id="darkToggle" type="button" aria-label="切换深浅模式" title="切换深浅模式"><svg class="ico"><use href="#i-contrast"/></svg></button>
     </div></div></div>
 
-    <div class="set-sticky"><button class="btn" id="setSave">保存设置</button><div class="set-msg" id="setMsg" role="status"></div></div>
-  </div>
-</header>
+    <div class="set-sticky"><button class="btn" id="setSave">保存设置</button></div>
+</div>
 
 <div class="banner glass-panel" id="banner" role="alert">
   <span><span id="bannerText"></span><span class="hint" id="bannerHint"></span></span>
@@ -92,8 +119,8 @@
   <section class="panel left glass-panel" aria-label="任务列表">
     <h2>任务 <span class="sub" id="taskCount"></span></h2>
     <div class="task-filters">
-      <input id="taskSearch" placeholder="搜索任务…" aria-label="搜索任务" />
-      <div class="task-filter-row"><select id="platformFilter" aria-label="按平台筛选"><option value="all">全部平台</option></select><select id="statusFilter" aria-label="按状态筛选"><option value="all">全部状态</option><option value="active">处理中</option><option value="done">已完成</option><option value="failed">失败</option><option value="paused">已暂停</option></select></div>
+      <input id="taskSearch" type="search" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="search" placeholder="搜索任务…" aria-label="搜索任务" />
+      <div class="task-filter-row"><select id="platformFilter" aria-label="按平台筛选"><option value="all">全部平台</option></select><select id="statusFilter" aria-label="按状态筛选"><option value="all">全部状态</option><option value="active">进行中</option><option value="done">已完成</option><option value="failed">失败</option><option value="paused">已暂停</option></select></div>
     </div>
     <div class="scroll" id="list"><div class="empty">暂无任务</div></div>
   </section>
@@ -107,16 +134,18 @@
         <div class="player-ph" id="playerPh" hidden><div class="ph-spin"></div><div id="playerPhText">视频准备中…</div></div>
       </div>
       <div id="stage"><span id="stageText" role="status" aria-live="polite">未选择视频</span><span class="live-badge" id="liveBadge" data-state="off" hidden>实时</span></div>
+      <div class="module-status" id="moduleStatus" role="status" aria-live="polite" hidden></div>
       <div class="video-tags" id="videoTags" hidden></div>
     </section>
     <div class="stack-split" id="stackSplit" role="separator" aria-label="调整视频与字幕卡片高度" aria-orientation="horizontal" tabindex="0"></div>
-    <section class="panel transcript-card glass-panel" aria-label="转写与识别结果">
+    <section class="panel transcript-card glass-panel" aria-label="字幕转写">
       <div class="tabs" id="tabs" role="tablist">
-        <div class="tab on" data-tab="asr" role="tab" tabindex="0" aria-selected="true">转写</div>
-        <div class="tab" data-tab="ocr" role="tab" tabindex="-1" aria-selected="false">画面文字</div>
-        <div class="tab" data-tab="ent" role="tab" tabindex="-1" aria-selected="false">实体</div>
+        <div class="tab on" data-tab="asr" role="tab" tabindex="0" aria-selected="true" aria-label="字幕转写：字幕正文与说话人" title="字幕转写：字幕正文与说话人">字幕转写</div>
+        <div class="tab" data-tab="ocr" role="tab" tabindex="-1" aria-selected="false" aria-label="画面转写：画面文字与画面语义" title="画面转写：画面文字与画面语义">画面转写</div>
+        <div class="tab" data-tab="ent" role="tab" tabindex="-1" aria-selected="false" aria-label="关键实体：从总结中提取" title="关键实体：从总结中提取">关键实体</div>
       </div>
-      <input id="search" placeholder="搜索转写或画面文字…" aria-label="搜索" />
+      <div class="speaker-bar" id="speakerBar" hidden><div class="speaker-tabs" id="speakerTabs" role="tablist" aria-label="按说话人筛选"></div><button class="speaker-rename" id="renameSpeaker" type="button" hidden>改名</button></div>
+      <input id="search" type="search" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="search" placeholder="搜索字幕转写…" aria-label="搜索当前面板" />
       <div class="scroll" id="pane"><div class="empty">导入链接后在此查看结果</div></div>
       <button class="follow-current" id="followCurrent" type="button" hidden>回到当前</button>
     </section>
@@ -127,12 +156,65 @@
   <section class="panel right glass-panel" aria-label="AI 总结">
     <h2>AI 总结 <span class="sub" id="sumState"></span></h2>
     <div class="sum-head"><span id="sumModel" class="sum-model">未生成</span>
-      <button class="btn ghost" id="sumRefresh" style="padding:5px 10px"><svg class="ico sm"><use href="#i-plus"/></svg> 生成</button>
+      <span id="sumElapsed" class="chip-elapsed" hidden></span>
+      <button class="btn ghost" id="sumRefresh" style="padding:5px 10px"><svg class="ico sm"><use href="#i-plus"/></svg> <span id="sumRefreshLabel">生成总结</span></button>
     </div>
-    <div class="scroll" id="sumBody"><div class="empty" id="sumEmpty">选中任务后点击「生成」<br>由大模型总结要点与实体</div></div>
+    <div class="scroll" id="sumBody"><div class="empty" id="sumEmpty">选中任务后点击「生成总结」<br>由大模型总结要点与实体</div></div>
   </section>
 </main>
 
+<dialog class="app-dialog" id="reprocessDialog" aria-labelledby="reprocessTitle">
+  <form id="reprocessForm">
+    <h2 id="reprocessTitle">重新处理</h2>
+    <p class="dialog-description">旧结果会保留，失败时自动恢复。本次配置只应用于当前任务。</p>
+    <div class="field">
+      <label for="reprocessBackend">字幕转写引擎</label>
+      <select id="reprocessBackend" name="backend">
+        <option value="local">本地字幕转写</option>
+        <option value="doubao">云端字幕转写</option>
+      </select>
+    </div>
+    <fieldset class="dialog-options">
+      <legend>本次处理项 <button class="hint-icon" type="button" data-tip="画面语义转写会上传抽帧，并产生云端费用。" aria-label="处理项费用说明">!</button></legend>
+      <label><input type="checkbox" id="reprocessAsr" name="asr_enabled"><span>字幕转写</span></label>
+      <label><input type="checkbox" id="reprocessOcr" name="ocr_enabled"><span>画面文字转写</span></label>
+      <label><input type="checkbox" id="reprocessVision" name="vision_enabled"><span>画面语义转写</span></label>
+      <label><input type="checkbox" id="reprocessDiarization" name="diarization_enabled"><span>说话人分离</span></label>
+    </fieldset>
+    <div class="form-error" id="reprocessError" role="alert"></div>
+    <div class="dialog-actions">
+      <button class="btn ghost" id="reprocessCancel" type="button">取消</button>
+      <button class="btn" id="reprocessSubmit" type="submit">开始重新处理</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog class="app-dialog" id="renameDialog" aria-labelledby="renameTitle" aria-describedby="renameHint">
+  <form id="renameForm">
+    <h2 id="renameTitle">说话人改名</h2>
+    <p class="dialog-description" id="renameHint">姓名只用于字幕标签，不写入总结；请只填写有明确依据的姓名。</p>
+    <div class="field">
+      <label for="renameSpeakerName">说话人姓名</label>
+      <input id="renameSpeakerName" name="speaker_name" type="text" maxlength="30" autocomplete="off" />
+    </div>
+    <div class="form-error" id="renameError" role="alert"></div>
+    <div class="dialog-actions">
+      <button class="btn ghost" id="renameCancel" type="button">取消</button>
+      <button class="btn" id="renameSubmit" type="submit">保存姓名</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog class="app-dialog" id="deleteDialog" aria-labelledby="deleteTitle" aria-describedby="deleteMessage">
+  <h2 id="deleteTitle">删除任务</h2>
+  <p class="dialog-description" id="deleteMessage"></p>
+  <div class="dialog-actions">
+    <button class="btn ghost" id="deleteCancel" type="button">取消</button>
+    <button class="btn danger" id="deleteConfirm" type="button">删除</button>
+  </div>
+</dialog>
+
+<script src="/presets.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

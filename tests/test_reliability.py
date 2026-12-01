@@ -1,8 +1,11 @@
 # -*- coding: utf-8 -*-
 """核心可靠性回归：只使用临时数据库与临时 work 目录，不触碰生产数据。"""
+import json
 import os
+import socket
 import sys
 import tempfile
+import threading
 import unittest
 import uuid
 from unittest import mock
@@ -13,6 +16,8 @@ for path in (ROOT, os.path.join(ROOT, "app")):
         sys.path.insert(0, path)
 
 import db
+import events
+import llm_summary
 import main
 import pipeline
 import worker
@@ -96,6 +101,17 @@ class ReliabilityTest(unittest.TestCase):
     def _snapshot(self, vid):
         return {table: self._rows(table, vid) for table in db.ALL_RESULT_TABLES}
 
+    def _orphan_counts(self):
+        """全局孤儿扫描：统计各子表里 video_id 已不在 videos 的遗留行。"""
+        with db.conn() as conn:
+            return {
+                table: conn.execute(
+                    f"SELECT COUNT(*) AS n FROM {table} "
+                    "WHERE video_id NOT IN (SELECT id FROM videos)"
+                ).fetchone()["n"]
+                for table in db.TASK_TABLES
+            }
+
     def _run_submitted_job(self, jobs, process):
         with mock.patch.object(worker, "_q", jobs), \
                 mock.patch.object(worker.pipeline, "process", side_effect=process):
@@ -159,6 +175,35 @@ class ReliabilityTest(unittest.TestCase):
         self.assertEqual(db.get_summary(vid)["overview"], "新总结")
         self.assertEqual(len(db.list_videos()), 1)
 
+    def test_rebuild_clears_staging_so_failure_cannot_restore_old_results(self):
+        vid = self._new_task(status="done")
+        self._seed_results(vid, "重建前")
+        db.backup_results(vid)              # 模拟重跑残留的旧结果备份
+        self.assertTrue(db.has_staging(vid))
+
+        self.assertEqual(db.rebuild_video(vid, "local"), vid)
+
+        # 重建必须同时清掉备份：否则重建后失败会回滚出重建前旧结果
+        self.assertFalse(db.has_staging(vid))
+        for table in db.ALL_RESULT_TABLES:
+            self.assertEqual(self._rows(table, vid), [])
+
+        jobs = _OneJobQueue()
+        jobs.put(vid)
+
+        def fail_after_rebuild(task_id):
+            db.append_segment(task_id, {"start": 9.0, "end": 10.0,
+                                        "text": "重建后失败半成品"}, 0)
+            db.update(task_id, status="failed", error="模拟重建后失败")
+
+        self._run_submitted_job(jobs, fail_after_rebuild)
+
+        self.assertEqual(db.get(vid)["status"], "failed")
+        self.assertFalse(db.has_staging(vid))
+        self.assertNotIn("重建前-转写-0",
+                         [r["text"] for r in self._rows("segments", vid)])
+        self.assertEqual(db.get_timeline(vid)["llm_entities"], [])
+
     def test_delete_removes_database_and_workdir(self):
         vid = self._new_task(status="done")
         self._seed_results(vid, "待删除")
@@ -204,6 +249,510 @@ class ReliabilityTest(unittest.TestCase):
         self.assertIsNone(db.get(vid))
         for table in db.TASK_TABLES:
             self.assertEqual(self._rows(table, vid), [])
+
+    def test_writes_after_delete_create_no_orphan_rows(self):
+        vid = self._new_task(status="done")
+        self._seed_results(vid, "删除前")
+        self.assertTrue(main.remove(vid)["ok"])
+
+        # 删除后 worker 迟到的每个写入口都不得再把行写回来
+        db.append_segment(vid, {"start": 30.0, "end": 31.0, "text": "删除后转写"}, 0)
+        db.save_ocr(vid, [{"start": 31.0, "end": 32.0, "text": "删除后画面", "score": 0.9}])
+        db.save_visual(vid, [{"start": 32.0, "end": 33.0, "text": "删除后视觉",
+                              "verbatim": "", "frame": "", "model": ""}])
+        db.save_entities(vid, [{"type": "term", "value": "删除后实体", "start": 33.0, "meta": {}}])
+        self.assertIsNone(db.start_summary(vid))
+        db.save_summary(vid, {"status": "done", "overview": "删除后总结"})
+        db.save_summary(vid, {"status": "failed", "error": "删除后失败"})
+
+        self.assertIsNone(db.get(vid))
+        self.assertIsNone(db.get_summary(vid))
+        for table in db.TASK_TABLES:
+            self.assertEqual(self._rows(table, vid), [], table)
+        self.assertEqual({t: n for t, n in self._orphan_counts().items() if n}, {})
+
+    def test_summary_writes_after_delete_do_not_recreate_running_row(self):
+        vid = self._new_task(status="done")
+        self.assertTrue(main.remove(vid)["ok"])
+
+        # 先 start 再失败落库：不能因为两条写路径各自“检查后写入”留下 running/failed 行
+        db.start_summary(vid)
+        db.save_summary(vid, {"status": "failed", "error": "删除后失败"})
+
+        self.assertIsNone(db.get_summary(vid))
+        self.assertEqual({t: n for t, n in self._orphan_counts().items() if n}, {})
+
+    def test_existing_video_writes_still_land_and_failed_summary_keeps_old(self):
+        vid = self._new_task(status="done")
+        self._seed_results(vid, "正常结果")
+        self.assertEqual(len(self._rows("segments", vid)), 3)
+        self.assertEqual(len(self._rows("ocr_blocks", vid)), 1)
+        self.assertEqual(len(self._rows("entities", vid)), 1)
+        self.assertEqual(db.get_summary(vid)["overview"], "正常结果-总结")
+
+        self.assertEqual(db.start_summary(vid, "2026-11-29 10:00:00"), "2026-11-29 10:00:00")
+        db.save_summary(vid, {"status": "failed", "error": "模拟本轮失败"})
+        saved = db.get_summary(vid)
+        self.assertEqual(saved["status"], "done")
+        self.assertEqual(saved["overview"], "正常结果-总结")
+        self.assertEqual(saved["highlights"], ["正常结果-要点"])
+        self.assertEqual(saved["error"], "模拟本轮失败")
+        self.assertEqual(self._orphan_counts(), {t: 0 for t in db.TASK_TABLES})
+
+    def test_backup_after_delete_does_not_create_backup_row(self):
+        vid = self._new_task(status="done")
+        self._seed_results(vid, "删除前")
+        # 模拟只剩结果行、videos 主行已不存在的残留状态
+        with db.conn() as c:
+            c.execute("DELETE FROM videos WHERE id=?", (vid,))
+        self.assertIsNone(db.get(vid))
+
+        self.assertFalse(db.backup_results(vid))
+        self.assertFalse(db.has_staging(vid))
+        self.assertEqual(self._rows("result_backups", vid), [])
+
+    def test_rollback_after_delete_does_not_restore_backup_rows(self):
+        vid = self._new_task(status="interrupted")
+        self._seed_results(vid, "旧结果")
+        self.assertTrue(db.backup_results(vid))
+        self.assertTrue(db.has_staging(vid))
+
+        # 模拟删除已提交 videos 主行、备份行仍残留的窗口
+        with db.conn() as c:
+            c.execute("DELETE FROM videos WHERE id=?", (vid,))
+
+        self.assertFalse(db.rollback_staging(vid))
+        for table in db.ALL_RESULT_TABLES:
+            self.assertEqual(self._rows(table, vid), [], table)
+        self.assertEqual(self._rows("result_backups", vid), [])
+        self.assertEqual({t: n for t, n in self._orphan_counts().items() if n}, {})
+
+    def test_save_speaker_alias_after_delete_does_not_write(self):
+        vid = self._new_task(status="done")
+        self.assertTrue(main.remove(vid)["ok"])
+
+        db.save_speaker_alias(vid, "0", "张三", 0, "manual", "sig", True)
+        db.save_speaker_alias(vid, "1", "李四", 1, "auto", "sig", True)
+
+        self.assertEqual(self._rows("speaker_aliases", vid), [])
+        self.assertEqual({t: n for t, n in self._orphan_counts().items() if n}, {})
+
+    def test_backup_rollback_and_speaker_semantics_unchanged(self):
+        vid = self._new_task(status="interrupted")
+        self._seed_results(vid, "旧结果")
+        before = self._snapshot(vid)
+        db.save_speaker_alias(vid, "S0", "张三", 0, "manual", "sig", True)
+
+        self.assertTrue(db.backup_results(vid))
+        for table in db.ALL_RESULT_TABLES:
+            self.assertEqual(self._rows(table, vid), [])
+
+        # auto 仍不得覆盖 manual
+        db.save_speaker_alias(vid, "S0", "机器人", 1, "auto", "sig2", True)
+        self.assertEqual(db.get_speaker_aliases(vid)[0]["name"], "张三")
+
+        self.assertTrue(db.rollback_staging(vid))
+        self.assertEqual(self._snapshot(vid), before)
+        self.assertEqual(db.get_speaker_aliases(vid)[0]["name"], "张三")
+        self.assertFalse(db.has_staging(vid))
+
+
+class RoundFenceTest(unittest.TestCase):
+    """结果轮次栅栏：旧轮次的总结/备份不得污染重处理、重建或删除后的新轮次。
+
+    轮次身份用 videos.result_epoch 表达，完整性用 videos.result_complete 表达；
+    备份记录所属 epoch 与被快照内容的完整性，绝不靠时间戳推断归属。
+    """
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="video-asr-round-fence-")
+        self.addCleanup(self.temp.cleanup)
+        self.old_db_path = db.DB_PATH
+        self.old_main_base = main.BASE
+        db.DB_PATH = os.path.join(self.temp.name, "data", "app.db")
+        main.BASE = self.temp.name
+        self.addCleanup(self._restore_globals)
+        os.makedirs(os.path.join(self.temp.name, "work"), exist_ok=True)
+        db.init()
+        self.vids = []
+
+    def _restore_globals(self):
+        for vid in self.vids:
+            events.forget(vid)
+        db.DB_PATH = self.old_db_path
+        main.BASE = self.old_main_base
+
+    def _task(self, status="done"):
+        vid = db.create_video("local://fence-" + uuid.uuid4().hex, "local")
+        self.vids.append(vid)
+        db.update(vid, status=status, workdir=os.path.join(self.temp.name, "work", vid))
+        os.makedirs(os.path.join(self.temp.name, "work", vid), exist_ok=True)
+        return vid
+
+    def _rows(self, table, vid):
+        with db.conn() as conn:
+            return [dict(row) for row in conn.execute(
+                f"SELECT * FROM {table} WHERE video_id=? ORDER BY rowid", (vid,)
+            ).fetchall()]
+
+    def _texts(self, vid):
+        return [r["text"] for r in self._rows("segments", vid)]
+
+    def _seed(self, vid, label):
+        db.append_segment(vid, {"start": 0.0, "end": 1.0, "text": f"{label}-转写"}, 0)
+        db.save_ocr(vid, [{"start": 1.0, "end": 2.0, "text": f"{label}-画面", "score": 0.99}])
+        db.save_entities(vid, [{"type": "term", "value": f"{label}-实体", "start": 1.0, "meta": {}}])
+        db.save_summary(vid, {
+            "status": "done", "model": "test-model", "provider": "test",
+            "overview": f"{label}-总结", "highlights": [], "chapters": [],
+            "entities": [], "tools": [], "takeaways": [], "sources": [],
+            "scoring": {"segments_total": 1},
+        })
+
+    def _run_job(self, jobs, process):
+        before = jobs.done
+        with mock.patch.object(worker, "_q", jobs), \
+                mock.patch.object(worker.pipeline, "process", side_effect=process):
+            with self.assertRaises(_QueueDrained):
+                worker._loop()
+        self.assertEqual(jobs.done, before + 1)
+
+    # ------------------------------------------------------------ 轮次身份
+    def test_rebuild_starts_new_round_for_summary_fence(self):
+        vid = self._task("done")
+        self._seed(vid, "重建前")
+        old_epoch = db.result_epoch(vid)
+        self.assertEqual(old_epoch, 0)
+
+        self.assertEqual(db.rebuild_video(vid, "local"), vid)
+
+        self.assertEqual(db.result_epoch(vid), old_epoch + 1)
+        self.assertEqual(db.get(vid)["result_complete"], 0)
+        db.save_summary(vid, {"status": "done", "overview": "旧轮次总结", "epoch": old_epoch})
+        self.assertIsNone(db.get_summary(vid))
+
+    def test_backup_marks_round_incomplete_and_rollback_invalidates_it(self):
+        vid = self._task("done")
+        self._seed(vid, "完整结果")
+        db.backup_results(vid)
+        epoch = db.result_epoch(vid)
+
+        self.assertEqual(epoch, 1)
+        self.assertEqual(db.get(vid)["result_complete"], 0)
+
+        db.append_segment(vid, {"start": 5.0, "end": 6.0, "text": "半成品"}, 5)
+        self.assertTrue(db.rollback_staging(vid))
+
+        self.assertEqual(self._texts(vid), ["完整结果-转写"])
+        self.assertEqual(db.get_summary(vid)["overview"], "完整结果-总结")
+        # 恢复旧快照同样要换轮次：被中断那一轮的迟到写入不能再命中
+        self.assertGreater(db.result_epoch(vid), epoch)
+        self.assertEqual(db.get(vid)["result_complete"], 1)
+        db.save_summary(vid, {"status": "done", "overview": "被中断轮次总结", "epoch": epoch})
+        self.assertEqual(db.get_summary(vid)["overview"], "完整结果-总结")
+
+    def test_backup_of_other_round_is_discarded_not_restored(self):
+        vid = self._task("done")
+        self._seed(vid, "第一轮")
+        db.backup_results(vid)                       # 第一轮内容进入备份
+        db.append_segment(vid, {"start": 7.0, "end": 8.0, "text": "第二轮"}, 0)
+
+        # 轮次已经前进（例如回滚后再次备份失败留下的更旧备份）
+        with db.conn() as c:
+            c.execute("UPDATE videos SET result_epoch=result_epoch+3 WHERE id=?", (vid,))
+
+        self.assertFalse(db.rollback_staging(vid))
+        self.assertEqual(self._texts(vid), ["第二轮"])
+        self.assertFalse(db.has_staging(vid))
+
+    # ------------------------------------------------ done 后提交失败的残留备份
+    def test_done_round_with_failed_commit_never_restores_older_content(self):
+        vid = self._task("interrupted")
+        self._seed(vid, "第一轮")
+        jobs = _OneJobQueue()
+
+        with mock.patch.object(worker, "submit", side_effect=jobs.put):
+            main.proceed(vid)
+        self.assertTrue(db.has_staging(vid))
+
+        def finish_new_round(task_id):
+            db.append_segment(task_id, {"start": 9.0, "end": 10.0, "text": "第二轮-转写"}, 0)
+            db.update(task_id, status="done", progress=100)
+
+        with mock.patch.object(db, "commit_staging",
+                               side_effect=RuntimeError("模拟提交备份失败")), \
+                mock.patch.object(worker.traceback, "print_exc"):
+            self._run_job(jobs, finish_new_round)
+
+        self.assertEqual(db.get(vid)["status"], "done")
+        self.assertEqual(db.get(vid)["result_complete"], 1)
+        self.assertTrue(db.has_staging(vid))        # commit 失败留下的残留备份
+
+        with mock.patch.object(worker, "submit", side_effect=jobs.put):
+            main.reprocess(vid, main.ReprocessReq())
+        self.assertTrue(db.has_staging(vid))
+
+        def fail_third_round(task_id):
+            db.update(task_id, status="failed", error="模拟第三轮失败")
+
+        with mock.patch.object(worker.traceback, "print_exc"):
+            self._run_job(jobs, fail_third_round)
+
+        # 残留备份属于已完整的旧轮次：下一次重处理只保护第二轮内容
+        self.assertEqual(self._texts(vid), ["第二轮-转写"])
+        self.assertEqual(db.get(vid)["status"], "failed")
+        self.assertFalse(db.has_staging(vid))
+
+    # ------------------------------------------------ 旧轮次总结与 SSE
+    def test_stale_auto_summary_does_not_publish_or_clear_new_round_events(self):
+        vid = self._task("done")
+        self._seed(vid, "第一轮")
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_summary(task_id):
+            started.set()
+            self.assertTrue(release.wait(5))
+            return {"status": "done", "overview": "旧轮次总结"}
+
+        def cleanup_thread():
+            release.set()
+            thread.join(5)
+
+        with mock.patch.object(llm_summary, "summarize_async", side_effect=slow_summary):
+            thread = threading.Thread(target=pipeline._auto_summary, args=(vid,))
+            thread.start()
+            self.addCleanup(cleanup_thread)
+            self.assertTrue(started.wait(5))
+
+            with mock.patch.object(worker, "submit"):
+                main.reprocess(vid, main.ReprocessReq())
+            events.publish(vid, {"type": "stage", "stage": "新轮次标记"})
+            release.set()
+            thread.join(5)
+
+        self.assertFalse(thread.is_alive())
+        recent = events.recent(vid)
+        self.assertTrue([e for e in recent if e.get("stage") == "新轮次标记"])
+        self.assertEqual([e for e in recent if e.get("type") == "summary"], [])
+
+    def test_deleted_task_never_starts_auto_summary(self):
+        vid = self._task("done")
+        self._seed(vid, "待删除")
+        self.assertTrue(main.remove(vid)["ok"])
+
+        with mock.patch.object(llm_summary, "summarize_async") as generate:
+            pipeline._auto_summary(vid)
+
+        generate.assert_not_called()
+        self.assertIsNone(db.get_summary(vid))
+        with db.conn() as c:
+            self.assertEqual(
+                c.execute("SELECT COUNT(*) n FROM summaries").fetchone()["n"], 0)
+
+    def test_auto_summary_skips_when_round_already_moved_on(self):
+        vid = self._task("done")
+        db.update(vid, status="processing")          # 新一轮已经开始
+
+        with mock.patch.object(llm_summary, "summarize_async") as generate:
+            pipeline._auto_summary(vid)
+
+        generate.assert_not_called()
+        self.assertIsNone(db.get_summary(vid))
+
+    # ------------------------------------------------ 旧库迁移
+    def _legacy_payload(self, vid, text):
+        return json.dumps({
+            "segments": [{"video_id": vid, "idx": 0, "start": 0.0,
+                          "end": 1.0, "text": text, "speaker": None}],
+            "ocr_blocks": [], "visual_blocks": [], "entities": [], "summaries": [],
+        }, ensure_ascii=False)
+
+    def test_init_migrates_legacy_db_and_keeps_rollback_semantics(self):
+        # 用当前 schema 建库后删掉轮次列，等价于升级前的旧库
+        with db.conn() as c:
+            c.execute("ALTER TABLE videos DROP COLUMN result_complete")
+            c.execute("ALTER TABLE videos DROP COLUMN result_epoch")
+            c.execute("ALTER TABLE result_backups DROP COLUMN complete")
+            c.execute("ALTER TABLE result_backups DROP COLUMN epoch")
+            for vid, status, text in (("legacydone01", "done", "升级前新结果"),
+                                      ("legacyintr02", "interrupted", "升级前半成品")):
+                c.execute("INSERT INTO videos(id,source,platform,status,created_at,updated_at) "
+                          "VALUES(?,?,?,?,?,?)",
+                          (vid, "local://" + vid, "local", status,
+                           "2026-11-01 00:00:00", "2026-11-01 00:00:00"))
+                c.execute("INSERT INTO segments(video_id,idx,start,end,text) VALUES(?,?,?,?,?)",
+                          (vid, 0, 0.0, 1.0, text))
+                c.execute("INSERT INTO result_backups(video_id,payload,created_at) VALUES(?,?,?)",
+                          (vid, self._legacy_payload(vid, "升级前旧备份"),
+                           "2026-11-01 00:00:00"))
+        with db.conn() as c:
+            self.assertNotIn("result_epoch", {r["name"] for r in
+                                              c.execute("PRAGMA table_info(videos)")})
+
+        db.init()
+
+        with db.conn() as c:
+            cols = {r["name"] for r in c.execute("PRAGMA table_info(videos)")}
+            backup_cols = {r["name"] for r in c.execute("PRAGMA table_info(result_backups)")}
+        self.assertTrue({"result_epoch", "result_complete"} <= cols)
+        self.assertTrue({"epoch", "complete"} <= backup_cols)
+        self.assertEqual(db.get("legacydone01")["result_epoch"], 0)
+        self.assertEqual(db.get("legacydone01")["result_complete"], 1)
+        self.assertEqual(db.get("legacyintr02")["result_complete"], 0)
+
+        # 旧库里 done 任务的残留备份属于更旧内容：丢弃，不覆盖已完整的结果
+        self.assertFalse(db.rollback_staging("legacydone01"))
+        self.assertEqual([r["text"] for r in self._rows("segments", "legacydone01")],
+                         ["升级前新结果"])
+        # 旧库里未完成轮次仍按旧语义回滚
+        self.assertTrue(db.rollback_staging("legacyintr02"))
+        self.assertEqual([r["text"] for r in self._rows("segments", "legacyintr02")],
+                         ["升级前旧备份"])
+
+        # 迁移是幂等的：再次 init 不改变状态
+        db.init()
+        self.assertEqual(db.get("legacydone01")["result_complete"], 1)
+
+
+class ConfigLoadTest(unittest.TestCase):
+    """启动配置：缺失时回退 example，损坏时给可读中文错误。"""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="video-asr-config-")
+        self.addCleanup(self.temp.cleanup)
+        self.old_config = pipeline.CONFIG_PATH
+        self.old_example = pipeline.CONFIG_EXAMPLE_PATH
+        pipeline.CONFIG_PATH = os.path.join(self.temp.name, "config.json")
+        pipeline.CONFIG_EXAMPLE_PATH = os.path.join(self.temp.name, "config.example.json")
+
+        def restore():
+            pipeline.CONFIG_PATH = self.old_config
+            pipeline.CONFIG_EXAMPLE_PATH = self.old_example
+
+        self.addCleanup(restore)
+
+    def _write(self, path, payload):
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(payload if isinstance(payload, str) else json.dumps(payload))
+
+    def test_missing_config_falls_back_to_example(self):
+        self._write(pipeline.CONFIG_EXAMPLE_PATH,
+                    {"asr": {"backend": "local"}, "vision": {"enabled": False}})
+        cfg = pipeline.load_config()
+        self.assertEqual(cfg["asr"]["backend"], "local")
+        self.assertEqual(cfg["vision"], {"enabled": False})
+
+    def test_corrupt_config_raises_readable_chinese_error(self):
+        self._write(pipeline.CONFIG_PATH, '{"asr": {')
+        with self.assertRaises(pipeline.ConfigError) as caught:
+            pipeline.load_config()
+        message = str(caught.exception)
+        self.assertIn("配置", message)
+        self.assertIn("config.json", message)
+        self.assertIn("JSON", message)
+        self.assertNotIsInstance(caught.exception, json.JSONDecodeError)
+
+    def test_both_missing_config_files_raise_readable_error(self):
+        with self.assertRaises(pipeline.ConfigError) as caught:
+            pipeline.load_config()
+        message = str(caught.exception)
+        self.assertIn("config.example.json", message)
+        self.assertIn("配置", message)
+
+
+class ShippedConfigTest(unittest.TestCase):
+    """仓库内 config.json 必须带与 example 相同的 vision 默认节，且不含密钥。"""
+
+    def _load(self, name):
+        with open(os.path.join(ROOT, name), encoding="utf-8") as f:
+            return json.load(f)
+
+    def test_config_json_has_same_vision_defaults_as_example(self):
+        cfg = self._load("config.json")
+        example = self._load("config.example.json")
+        self.assertIn("vision", example)
+        self.assertIn("vision", cfg, "config.json 必须补上与 config.example.json 相同的 vision 默认节")
+        self.assertEqual(cfg["vision"], example["vision"])
+        self.assertNotIn("api_key", cfg["vision"])
+        self.assertEqual(cfg["asr"]["doubao"].get("api_key"), "")
+
+
+class StartupScriptContractTest(unittest.TestCase):
+    """一键启动脚本的编码、换行与启动/修复契约。"""
+
+    def _read(self):
+        path = os.path.join(ROOT, "一键启动.bat")
+        with open(path, "rb") as f:
+            raw = f.read()
+        return raw, raw.decode("gbk")
+
+    def test_script_is_gbk_with_crlf_only(self):
+        raw, _ = self._read()
+        self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), "启动脚本不能带 UTF-8 BOM")
+        self.assertEqual(raw.count(b"\n"), raw.count(b"\r\n"), "启动脚本必须全部使用 CRLF 换行")
+        self.assertNotIn(b"\n", raw.replace(b"\r\n", b""))
+
+    def test_script_probes_healthz_and_checks_service_identifier(self):
+        _, text = self._read()
+        self.assertIn("/healthz", text)
+        self.assertIn("video-asr", text)
+        self.assertIn("其他程序", text)
+
+    def test_script_repairs_missing_pip_with_ensurepip(self):
+        _, text = self._read()
+        self.assertNotIn("pip.exe", text.lower())
+        self.assertNotIn("Scripts\\pip", text)
+        self.assertIn("-m pip --version", text)
+        ensure_at = text.find("ensurepip")
+        install_at = text.find("-m pip install")
+        self.assertGreaterEqual(ensure_at, 0, "缺 pip 时必须提供 ensurepip 修复步骤")
+        self.assertGreaterEqual(install_at, 0)
+        self.assertLess(ensure_at, install_at, "必须先 ensurepip，再执行 pip install")
+
+
+class OfflineGuardTest(unittest.TestCase):
+    """进程级离线守卫：任何测试外呼都必须在联网前失败。
+
+    RED 阶段先断言守卫已安装，守卫缺失时测试立即失败，
+    避免验证 RED 的过程中真的访问网络。
+    """
+
+    def _package(self):
+        import tests as test_package
+        self.assertTrue(getattr(test_package, "OFFLINE_GUARD_INSTALLED", False),
+                        "tests/__init__.py 必须安装进程级离线守卫")
+        self.addCleanup(test_package.reset_blocked_attempts)
+        return test_package
+
+    def test_external_connection_fails_before_network(self):
+        package = self._package()
+        with self.assertRaises(OSError) as caught:
+            socket.create_connection(("example.com", 443), timeout=1)
+        self.assertIn(package.OFFLINE_ERROR, str(caught.exception))
+
+    def test_connect_connect_ex_and_dns_fail_before_network(self):
+        package = self._package()
+        with socket.socket() as sock:
+            with self.assertRaises(OSError) as caught:
+                sock.connect(("example.com", 443))
+            self.assertIn(package.OFFLINE_ERROR, str(caught.exception))
+            with self.assertRaises(OSError) as caught:
+                sock.connect_ex(("8.8.8.8", 53))
+            self.assertIn(package.OFFLINE_ERROR, str(caught.exception))
+        with self.assertRaises(socket.gaierror) as caught:
+            socket.getaddrinfo("example.com", 443)
+        self.assertIn(package.OFFLINE_ERROR, str(caught.exception))
+        with self.assertRaises(socket.gaierror) as caught:
+            socket.gethostbyname("example.com")
+        self.assertIn(package.OFFLINE_ERROR, str(caught.exception))
+
+    def test_loopback_hosts_stay_allowed(self):
+        package = self._package()
+        for host in ("127.0.0.1", "localhost", "::1", "[::1]"):
+            self.assertTrue(package.is_allowed_host(host), host)
+        for host in ("example.com", "10.0.0.1", "192.168.1.1", None):
+            self.assertFalse(package.is_allowed_host(host), host)
 
 
 if __name__ == "__main__":

@@ -191,8 +191,11 @@ class PipelineProcessCancellationTest(unittest.TestCase):
         return [
             mock.patch.object(pipeline, "load_config", return_value=cfg),
             mock.patch.object(pipeline, "download", side_effect=AssertionError("复用不应重新下载")),
+            mock.patch.object(pipeline, "probe_streams", return_value=[{"codec_type": "audio"}]),
             mock.patch.object(pipeline, "probe_duration", return_value=60.0),
             mock.patch.object(pipeline.metadata, "cover_from_video", return_value=None),
+            mock.patch.object(pipeline.ocr_frames, "sample_changed_frames",
+                              return_value=([], 5.0, 60.0)),
             mock.patch.object(pipeline, "extract_audio",
                               return_value=os.path.join(self.temp.name, "work", vid, "audio.wav")),
             mock.patch.object(pipeline.asr_config, "resolve", return_value={"backend": "local"}),
@@ -260,7 +263,7 @@ class PipelineProcessCancellationTest(unittest.TestCase):
         vid, video = self._task()
         seen = {}
 
-        def run_ocr_cancel(video, frames_dir, conf, should_stop=None):
+        def run_ocr_cancel(video, frames_dir, conf, should_stop=None, sampled=None):
             seen["should_stop"] = should_stop
             self.assertTrue(control.pause(vid))
             return {"status": "cancelled",
@@ -337,13 +340,205 @@ class DownloadCheckpointForwardingTest(unittest.TestCase):
         with open(video, "wb") as file:
             file.write(b"fake")
         checkpoint = mock.Mock()
+        out = os.path.join(workdir, "audio.16k.wav")
 
-        with mock.patch.object(pipeline, "run",
-                               return_value=_fake_completed(args=["ffmpeg"])) as run_mock:
+        def fake_run(cmd, timeout, checkpoint=None):
+            with open(cmd[-1], "wb") as file:
+                file.write(b"RIFF" + b"\0" * 4096)
+            return _fake_completed(args=cmd)
+
+        with mock.patch.object(pipeline, "run", side_effect=fake_run) as run_mock:
             result = pipeline.extract_audio(video, workdir, checkpoint=checkpoint)
 
-        self.assertEqual(result, os.path.join(workdir, "audio.16k.wav"))
+        self.assertEqual(result, out)
         self.assertIs(run_mock.call_args.kwargs["checkpoint"], checkpoint)
+
+
+def _ffmpeg_writes(returncode=0, payload=b"RIFF" + b"\0" * 4096, stderr=""):
+    """假 ffmpeg：把 payload 写到命令的最后一个参数（输出路径），返回给定退出码。"""
+    def fake_run(cmd, timeout, checkpoint=None):
+        with open(cmd[-1], "wb") as file:
+            file.write(payload)
+        return _fake_completed(args=cmd, returncode=returncode, stderr=stderr)
+    return fake_run
+
+
+class ExtractAudioAtomicPublishTest(unittest.TestCase):
+    """抽音频必须原子发布成品：失败/取消不留下半截 audio.16k.wav，续跑不复用半截文件。"""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="video-asr-audio-")
+        self.addCleanup(self.temp.cleanup)
+        self.workdir = os.path.join(self.temp.name, "work")
+        os.makedirs(self.workdir, exist_ok=True)
+        self.video = os.path.join(self.workdir, "source.mp4")
+        with open(self.video, "wb") as file:
+            file.write(b"fake video")
+        self.out = os.path.join(self.workdir, "audio.16k.wav")
+
+    def _wav_files(self):
+        return sorted(n for n in os.listdir(self.workdir) if n.lower().endswith(".wav"))
+
+    def test_success_writes_temp_then_atomically_publishes(self):
+        payload = b"RIFF" + b"\0" * 8192
+        with mock.patch.object(pipeline, "run", side_effect=_ffmpeg_writes(payload=payload)) as run_mock:
+            result = pipeline.extract_audio(self.video, self.workdir)
+
+        self.assertEqual(result, self.out)
+        ffmpeg_target = run_mock.call_args.args[0][-1]
+        self.assertNotEqual(ffmpeg_target, self.out,
+                            "ffmpeg 不能直接写 audio.16k.wav，必须写同目录临时 WAV")
+        self.assertTrue(ffmpeg_target.lower().endswith(".wav"))
+        self.assertEqual(self._wav_files(), ["audio.16k.wav"], "临时 WAV 必须已发布/清理")
+        with open(self.out, "rb") as file:
+            self.assertEqual(file.read(), payload)
+
+    def test_failed_ffmpeg_does_not_publish_partial_wav(self):
+        with mock.patch.object(pipeline, "run",
+                               side_effect=_ffmpeg_writes(returncode=1, stderr="boom")):
+            with self.assertRaises(RuntimeError):
+                pipeline.extract_audio(self.video, self.workdir)
+
+        self.assertFalse(os.path.exists(self.out), "失败时不得发布半截 audio.16k.wav")
+        self.assertEqual(self._wav_files(), [], "失败时必须清理临时 WAV")
+
+    def test_cancelled_ffmpeg_does_not_publish_partial_wav(self):
+        def fake_run(cmd, timeout, checkpoint=None):
+            with open(cmd[-1], "wb") as file:
+                file.write(b"RIFF" + b"\0" * 4096)
+            raise pipeline._Paused()
+
+        with mock.patch.object(pipeline, "run", side_effect=fake_run):
+            with self.assertRaises(pipeline._Paused):
+                pipeline.extract_audio(self.video, self.workdir)
+
+        self.assertFalse(os.path.exists(self.out), "取消时不得发布半截 audio.16k.wav")
+        self.assertEqual(self._wav_files(), [], "取消时必须清理临时 WAV")
+
+    def test_deleted_task_cancel_does_not_publish_partial_wav(self):
+        def fake_run(cmd, timeout, checkpoint=None):
+            with open(cmd[-1], "wb") as file:
+                file.write(b"RIFF" + b"\0" * 4096)
+            raise pipeline._Canceled()
+
+        with mock.patch.object(pipeline, "run", side_effect=fake_run):
+            with self.assertRaises(pipeline._Canceled):
+                pipeline.extract_audio(self.video, self.workdir)
+
+        self.assertFalse(os.path.exists(self.out))
+        self.assertEqual(self._wav_files(), [])
+
+    def test_rerun_after_failure_re_extracts_instead_of_reusing_partial(self):
+        calls = []
+        payload = b"RIFF" + b"\0" * 16384
+
+        def fake_run(cmd, timeout, checkpoint=None):
+            calls.append(cmd[-1])
+            if len(calls) == 1:
+                with open(cmd[-1], "wb") as file:
+                    file.write(b"RIFF" + b"\0" * 4096)   # 半截文件，大小已过旧复用法线
+                return _fake_completed(args=cmd, returncode=1, stderr="boom")
+            with open(cmd[-1], "wb") as file:
+                file.write(payload)
+            return _fake_completed(args=cmd)
+
+        with mock.patch.object(pipeline, "run", side_effect=fake_run):
+            with self.assertRaises(RuntimeError):
+                pipeline.extract_audio(self.video, self.workdir)
+            result = pipeline.extract_audio(self.video, self.workdir)
+
+        self.assertEqual(len(calls), 2, "续跑必须重新抽音频，不能复用半截文件")
+        self.assertEqual(result, self.out)
+        with open(self.out, "rb") as file:
+            self.assertEqual(file.read(), payload)
+
+    def test_existing_complete_audio_is_reused_without_running_ffmpeg(self):
+        with open(self.out, "wb") as file:
+            file.write(b"RIFF" + b"\0" * 4096)
+        with mock.patch.object(pipeline, "run") as run_mock:
+            result = pipeline.extract_audio(self.video, self.workdir)
+
+        self.assertEqual(result, self.out)
+        run_mock.assert_not_called()
+
+
+class _DownloadFake:
+    """假 yt-dlp：按需在 workdir 落盘文件并返回 CompletedProcess。"""
+
+    def __init__(self, files=(), returncode=0, stdout="", stderr=""):
+        self.files = files
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+
+    def __call__(self, cmd, timeout, checkpoint=None):
+        for name in self.files:
+            with open(os.path.join(self._workdir, name), "wb") as file:
+                file.write(b"media")
+        return _fake_completed(args=cmd, returncode=self.returncode,
+                               stdout=self.stdout, stderr=self.stderr)
+
+
+class DownloadGenericIntegrityTest(unittest.TestCase):
+    """下载成品判定：退出码必须为 0、只认真实媒体扩展名、优先 yt-dlp 打印的落盘路径。"""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="video-asr-dl-")
+        self.addCleanup(self.temp.cleanup)
+        self.workdir = os.path.join(self.temp.name, "work")
+        os.makedirs(self.workdir, exist_ok=True)
+        self.cfg = {"download": {"format": "bv*+ba/b"}}
+
+    def _download(self, fake):
+        fake._workdir = self.workdir
+        with mock.patch.object(pipeline.metadata, "yt_dlp_exe", return_value="yt-dlp.exe"), \
+                mock.patch.object(pipeline, "run", side_effect=fake):
+            return pipeline.download_generic("https://example.com/v", self.workdir, self.cfg)
+
+    def test_nonzero_returncode_fails_even_when_files_exist(self):
+        fake = _DownloadFake(files=(), returncode=1, stderr="boom")
+        with open(os.path.join(self.workdir, "source.mp4"), "wb") as file:
+            file.write(b"old")
+        with self.assertRaises(RuntimeError):
+            self._download(fake)
+
+    def test_nonzero_returncode_never_returns_partial_file(self):
+        fake = _DownloadFake(files=(), returncode=1, stderr="boom")
+        with open(os.path.join(self.workdir, "source.webm.part"), "wb") as file:
+            file.write(b"half")
+        with self.assertRaises(RuntimeError):
+            self._download(fake)
+
+    def test_part_and_ytdl_are_not_products(self):
+        fake = _DownloadFake(files=("source.mp4.part", "source.mp4.ytdl"), returncode=0)
+        with self.assertRaises(RuntimeError):
+            self._download(fake)
+
+    def test_unknown_extension_is_not_a_product(self):
+        fake = _DownloadFake(files=("source.tmp",), returncode=0)
+        with self.assertRaises(RuntimeError):
+            self._download(fake)
+
+    def test_prefers_printed_after_move_path(self):
+        fake = _DownloadFake(files=("source.tmp", "source.webm", "source.mp4"), returncode=0,
+                             stdout="\n%s\n" % os.path.join(self.workdir, "source.mp4"))
+        result = self._download(fake)
+        self.assertEqual(result, os.path.join(self.workdir, "source.mp4"))
+
+    def test_printed_path_is_ignored_when_not_a_real_media_file(self):
+        fake = _DownloadFake(files=("source.webm",), returncode=0,
+                             stdout=os.path.join(self.workdir, "source.webm.part") + "\n")
+        result = self._download(fake)
+        self.assertEqual(result, os.path.join(self.workdir, "source.webm"))
+
+    def test_multiple_candidates_without_printed_path_raise_instead_of_guessing(self):
+        fake = _DownloadFake(files=("source.mkv", "source.mp4"), returncode=0)
+        with self.assertRaises(RuntimeError):
+            self._download(fake)
+
+    def test_single_media_candidate_is_used(self):
+        fake = _DownloadFake(files=("source.mp4",), returncode=0)
+        self.assertEqual(self._download(fake), os.path.join(self.workdir, "source.mp4"))
 
 
 if __name__ == "__main__":

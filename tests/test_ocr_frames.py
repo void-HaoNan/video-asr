@@ -150,6 +150,47 @@ class SampleFramesTest(unittest.TestCase):
         self.assertEqual(duration, 5.0)
 
 
+class SampleChangedFramesTest(unittest.TestCase):
+    """兼容采样器不得丢帧：相邻画面完全相同也必须保留完整时间轴。"""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="video-asr-ocr-compat-")
+        self.addCleanup(self.temp.cleanup)
+        self.video = os.path.join(self.temp.name, "source.mp4")
+        self.out_dir = os.path.join(self.temp.name, "frames")
+        os.makedirs(self.out_dir)
+
+    def test_compat_sampler_keeps_adjacent_identical_frames(self):
+        from PIL import Image
+        names = []
+        for idx in range(1, 4):
+            name = f"f_{idx:05d}.jpg"
+            Image.new("RGB", (16, 16), (10, 20, 30)).save(
+                os.path.join(self.out_dir, name))
+            names.append(name)
+        proc = FakeProc(returncode=0)
+        with mock.patch.object(ocr_frames, "_probe_duration", return_value=15.0), \
+                mock.patch.object(ocr_frames.subprocess, "Popen", return_value=proc), \
+                mock.patch.object(ocr_frames.os, "listdir", side_effect=[[], names]):
+            frames, interval, duration = ocr_frames.sample_changed_frames(
+                self.video, self.out_dir)
+
+        self.assertEqual(duration, 15.0)
+        self.assertAlmostEqual(interval, 5.0)
+        self.assertEqual([f[0] for f in frames], [1, 2, 3])
+        self.assertEqual([round(f[1], 3) for f in frames], [0.0, 5.0, 10.0])
+
+    def test_compat_sampler_matches_full_timeline_sampler(self):
+        frames = [_frame(i, (i - 1) * 5.0) for i in range(1, 4)]
+        with mock.patch.object(ocr_frames, "sample_frames",
+                               return_value=(frames, 5.0, 15.0)) as sample:
+            kept, interval, duration = ocr_frames.sample_changed_frames(
+                self.video, self.out_dir, fps=0.2)
+        sample.assert_called_once()
+        self.assertIs(kept, frames)
+        self.assertEqual((interval, duration), (5.0, 15.0))
+
+
 def _fake_ocr_module(factory):
     """rapidocr_onnxruntime 模块替身：RapidOCR 是工厂函数。"""
     module = types.ModuleType("rapidocr_onnxruntime")
@@ -292,6 +333,117 @@ class ParallelWorkerTest(unittest.TestCase):
                 self.assertEqual(ocr_frames._worker_count(conf), expected)
 
 
+class SparseFrameIndexTest(unittest.TestCase):
+    """共享采样可能给出不连续的帧号（1,3,5…）；OCR 结果必须按列表位置
+
+    对应回各自的帧与时间戳，既不能丢帧，也不能按 frame_no-1 做位置索引。
+    """
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="video-asr-ocr-sparse-")
+        self.addCleanup(self.temp.cleanup)
+        self.video = os.path.join(self.temp.name, "source.mp4")
+        self.frames_dir = os.path.join(self.temp.name, "frames")
+
+    def _factory(self, texts):
+        """按帧文件名中的序号返回该帧文本，序号缺失即视为编程错误。"""
+        seen = []
+
+        def factory(**kwargs):
+            def engine(path):
+                index = int(os.path.basename(path).split("_")[-1].split(".")[0])
+                seen.append(index)
+                return [["", texts[index], 0.9]], None
+            return engine
+
+        return factory, seen
+
+    def test_sparse_frame_numbers_map_to_their_own_timestamps(self):
+        texts = {1: "完全不同的甲内容", 3: "另一种乙描述", 5: "第三段丙文字"}
+        factory, seen = self._factory(texts)
+        frames = [(1, 0.0, "frame_00001.jpg"), (3, 10.0, "frame_00003.jpg"),
+                  (5, 20.0, "frame_00005.jpg")]
+        conf = {"max_workers": 4, "num_threads": 2, "min_confidence": 0.55,
+                "min_text_len": 2, "similarity": 0.95}
+        with mock.patch.object(ocr_frames, "sample_frames",
+                               return_value=(frames, 5.0, 60.0)), \
+                mock.patch.dict(sys.modules, {"rapidocr_onnxruntime": _fake_ocr_module(factory)}):
+            result = ocr_frames.run_ocr(self.video, self.frames_dir, conf)
+
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["frames"], 3)
+        self.assertEqual(sorted(seen), [1, 3, 5])
+        self.assertEqual([b["text"] for b in result["blocks"]],
+                         [texts[1], texts[3], texts[5]])
+        self.assertEqual([b["start"] for b in result["blocks"]], [0.0, 10.0, 20.0])
+        self.assertEqual([b["end"] for b in result["blocks"]], [5.0, 15.0, 25.0])
+
+    def test_sparse_frames_after_middle_drop_do_not_shift_timestamps(self):
+        texts = {1: "开场白画面文字", 2: "中段乙标题", 4: "结尾第四段字幕"}
+        factory, seen = self._factory(texts)
+        frames = [(1, 0.0, "frame_00001.jpg"), (2, 5.0, "frame_00002.jpg"),
+                  (4, 15.0, "frame_00004.jpg")]
+        conf = {"max_workers": 4, "num_threads": 2, "min_confidence": 0.55,
+                "min_text_len": 2, "similarity": 0.95}
+        with mock.patch.object(ocr_frames, "sample_frames",
+                               return_value=(frames, 5.0, 60.0)), \
+                mock.patch.dict(sys.modules, {"rapidocr_onnxruntime": _fake_ocr_module(factory)}):
+            result = ocr_frames.run_ocr(self.video, self.frames_dir, conf)
+
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual([b["text"] for b in result["blocks"]],
+                         [texts[1], texts[2], texts[4]])
+        self.assertEqual([b["start"] for b in result["blocks"]], [0.0, 5.0, 15.0])
+
+    def test_sparse_frames_with_shared_sampled_keep_mapping(self):
+        texts = {2: "共享采样甲", 7: "共享采样乙", 9: "共享采样丙"}
+        factory, seen = self._factory(texts)
+        frames = [(2, 5.0, "frame_00002.jpg"), (7, 30.0, "frame_00007.jpg"),
+                  (9, 40.0, "frame_00009.jpg")]
+        conf = {"max_workers": 4, "num_threads": 2, "min_confidence": 0.55,
+                "min_text_len": 2, "similarity": 0.95}
+        with mock.patch.object(ocr_frames, "sample_frames") as sample, \
+                mock.patch.dict(sys.modules, {"rapidocr_onnxruntime": _fake_ocr_module(factory)}):
+            result = ocr_frames.run_ocr(self.video, self.frames_dir, conf,
+                                        sampled=(frames, 5.0, 60.0))
+
+        sample.assert_not_called()
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["frames"], 3)
+        self.assertEqual(sorted(seen), [2, 7, 9])
+        self.assertEqual([b["text"] for b in result["blocks"]],
+                         [texts[2], texts[7], texts[9]])
+        self.assertEqual([b["start"] for b in result["blocks"]], [5.0, 30.0, 40.0])
+
+    def test_sparse_frames_partial_failure_keeps_other_frames_aligned(self):
+        texts = {1: "甲帧文字", 4: "丁帧文字", 6: "己帧文字"}
+        calls = []
+
+        def factory(**kwargs):
+            def engine(path):
+                index = int(os.path.basename(path).split("_")[-1].split(".")[0])
+                calls.append(index)
+                if index == 4:
+                    raise RuntimeError("single frame failed")
+                return [["", texts[index], 0.9]], None
+            return engine
+
+        frames = [(1, 0.0, "frame_00001.jpg"), (4, 15.0, "frame_00004.jpg"),
+                  (6, 25.0, "frame_00006.jpg")]
+        conf = {"max_workers": 4, "num_threads": 2, "min_confidence": 0.55,
+                "min_text_len": 2, "similarity": 0.95}
+        with mock.patch.object(ocr_frames, "sample_frames",
+                               return_value=(frames, 5.0, 60.0)), \
+                mock.patch.dict(sys.modules, {"rapidocr_onnxruntime": _fake_ocr_module(factory)}):
+            result = ocr_frames.run_ocr(self.video, self.frames_dir, conf)
+
+        self.assertEqual(result["status"], "partial")
+        self.assertIn("1 帧", result["error"])
+        self.assertEqual([b["text"] for b in result["blocks"]],
+                         [texts[1], texts[6]])
+        self.assertEqual([b["start"] for b in result["blocks"]], [0.0, 25.0])
+
+
 class RunOcrTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="video-asr-ocr-run-")
@@ -405,6 +557,291 @@ class RunOcrTest(unittest.TestCase):
             result = ocr_frames.run_ocr(self.video, self.frames_dir, self.conf)
         self.assertEqual(result["status"], "failed")
         self.assertIn("未安装 rapidocr-onnxruntime", result["error"])
+
+
+class _FrameContentMixin:
+    """临时目录里写真实帧文件：去重只认 SHA-256 内容，必须能读到字节。"""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="video-asr-ocr-content-")
+        self.addCleanup(self.temp.cleanup)
+        self.frames_dir = self.temp.name
+        self.conf = {"max_workers": 1, "num_threads": 1, "min_confidence": 0.55,
+                     "min_text_len": 2, "similarity": 0.85}
+
+    def _frame_file(self, idx, payload):
+        path = os.path.join(self.frames_dir, f"frame_{idx:05d}.jpg")
+        if payload is not None:
+            with open(path, "wb") as file:
+                file.write(payload if isinstance(payload, bytes) else payload.encode("utf-8"))
+        return (idx, (idx - 1) * 5.0, path)
+
+    def _run(self, frames, factory, **overrides):
+        conf = dict(self.conf, **overrides)
+        with mock.patch.object(ocr_frames, "sample_frames",
+                               return_value=(frames, 5.0, 60.0)), \
+                mock.patch.dict(sys.modules,
+                                {"rapidocr_onnxruntime": _fake_ocr_module(factory)}):
+            return ocr_frames.run_ocr("video.mp4", self.frames_dir, conf)
+
+
+class ContentDedupTest(_FrameContentMixin, unittest.TestCase):
+    """A) 完全相同内容只识别一次；同内容帧保留各自时间戳；不做近似去重。"""
+
+    def _text_engine(self, text_fn, calls=None):
+        def factory(**kwargs):
+            def engine(path):
+                if calls is not None:
+                    calls.append(os.path.basename(path))
+                return [["", text_fn(path), 0.9]], None
+            return engine
+        return factory
+
+    def test_identical_content_runs_ocr_once_and_keeps_timeline(self):
+        frames = [self._frame_file(1, b"\x00same-image-bytes"),
+                  self._frame_file(2, b"\x00same-image-bytes"),
+                  self._frame_file(3, b"\x00same-image-bytes")]
+        calls = []
+        result = self._run(frames, self._text_engine(lambda p: "同一画面文字", calls))
+
+        self.assertEqual(calls, ["frame_00001.jpg"])
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["frames_total"], 3)
+        self.assertEqual(result["frames_reused"], 2)
+        # 相邻同文合并语义不变：三帧同文仍合成一块，覆盖完整时间轴
+        self.assertEqual(len(result["blocks"]), 1)
+        block = result["blocks"][0]
+        self.assertEqual((block["start"], block["end"], block["frames"]), (0.0, 15.0, 3))
+
+    def test_reused_frame_keeps_its_own_timestamp(self):
+        frames = [self._frame_file(1, b"content-A"), self._frame_file(2, b"content-A"),
+                  self._frame_file(3, b"content-B"), self._frame_file(4, b"content-C")]
+        texts = {1: "甲甲甲画面", 3: "乙乙乙字幕", 4: "丙丙丙标题"}
+        calls = []
+        result = self._run(frames, self._text_engine(
+            lambda p: texts[int(os.path.basename(p)[6:11])], calls))
+
+        self.assertEqual(calls, ["frame_00001.jpg", "frame_00003.jpg", "frame_00004.jpg"])
+        self.assertEqual([b["text"] for b in result["blocks"]], [texts[1], texts[3], texts[4]])
+        self.assertEqual([(b["start"], b["end"]) for b in result["blocks"]],
+                         [(0.0, 10.0), (10.0, 15.0), (15.0, 20.0)])
+        self.assertEqual(result["frames_reused"], 1)
+
+    def test_near_identical_bytes_are_not_deduped(self):
+        frames = [self._frame_file(1, b"frame-hello-123"), self._frame_file(2, b"frame-hello-124")]
+        calls = []
+        result = self._run(frames, self._text_engine(
+            lambda p: "前段甲文字" if p.endswith("00001.jpg") else "后段乙文字", calls))
+
+        self.assertEqual(calls, ["frame_00001.jpg", "frame_00002.jpg"])
+        self.assertEqual(result["frames_reused"], 0)
+        self.assertEqual(len(result["blocks"]), 2)
+
+    def test_unreadable_frames_are_not_deduped(self):
+        frames = [_frame(1, 0.0), _frame(2, 5.0)]
+        calls = []
+        result = self._run(frames, self._text_engine(lambda p: "同文" + p[-6:-4], calls))
+
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["frames_reused"], 0)
+
+    def test_parallel_reuse_maps_to_its_own_representative(self):
+        frames = [self._frame_file(1, b"parallel-A"),
+                  self._frame_file(2, b"parallel-B"),
+                  self._frame_file(3, b"parallel-A")]
+        texts = {1: "甲画面第一", 2: "乙画面第二", 3: "本帧不应被识别"}
+        calls = []
+        result = self._run(frames, self._text_engine(
+            lambda p: texts[int(os.path.basename(p)[6:11])], calls), max_workers=2)
+
+        self.assertEqual(sorted(calls), ["frame_00001.jpg", "frame_00002.jpg"])
+        self.assertEqual(result["frames_reused"], 1)
+        self.assertEqual([b["text"] for b in result["blocks"]],
+                         [texts[1], texts[2], texts[1]])
+        self.assertEqual([b["start"] for b in result["blocks"]], [0.0, 5.0, 10.0])
+
+
+class OcrMetricsTest(_FrameContentMixin, unittest.TestCase):
+    """B) 真实指标：frames_total / frames_reused / engines_initialized / init_ms / inference_ms。"""
+
+    def test_metrics_report_real_work(self):
+        frames = [self._frame_file(1, b"dup-content"),
+                  self._frame_file(2, b"dup-content")]
+
+        def factory(**kwargs):
+            time.sleep(0.03)
+
+            def engine(path):
+                time.sleep(0.02)
+                return [["", "同一文字", 0.9]], None
+            return engine
+
+        result = self._run(frames, factory)
+
+        self.assertEqual(result["frames_total"], 2)
+        self.assertEqual(result["frames_done"], 2)
+        self.assertEqual(result["frames_reused"], 1)
+        self.assertEqual(result["engines_initialized"], 1)
+        self.assertGreaterEqual(result["init_ms"], 25.0)
+        self.assertGreaterEqual(result["inference_ms"], 15.0)
+
+    def test_inference_ms_excludes_engine_initialization(self):
+        frames = [self._frame_file(1, b"only-frame")]
+
+        def factory(**kwargs):
+            time.sleep(0.08)
+            return lambda path: ([["", "文字", 0.9]], None)
+
+        result = self._run(frames, factory)
+
+        self.assertEqual(result["engines_initialized"], 1)
+        self.assertGreaterEqual(result["init_ms"], 60.0)
+        self.assertLess(result["inference_ms"], 40.0)
+
+    def test_empty_sampled_frames_report_zero_metrics(self):
+        result = self._run([], lambda **kwargs: mock.Mock())
+
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["frames_total"], 0)
+        self.assertEqual(result["frames_done"], 0)
+        self.assertEqual(result["frames_reused"], 0)
+        self.assertEqual(result["engines_initialized"], 0)
+        self.assertEqual(result["init_ms"], 0.0)
+        self.assertEqual(result["inference_ms"], 0.0)
+
+    def test_reuse_also_saves_engine_initialization(self):
+        frames = [self._frame_file(i, b"same") for i in (1, 2, 3)]
+
+        def factory(**kwargs):
+            return lambda path: ([["", "同一文字", 0.9]], None)
+
+        result = self._run(frames, factory, max_workers=4)
+
+        self.assertEqual(result["frames_reused"], 2)
+        self.assertEqual(result["engines_initialized"], 1)
+
+
+class OcrProgressTest(_FrameContentMixin, unittest.TestCase):
+    """C) 可选 on_progress(dict)：每个时间轴位置完成后回调，回调异常不影响 OCR。"""
+
+    REPORT_KEYS = {"frames_total", "frames_done", "frames_reused", "init_ms", "inference_ms"}
+
+    def _factory(self):
+        def factory(**kwargs):
+            return lambda path: ([["", "画面文字", 0.9]], None)
+        return factory
+
+    def test_progress_reports_every_timeline_position(self):
+        frames = [self._frame_file(1, b"p1"), self._frame_file(2, b"p1"),
+                  self._frame_file(3, b"p3")]
+        reports = []
+        with mock.patch.object(ocr_frames, "sample_frames",
+                               return_value=(frames, 5.0, 60.0)), \
+                mock.patch.dict(sys.modules,
+                                {"rapidocr_onnxruntime": _fake_ocr_module(self._factory())}):
+            result = ocr_frames.run_ocr("video.mp4", self.frames_dir, self.conf,
+                                        on_progress=reports.append)
+
+        self.assertEqual(len(reports), 3)
+        for report in reports:
+            self.assertEqual(set(report), self.REPORT_KEYS)
+            self.assertEqual(report["frames_total"], 3)
+        self.assertEqual([r["frames_done"] for r in reports], [1, 2, 3])
+        self.assertEqual([r["frames_reused"] for r in reports], [0, 1, 1])
+        self.assertEqual([r["init_ms"] for r in reports],
+                         sorted(r["init_ms"] for r in reports))
+        self.assertEqual([r["inference_ms"] for r in reports],
+                         sorted(r["inference_ms"] for r in reports))
+        self.assertEqual(reports[-1]["frames_reused"], result["frames_reused"])
+        self.assertEqual(reports[-1]["init_ms"], result["init_ms"])
+        self.assertEqual(reports[-1]["inference_ms"], result["inference_ms"])
+
+    def test_progress_reports_after_failed_frame(self):
+        frames = [self._frame_file(1, b"ok1"), self._frame_file(2, b"bad"),
+                  self._frame_file(3, b"ok3")]
+
+        def factory(**kwargs):
+            def engine(path):
+                if path.endswith("00002.jpg"):
+                    raise RuntimeError("single frame failed")
+                return [["", "正常文字", 0.9]], None
+            return engine
+
+        reports = []
+        with mock.patch.object(ocr_frames, "sample_frames",
+                               return_value=(frames, 5.0, 60.0)), \
+                mock.patch.dict(sys.modules,
+                                {"rapidocr_onnxruntime": _fake_ocr_module(factory)}):
+            result = ocr_frames.run_ocr("video.mp4", self.frames_dir, self.conf,
+                                        on_progress=reports.append)
+
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual([r["frames_done"] for r in reports], [1, 2, 3])
+
+    def test_progress_callback_exception_does_not_break_ocr(self):
+        frames = [self._frame_file(1, b"x1"), self._frame_file(2, b"x1")]
+
+        def explode(report):
+            raise RuntimeError("callback exploded")
+
+        with mock.patch.object(ocr_frames, "sample_frames",
+                               return_value=(frames, 5.0, 60.0)), \
+                mock.patch.dict(sys.modules,
+                                {"rapidocr_onnxruntime": _fake_ocr_module(self._factory())}):
+            result = ocr_frames.run_ocr("video.mp4", self.frames_dir, self.conf,
+                                        on_progress=explode)
+
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["frames_reused"], 1)
+        self.assertEqual(len(result["blocks"]), 1)
+
+
+class InitFailureTest(_FrameContentMixin, unittest.TestCase):
+    """D) 模型初始化失败必须与逐帧识别失败区分：status=failed 且错误信息可辨识。"""
+
+    def test_engine_init_failure_is_failed_not_partial(self):
+        frames = [self._frame_file(1, b"i1"), self._frame_file(2, b"i2")]
+
+        def factory(**kwargs):
+            raise RuntimeError("模型权重缺失")
+
+        result = self._run(frames, factory)
+
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("初始化", result["error"])
+        self.assertIn("模型权重缺失", result["error"])
+        self.assertNotIn("帧文字识别失败", result["error"])
+        self.assertEqual(result["blocks"], [])
+        self.assertEqual(result["urls"], [])
+        self.assertEqual(result["engines_initialized"], 0)
+
+    def test_engine_init_failure_with_parallel_workers_is_failed(self):
+        frames = [self._frame_file(i, f"p{i}".encode()) for i in (1, 2, 3)]
+
+        def factory(**kwargs):
+            raise RuntimeError("onnxruntime provider 初始化失败")
+
+        result = self._run(frames, factory, max_workers=2)
+
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("初始化", result["error"])
+        self.assertEqual(result["blocks"], [])
+
+    def test_single_frame_recognition_failure_stays_partial(self):
+        frames = [self._frame_file(1, b"r1"), self._frame_file(2, b"r2")]
+
+        def factory(**kwargs):
+            def engine(path):
+                raise RuntimeError("single frame failed")
+            return engine
+
+        result = self._run(frames, factory)
+
+        self.assertEqual(result["status"], "partial")
+        self.assertIn("帧文字识别失败", result["error"])
+        self.assertNotIn("初始化", result["error"])
+        self.assertEqual(result["engines_initialized"], 1)
 
 
 if __name__ == "__main__":

@@ -54,6 +54,9 @@ SHARE_NOISE_RE = re.compile(
     r"|已分享"
     r")[\s\-—_|｜:：，,。；、]*", re.I)
 GENERIC_TAGS = {"热点", "热门", "推荐", "视频", "分享", "日常", "搞笑", "精选", "原创"}
+DOUYIN_METRIC_PREFIX = re.compile(
+    r"^(?:\d+(?:\.\d+)?\s+[A-Za-z]\s+)?"
+    r"\d{1,2}/\d{1,2}\s*[·•:]?\s*\d{1,2}(?:am|pm)\s+[A-Za-z]+:/\s*", re.I)
 
 
 def _hostname(url: str) -> str:
@@ -91,6 +94,7 @@ def _clean_hashtag(tag: str) -> str:
 def clean_title(title: str) -> str:
     """去掉标题里的平台尾巴、重复空白与冗余符号。"""
     s = re.sub(r"\s+", " ", (title or "")).strip()
+    s = DOUYIN_METRIC_PREFIX.sub("", s)
     s = HASHTAG_RE.sub(" ", s)
     s = NOISE_TITLE.sub(" ", s)
     s = re.sub(r"\s*[-—_|｜]{2,}\s*", " ", s)
@@ -98,11 +102,36 @@ def clean_title(title: str) -> str:
     return s[:120]
 
 
+SHARE_CONTEXT_MARKERS = (
+    "复制此链接", "复制这段内容",
+    "来自哔哩哔哩", "来自bilibili", "来自B站", "打开哔哩哔哩", "打开B站",
+    "来自YouTube", "打开YouTube", "Watch on YouTube",
+    "来自抖音", "打开抖音", "打开Dou音",
+)
+_SHARE_CONTEXT_BEFORE = re.compile(
+    r"(?:" + "|".join(re.escape(marker) for marker in SHARE_CONTEXT_MARKERS) +
+    r")[\s:：，,。；;、\-—_|｜]*$", re.I)
+_SHARE_CONTEXT_AFTER = re.compile(
+    r"^[\s:：，,。；;、\-—_|｜]*(?:" +
+    "|".join(re.escape(marker) for marker in SHARE_CONTEXT_MARKERS) + r")", re.I)
+
+
+def _share_context_url(text, urls):
+    """按固定分享提示与链接的紧邻关系选择视频链接，不按平台优先级猜测。"""
+    for match in URL_RE.finditer(text):
+        before = text[max(0, match.start() - 48):match.start()]
+        after = text[match.end():match.end() + 48]
+        if _SHARE_CONTEXT_BEFORE.search(before) or _SHARE_CONTEXT_AFTER.match(after):
+            return match.group(0)
+    return ""
+
+
 def clean_share_text(raw: str) -> dict:
     """从整段分享文案里拆出链接、可读标题和 #标签。"""
     text = raw or ""
     urls = URL_RE.findall(text)
-    url = urls[0].rstrip(".,;:!?，。；：！？）)]}】") if urls else ""
+    url = _share_context_url(text, urls) or (urls[0] if urls else "")
+    url = url.rstrip(".,;:!?，。；：！？）)]}】") if url else ""
     tags = []
     for t in HASHTAG_RE.findall(text):
         t = _clean_hashtag(t)

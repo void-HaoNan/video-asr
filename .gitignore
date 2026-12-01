@@ -36,6 +36,8 @@ __pycache__/
 *.jpeg
 *.webp
 font.ttc
+# 品牌图标是交付资产：仅放行插件图标目录，其余 PNG 仍不入库
+!extension/icons/*.png
 
 # ===== 一次性调试产物 =====
 t1.txt

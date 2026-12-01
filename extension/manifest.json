@@ -1,0 +1,48 @@
+{
+  "manifest_version": 3,
+  "name": "视频信息提取台插件",
+  "version": "0.1.0",
+  "description": "按用户选择的处理方式，将当前视频交给本机视频信息提取台。",
+  "permissions": ["tabs", "storage"],
+  "host_permissions": [
+    "http://127.0.0.1:8000/*",
+    "https://*.bilibili.com/*",
+    "https://*.b23.tv/*",
+    "https://*.bili2233.cn/*",
+    "https://*.douyin.com/*",
+    "https://*.iesdouyin.com/*",
+    "https://*.youtube.com/*",
+    "https://youtu.be/*",
+    "https://*.youtube-nocookie.com/*"
+  ],
+  "icons": {
+    "16": "icons/brand-16.png",
+    "32": "icons/brand-32.png",
+    "48": "icons/brand-48.png",
+    "128": "icons/brand-128.png"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/brand-16.png",
+      "32": "icons/brand-32.png",
+      "48": "icons/brand-48.png",
+      "128": "icons/brand-128.png"
+    }
+  },
+  "background": {"service_worker": "service-worker.js"},
+  "content_scripts": [{
+    "matches": [
+      "https://*.bilibili.com/*",
+      "https://*.b23.tv/*",
+      "https://*.bili2233.cn/*",
+      "https://*.douyin.com/*",
+      "https://*.iesdouyin.com/*",
+      "https://*.youtube.com/*",
+      "https://youtu.be/*",
+      "https://*.youtube-nocookie.com/*"
+    ],
+    "js": ["sites.js", "content.js"],
+    "run_at": "document_idle"
+  }]
+}

@@ -1,7 +1,8 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 """
-ASR 后端抽象层：本地 faster-whisper / 豆包（火山引擎）录音文件识别
+字幕转写引擎抽象层：本地 faster-whisper（本地字幕转写）/ 豆包（云端字幕转写，
+火山引擎录音文件识别）
 统一输出结构：
 {
   "backend": "local|doubao",
@@ -18,6 +19,7 @@ import glob
 import json
 import os
 import sys
+from contextlib import contextmanager
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 import sysconfig
@@ -45,7 +47,7 @@ class ASRCancelled(Exception):
 
 
 class _SegmentCallbackError(ASRRequestError):
-    """段回调（落库/SSE 推送）失败：必须让转写整体失败，且不触发云→本地回退"""
+    """段回调（落库/SSE 推送）失败：必须让字幕转写整体失败，且不触发云端→本地回退"""
 
 
 def _emit_segment(on_segment, seg, idx, backend):
@@ -54,7 +56,7 @@ def _emit_segment(on_segment, seg, idx, backend):
         on_segment(seg, idx)
     except Exception as e:
         raise _SegmentCallbackError(
-            f"{backend} 转写段回调失败（第 {idx + 1} 段）：{e}") from e
+            f"字幕转写段回调失败（第 {idx + 1} 段）：{e}") from e
 
 
 def _close_generator(gen):
@@ -145,7 +147,7 @@ def transcribe_local(audio_path, conf, models_dir, on_segment=None, should_stop=
         while True:
             if should_stop is not None and should_stop():
                 _close_generator(seg_iter)
-                raise ASRCancelled("本地转写已取消")
+                raise ASRCancelled("本地字幕转写已取消")
             try:
                 s = next(iterator)
             except StopIteration:
@@ -160,7 +162,7 @@ def transcribe_local(audio_path, conf, models_dir, on_segment=None, should_stop=
     except _SegmentCallbackError:
         raise                       # 段落没落库：中止转写并保留原异常链
     except Exception as e:
-        raise ASRRequestError(f"本地转写失败：{e}") from e
+        raise ASRRequestError(f"本地字幕转写失败：{e}") from e
 
     return {
         "backend": "local",
@@ -196,7 +198,7 @@ def _post(url, payload, headers, timeout=60):
         raise ASRRequestError(f"网络错误：{e.reason}") from e
     except Exception as e:
         # 读取超时（TimeoutError）、响应头/体类型异常等：统一收敛为请求错误，
-        # 否则调度层看不到 ASRError，云失败固定回退 local 就不会生效。
+        # 否则调度层看不到 ASRError，云端失败固定回退本地字幕转写就不会生效。
         raise ASRRequestError(f"请求失败（{type(e).__name__}）：{e}") from e
 
 
@@ -212,9 +214,9 @@ def _doubao_headers(conf):
 
 
 def doubao_submit_probe(audio_path, conf):
-    """连通性探测：只提交一段极短音频，验证 Key/资源包可用，不等待转写结果。"""
+    """连通性探测：只提交一段极短音频，验证 Key/资源包可用，不等待字幕转写结果。"""
     if not (conf.get("api_key") or "").strip():
-        raise ASRConfigError("未配置豆包 API Key")
+        raise ASRConfigError("未配置云端字幕转写 API Key")
     if not os.path.isfile(audio_path):
         raise ASRConfigError("探针音频不存在")
     with open(audio_path, "rb") as f:
@@ -228,7 +230,7 @@ def doubao_submit_probe(audio_path, conf):
     code = resp_headers.get("X-Api-Status-Code") or resp_headers.get("x-api-status-code") or ""
     if code and code != OK_CODE and code not in PENDING_CODES:
         raise ASRRequestError(
-            f"豆包提交失败 [{code}] {resp_headers.get('X-Api-Message','')} {body[:200]}")
+            f"云端字幕转写提交失败 [{code}] {resp_headers.get('X-Api-Message','')} {body[:200]}")
     return True
 
 
@@ -241,7 +243,7 @@ def _sleep_interruptibly(seconds, should_stop):
     end = time.time() + seconds
     while True:
         if should_stop():
-            raise ASRCancelled("豆包转写已取消")
+            raise ASRCancelled("云端字幕转写已取消")
         remaining = end - time.time()
         if remaining <= 0:
             return
@@ -252,10 +254,10 @@ def _transcribe_doubao(audio_path, conf, audio_public_url=None, should_stop=None
     api_key = (conf.get("api_key") or "").strip()
     if not api_key:
         raise ASRConfigError(
-            "豆包后端缺少 API Key。三种处理方式：\n"
-            "  1) 在 config.json 的 asr.doubao.api_key 填入火山引擎 API Key；\n"
+            "云端字幕转写缺少 API Key。三种处理方式：\n"
+            "  1) 在设置页填写云端字幕转写 API Key（DPAPI 加密存储）；\n"
             "  2) 用环境变量 DOUBAO_API_KEY 注入后重试；\n"
-            "  3) 将 asr.backend 改回 local。"
+            "  3) 将字幕转写引擎改回 local（本地字幕转写）。"
         )
 
     url = (audio_public_url or conf.get("audio_public_url") or "").strip()
@@ -267,7 +269,7 @@ def _transcribe_doubao(audio_path, conf, audio_public_url=None, should_stop=None
     else:
         if not os.path.isfile(audio_path):
             raise ASRConfigError(
-                "豆包后端既无公网 URL，本地音频文件也不存在。\n"
+                "云端字幕转写既无公网 URL，本地音频文件也不存在。\n"
                 "  处理方式：\n"
                 "  1) 确认音频路径正确；\n"
                 "  2) 或在 asr.doubao.audio_public_url 填入公网 URL；\n"
@@ -296,8 +298,8 @@ def _transcribe_doubao(audio_path, conf, audio_public_url=None, should_stop=None
     }
     if conf.get("language"):
         payload["request"]["language"] = conf["language"]
-    # 术语表与云 ASR 的配合：豆包 bigmodel 不支持请求内直接传热词，
-    # 需在控制台建词表后传 ID。boosting=提升识别概率，correct=结果替换（可纠 Cloud Code）。
+    # 术语表与云端字幕转写的配合：豆包 bigmodel 不支持请求内直接传热词，
+    # 需在火山引擎控制台建词表后传 ID。boosting=提升识别概率，correct=结果替换（可纠 Cloud Code）。
     if conf.get("boosting_table_id"):
         payload["request"]["boosting_table_id"] = conf["boosting_table_id"]
     if conf.get("boosting_table_name"):
@@ -306,12 +308,12 @@ def _transcribe_doubao(audio_path, conf, audio_public_url=None, should_stop=None
         payload["request"]["correct_table_id"] = conf["correct_table_id"]
 
     if should_stop is not None and should_stop():
-        raise ASRCancelled("豆包转写已取消")
+        raise ASRCancelled("云端字幕转写已取消")
     t0 = time.time()
     resp_headers, body = _post(SUBMIT_URL, payload, headers)
     code = resp_headers.get("X-Api-Status-Code") or resp_headers.get("x-api-status-code") or ""
     if code and code != OK_CODE and code not in PENDING_CODES:
-        raise ASRRequestError(f"提交失败 [{code}] {resp_headers.get('X-Api-Message', '')} {body[:300]}")
+        raise ASRRequestError(f"云端字幕转写提交失败 [{code}] {resp_headers.get('X-Api-Message', '')} {body[:300]}")
 
     # 轮询
     interval = max(2, int(conf.get("poll_interval", 5)))
@@ -320,7 +322,7 @@ def _transcribe_doubao(audio_path, conf, audio_public_url=None, should_stop=None
     while time.time() < deadline:
         _sleep_interruptibly(interval, should_stop)
         if should_stop is not None and should_stop():
-            raise ASRCancelled("豆包转写已取消")
+            raise ASRCancelled("云端字幕转写已取消")
         try:
             q_headers, q_body = _post(QUERY_URL, {}, headers)
         except ASRRequestError as e:
@@ -332,10 +334,10 @@ def _transcribe_doubao(audio_path, conf, audio_public_url=None, should_stop=None
             break
         if q_code in PENDING_CODES or not q_code:
             continue
-        raise ASRRequestError(f"查询失败 [{q_code}] {q_headers.get('X-Api-Message', '')} {q_body[:300]}")
+        raise ASRRequestError(f"云端字幕转写查询失败 [{q_code}] {q_headers.get('X-Api-Message', '')} {q_body[:300]}")
 
     if result is None:
-        raise ASRRequestError(f"豆包转写超时（>{conf.get('timeout_sec', 1800)}s）")
+        raise ASRRequestError(f"云端字幕转写超时（>{conf.get('timeout_sec', 1800)}s）")
 
     res = result.get("result") or {}
     utterances = res.get("utterances") or []
@@ -363,8 +365,8 @@ def _transcribe_doubao(audio_path, conf, audio_public_url=None, should_stop=None
 
 
 def transcribe_doubao(audio_path, conf, audio_public_url=None, should_stop=None):
-    """豆包云转写入口：把解析/响应类型等非 ASRError 异常统一收敛为 ASRRequestError，
-    让调度层的“云失败固定回退 local”能真正生效；取消与 KeyboardInterrupt/SystemExit 不拦截。"""
+    """云端字幕转写入口：把解析/响应类型等非 ASRError 异常统一收敛为 ASRRequestError，
+    让调度层的“云端失败固定回退本地”能真正生效；取消与 KeyboardInterrupt/SystemExit 不拦截。"""
     try:
         return _transcribe_doubao(audio_path, conf, audio_public_url, should_stop=should_stop)
     except ASRCancelled:
@@ -372,7 +374,7 @@ def transcribe_doubao(audio_path, conf, audio_public_url=None, should_stop=None)
     except ASRError:
         raise
     except Exception as e:
-        raise ASRRequestError(f"豆包转写异常（{type(e).__name__}）：{e}") from e
+        raise ASRRequestError(f"云端字幕转写异常（{type(e).__name__}）：{e}") from e
 
 
 # ---------------------------------------------------------------- 调度
@@ -388,25 +390,37 @@ def _inject_cloud_key(asr_conf):
 
 
 def transcribe(audio_path, asr_conf, models_dir, audio_public_url=None, on_segment=None,
-               effective_backend=None, should_stop=None):
+               effective_backend=None, should_stop=None, local_context=None):
     """
-    统一 ASR 调度。
+    统一字幕转写调度。
     - effective_backend: 由上层根据设置解析出的实际后端（local/doubao）；不传则用 asr_conf.backend。
     - should_stop: 可选取消谓词；触发时抛 ASRCancelled 原样上抛，绝不回退/包装。
-    - step44：云 ASR 失败固定自动回退本地（无开关）；回退结果带 fallback_from/fallback_reason，
-      由上层落成任务行提示，回退不改变已推送段落的语义。
+    - local_context: 可选零参可调用对象，返回上下文管理器；本地字幕转写（含云端失败
+      回退）在这层上下文内执行。调度层用它让云端网络提交/轮询不持 CPU 许可，只在
+      回退本地时重新取得同一许可；None 表示调用方已持许可或无需许可。
+    - step44：云端字幕转写失败固定自动回退本地字幕转写（无开关）；回退结果带
+      fallback_from/fallback_reason，由上层落成任务行提示，回退不改变已推送段落的语义。
     """
     asr_conf = _inject_cloud_key(asr_conf)
     backend = (effective_backend or asr_conf.get("backend") or "local").lower()
 
+    @contextmanager
+    def _local_permit():
+        if local_context is None:
+            yield
+            return
+        with local_context():
+            yield
+
     def _local():
-        return transcribe_local(audio_path, asr_conf.get("local") or {}, models_dir,
-                                on_segment=on_segment, should_stop=should_stop)
+        with _local_permit():
+            return transcribe_local(audio_path, asr_conf.get("local") or {}, models_dir,
+                                    on_segment=on_segment, should_stop=should_stop)
 
     def _fallback_to_local(error):
-        """云侧失败固定回退本地；本地失败不在这里处理，避免二次回退。"""
+        """云端失败固定回退本地字幕转写；本地失败不在这里处理，避免二次回退。"""
         # step44：固定自动回退，不再读取 allow_fallback 开关
-        print(f"  [ASR] {backend} 失败（{str(error)[:120]}），自动回退到 local", file=sys.stderr)
+        print(f"  [ASR] {backend} 失败（{str(error)[:120]}），自动回退到本地字幕转写", file=sys.stderr)
         result = _local()
         result["fallback_from"] = backend
         result["fallback_reason"] = str(error)[:300]
@@ -423,7 +437,7 @@ def transcribe(audio_path, asr_conf, models_dir, audio_public_url=None, on_segme
             return result
         if backend == "local":
             return _local()
-        raise ASRConfigError(f"未知的 ASR 后端：{backend}（可选 local / doubao）")
+        raise ASRConfigError(f"未知的字幕转写引擎：{backend}（可选 local / doubao）")
     except ASRCancelled:
         raise                       # 取消：原样上抛，绝不回退、绝不包装
     except _SegmentCallbackError:
@@ -433,8 +447,8 @@ def transcribe(audio_path, asr_conf, models_dir, audio_public_url=None, on_segme
             return _fallback_to_local(e)
         raise
     except Exception as e:
-        # 兜底：云侧任何未预期异常都不能绕过回退，本地则按请求错误上抛
-        error = ASRRequestError(f"{backend} 转写异常（{type(e).__name__}）：{e}")
+        # 兜底：云端任何未预期异常都不能绕过回退，本地则按请求错误上抛
+        error = ASRRequestError(f"{backend} 字幕转写异常（{type(e).__name__}）：{e}")
         if backend != "local":
             return _fallback_to_local(error)
         raise error from e

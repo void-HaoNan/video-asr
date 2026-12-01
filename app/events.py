@@ -65,6 +65,12 @@ def recent(vid, after_seq=0):
         return [e for e in _recent.get(vid, ()) if e.get("seq", 0) > after_seq]
 
 
+def current_seq(vid):
+    """当前已发布事件序号；快照据此让客户端丢弃更旧的重放事件。"""
+    with _lock:
+        return _seq.get(vid, 0)
+
+
 def clear(vid):
     """任务结束/删除后释放缓冲（保留订阅者，连接关闭时自行退订）。
 

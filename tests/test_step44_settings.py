@@ -91,8 +91,12 @@ class ForcedFallbackTest(unittest.TestCase):
                 asr_backends.transcribe("dummy.wav", {"backend": "local", "local": {}}, "models")
 
     def test_resolve_ignores_retired_switch(self):
-        self.assertEqual(asr_config.resolve(
-            {"asr": {"backend": "doubao", "cloud_enabled": False}})["backend"], "doubao")
+        with mock.patch.object(asr_config.db, "has_setting", return_value=False), \
+             mock.patch.object(asr_config.db, "get_setting") as m_get:
+            resolved = asr_config.resolve(
+                {"asr": {"backend": "doubao", "cloud_enabled": False}})
+        self.assertEqual(resolved["backend"], "doubao")
+        m_get.assert_not_called()
 
 
 if __name__ == "__main__":

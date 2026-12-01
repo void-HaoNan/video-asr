@@ -3,6 +3,7 @@
 
 全部离线：urlopen / _post / faster-whisper 均以 mock 替代，不访问网络、不加载模型。
 """
+import contextlib
 import json
 import os
 import sqlite3
@@ -211,6 +212,95 @@ class CloudFallbackTest(_DispatchTestBase):
                     self.audio, {"backend": "local", "local": {}}, "models")
         self.assertIsInstance(caught.exception.__cause__, RuntimeError)
         self.assertNotIsInstance(caught.exception, asr_backends.ASRConfigError)
+
+
+class LocalContextTest(_DispatchTestBase):
+    """云端网络期不持许可，回退/本地路径必须通过 local_context 钩子取同一许可。"""
+
+    def _local_result(self):
+        return {"backend": "local", "segments": [{"start": 0.0, "end": 1.0, "text": "本地"}]}
+
+    def _hook(self, order):
+        @contextlib.contextmanager
+        def hook():
+            order.append("gate")
+            try:
+                yield
+            finally:
+                order.append("release")
+        return hook
+
+    def test_cloud_success_never_enters_local_context(self):
+        order = []
+        with mock.patch.object(
+                asr_backends, "_post",
+                side_effect=self._post_sequence(self._doubao_result_body([]))), \
+                mock.patch.object(asr_backends.time, "sleep"), \
+                mock.patch.object(asr_backends, "transcribe_local") as local:
+            result = asr_backends.transcribe(
+                self.audio, {"backend": "doubao", "doubao": self._doubao_conf()}, "models",
+                local_context=self._hook(order))
+        self.assertEqual(result["backend"], "doubao")
+        self.assertEqual(order, [], "云端成功路径不得取本地 CPU 许可")
+        local.assert_not_called()
+
+    def test_cloud_failure_fallback_uses_local_context(self):
+        order = []
+
+        def cloud(*args, **kwargs):
+            order.append("cloud")
+            raise asr_backends.ASRRequestError("云端转写失败")
+
+        def local(*args, **kwargs):
+            order.append("local")
+            return self._local_result()
+
+        with mock.patch.object(asr_backends, "transcribe_doubao", side_effect=cloud), \
+                mock.patch.object(asr_backends, "transcribe_local", side_effect=local):
+            result = asr_backends.transcribe(
+                self.audio, {"backend": "doubao", "doubao": self._doubao_conf()}, "models",
+                local_context=self._hook(order))
+
+        self.assertEqual(order, ["cloud", "gate", "local", "release"],
+                         "回退本地必须在云端失败后才取许可，并在本地转写结束后释放")
+        self.assertEqual(result["backend"], "local")
+        self.assertEqual(result["fallback_from"], "doubao")
+        self.assertEqual(result["fallback_reason"], "云端转写失败")
+
+    def test_local_backend_runs_inside_local_context(self):
+        order = []
+
+        def local(*args, **kwargs):
+            order.append("local")
+            return self._local_result()
+
+        with mock.patch.object(asr_backends, "transcribe_local", side_effect=local):
+            result = asr_backends.transcribe(
+                self.audio, {"backend": "local", "local": {}}, "models",
+                local_context=self._hook(order))
+
+        self.assertEqual(order, ["gate", "local", "release"])
+        self.assertEqual(result["backend"], "local")
+
+    def test_local_context_cancel_stops_without_local_retry(self):
+        order = []
+
+        @contextlib.contextmanager
+        def hook():
+            order.append("gate")
+            raise asr_backends.ASRCancelled("等待 CPU 许可时任务已暂停")
+            yield                       # pragma: no cover - 仅满足生成器语义
+
+        with mock.patch.object(asr_backends, "transcribe_doubao",
+                               side_effect=asr_backends.ASRRequestError("云端失败")), \
+                mock.patch.object(asr_backends, "transcribe_local") as local:
+            with self.assertRaises(asr_backends.ASRCancelled):
+                asr_backends.transcribe(
+                    self.audio, {"backend": "doubao", "doubao": self._doubao_conf()},
+                    "models", local_context=hook)
+
+        self.assertEqual(order, ["gate"])
+        local.assert_not_called()
 
 
 class SegmentCallbackTest(_DispatchTestBase):
