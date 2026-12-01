@@ -263,6 +263,12 @@ class InteractionContractTest(unittest.TestCase):
                       "任务行不应再用 role=button 包裹内部按钮")
         self.assertIn('id="list" role="list"', HTML)
 
+    def test_cross_task_search_waits_for_target_player_instead_of_fixed_timeout(self):
+        self.assertNotIn("setTimeout(()=>seek(t),300)", JS,
+                         "跨任务搜索不得用固定 300ms 猜测播放器就绪")
+        self.assertIn("pendingSeek", JS)
+        self.assertIn("consumePendingSeek", JS)
+
 
 class NamingConsistencyContractTest(unittest.TestCase):
     def test_reprocess_and_pause_wording_avoid_retired_terms(self):

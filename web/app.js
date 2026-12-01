@@ -1,4 +1,9 @@
 const $ = s => document.querySelector(s);
+// localStorage 在禁用存储/配额异常时会抛错；顶层初始化不能因此整体中断。
+const store = {
+  get(key){ try{ return localStorage.getItem(key); }catch(e){ return null; } },
+  set(key,value){ try{ localStorage.setItem(key,value); }catch(e){} }
+};
 const isImeEnter = e => e.isComposing || e.keyCode === 229;
 // 轻量提示条：短暂显示一条消息，不打断操作（P1 磁盘清理失败 / P5 重复提交复用）
 let toastTimer = null;
@@ -34,6 +39,7 @@ const viewState = {
   ent:{query:"",active:false,items:[],seq:0,scrollTop:0,error:"",filter:"all"}
 };
 let lastActiveIdx = null, followEnabled = true, followSuppressedUntil = 0, followScroll = false;
+let pendingSeek = null;   // 跨任务搜索点击后，等目标任务播放器就绪再跳，避免 300ms 猜测
 let listSeq = 0;
 let settingsLoaded = false;                  // 设置读取成功前禁止保存，避免默认值覆盖真实配置
 let summaryTimer = null, summaryWatch = 0;   // 自动总结兜底轮询（SSE 断线时仍能自动呈现）
@@ -144,25 +150,36 @@ const api = async (p,o) => {
   return r.json();
 };
 const seek = t => { const p=$("#player"); if(!p.src)return; p.currentTime=Math.max(0,t); p.play().catch(()=>{}); };
+function consumePendingSeek(id){
+  if(!pendingSeek || pendingSeek.vid!==id) return;
+  const p=$("#player"); if(!p.src) return;
+  const target=pendingSeek.t;
+  const run=()=>{
+    if(!pendingSeek || pendingSeek.vid!==id) return;
+    pendingSeek=null; seek(target);
+  };
+  if(p.readyState>0) run();
+  else p.addEventListener("loadedmetadata",run,{once:true});
+}
 
 /* ---- 主题 ---- */
 const THEME_ACCENTS=["miku","orange","sky","cream","lavender","sakura","rose"];
 function applyTheme(){
-  const savedTheme=localStorage.getItem("theme"), savedAccent=localStorage.getItem("accent");
+  const savedTheme=store.get("theme"), savedAccent=store.get("accent");
   const t=savedTheme==="dark"?"dark":"light";
   const a=THEME_ACCENTS.includes(savedAccent)?savedAccent:"miku";
-  if(savedAccent!==a) localStorage.setItem("accent",a);
+  if(savedAccent!==a) store.set("accent",a);
   document.documentElement.dataset.theme=t; document.documentElement.dataset.accent=a;
   document.querySelectorAll(".swatch").forEach(b=>b.setAttribute("aria-pressed",b.dataset.a===a));
 }
-document.querySelectorAll(".swatch").forEach(b=>b.onclick=()=>{localStorage.setItem("accent",b.dataset.a);applyTheme();});
-$("#darkToggle").onclick=()=>{const t=document.documentElement.dataset.theme==="dark"?"light":"dark";localStorage.setItem("theme",t);applyTheme();};
+document.querySelectorAll(".swatch").forEach(b=>b.onclick=()=>{store.set("accent",b.dataset.a);applyTheme();});
+$("#darkToggle").onclick=()=>{const t=document.documentElement.dataset.theme==="dark"?"light":"dark";store.set("theme",t);applyTheme();};
 applyTheme();
 
 /* ---- 可拖拽分栏 ---- */
 (function initSplit(){
   const root=document.documentElement;
-  const savedL=localStorage.getItem("wLeft"), savedR=localStorage.getItem("wRight");
+  const savedL=store.get("wLeft"), savedR=store.get("wRight");
   if(savedL) root.style.setProperty("--w-left",savedL+"px");
   if(savedR) root.style.setProperty("--w-right",savedR+"px");
   function bind(el,which,min,max,invert){
@@ -171,7 +188,7 @@ applyTheme();
     let pointerId=null;
     el.tabIndex=0; el.setAttribute("aria-valuemin",min); el.setAttribute("aria-valuemax",max);
     function current(){return parseFloat(getComputedStyle(root).getPropertyValue(prop))||min;}
-    function persist(){localStorage.setItem(storage,Math.round(current()));}
+    function persist(){store.set(storage,Math.round(current()));}
     function setValue(value){
       const rect=$("main").getBoundingClientRect();
       const other=parseFloat(getComputedStyle(root).getPropertyValue(
@@ -213,7 +230,7 @@ applyTheme();
 /* ---- 视频/字幕停靠卡片的垂直分隔 ---- */
 (function initStackSplit(){
   const el=$("#stackSplit"), root=document.documentElement;
-  const saved=localStorage.getItem("hVideo");
+  const saved=store.get("hVideo");
   if(saved) root.style.setProperty("--h-video",saved+"px");
   let pointerId=null;
   el.setAttribute("aria-valuemin","160");
@@ -226,7 +243,7 @@ applyTheme();
     el.setAttribute("aria-valuemax",Math.round(max));
     el.setAttribute("aria-valuenow",Math.round(next));
   }
-  function persist(){localStorage.setItem("hVideo",Math.round(current()));}
+  function persist(){store.set("hVideo",Math.round(current()));}
   el.addEventListener("pointerdown",e=>{
     if(e.button!==0)return;
     e.preventDefault(); pointerId=e.pointerId; el.setPointerCapture(pointerId); el.classList.add("drag");
@@ -700,6 +717,9 @@ async function submitReprocess(){
 }
 $("#reprocessForm").addEventListener("submit",e=>{e.preventDefault();submitReprocess();});
 $("#reprocessCancel").onclick=()=>{$("#reprocessDialog").close();reprocessId="";};
+$("#reprocessDialog").addEventListener("close",()=>{
+  reprocessId=""; $("#reprocessSubmit").disabled=false; $("#reprocessError").textContent="";
+});
 $("#reprocessAsr").addEventListener("change",()=>{
   if(!$("#reprocessAsr").checked)$("#reprocessDiarization").checked=false;
 });
@@ -763,6 +783,9 @@ async function submitDelete(){
   await loadList();
 }
 $("#deleteCancel").onclick=()=>{$("#deleteDialog").close();deleteTarget="";};
+$("#deleteDialog").addEventListener("close",()=>{
+  deleteTarget=""; $("#deleteConfirm").disabled=false;
+});
 $("#deleteConfirm").onclick=submitDelete;
 async function jobAction(act,id){
   const job=$(`.job[data-id="${id}"]`);
@@ -959,6 +982,7 @@ function clearSelectedTaskView(){
 }
 async function select(id){
   const seq=++selectSeq;   // 选择代次：晚到的旧 timeline 不得覆盖当前任务
+  pendingSeek=null;        // 手动切换任务时丢弃上一任务未消费的跳转
   closeStream(); streamOn=false;
   stopSummaryWatch();
   savePaneScroll();
@@ -1280,8 +1304,11 @@ function renderSearchResults(){
   p.querySelectorAll(".search-row").forEach(el=>el.onclick=()=>{
     const vid=el.dataset.v, t=+el.dataset.t;
     if(vid && vid!==current){
-      select(vid).then(()=>setTimeout(()=>seek(t),300))
-                 .catch(e=>toast("打开任务失败："+e.message,"warn"));
+      select(vid).then(()=>{
+        if(current!==vid) return;
+        pendingSeek={vid,t};
+        consumePendingSeek(vid);
+      }).catch(e=>toast("打开任务失败："+e.message,"warn"));
     }
     else seek(t);
   });
@@ -1372,6 +1399,7 @@ function onReady(id){
   const want=`/api/videos/${id}/stream`;
   if(p.src && p.src.indexOf(want)>=0 && p.readyState>0){ showPlayerPh(null); return; }
   p.src=want; p.load(); showPlayerPh(null);   // ready=视频文件已就绪，撤掉占位层
+  consumePendingSeek(id);
 }
 // 说话人到达时就地补标签：不重建 pane，保留滚动位置与当前行高亮
 function syncPaneSpeakers(){
