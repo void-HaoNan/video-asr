@@ -801,6 +801,7 @@ const scenarios = {
       const video = (APP.peek().data && APP.peek().data.video) || {};
       return {
         hidden: el.hidden, text: el.textContent,
+        ariaLive: el.getAttribute('aria-live'),
         total: video.frames_total === undefined ? null : video.frames_total,
         done: video.frames_done === undefined ? null : video.frames_done,
         reused: video.frames_reused === undefined ? null : video.frames_reused
@@ -2629,6 +2630,12 @@ class FrontendBehaviorTest(unittest.TestCase):
         r = self.run_scenario("ocr_frame_progress")
         self.assertIn("画面文字转写等待中", r["pending"]["text"])
         self.assertNotIn("已完成", r["pending"]["text"])
+        self.assertEqual(r["pending"]["ariaLive"], "polite",
+                         "首次状态出现应允许读屏播报")
+        self.assertEqual(r["running"]["ariaLive"], "polite",
+                         "状态从等待中切到处理中应播报")
+        self.assertEqual(r["noReuse"]["ariaLive"], "off",
+                         "仅帧数刷新不应反复打断读屏")
         self.assertEqual(r["running"]["total"], 12)
         self.assertEqual(r["running"]["done"], 3)
         self.assertEqual(r["running"]["reused"], 2)

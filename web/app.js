@@ -40,6 +40,7 @@ let summaryTimer = null, summaryWatch = 0;   // 自动总结兜底轮询（SSE �
 let searchTimer = null;                      // 当前视图搜索防抖
 // 总结阶段只由真实事件驱动：running 显示实时耗时，done 才显示总耗时，失败/跳过不冒充成功
 let summaryPhase = "none", summaryError = "";
+let moduleStatusKey = null;   // 只有状态词变化才让读屏播报，纯帧数刷新不打断
 const STATUS = {pending:"排队中", downloading:"下载中", processing:"处理中", awaiting_confirm:"等待确认",
                 paused:"已暂停", interrupted:"已中断", done:"已完成", failed:"失败"};
 const ACTIVE = ["pending","downloading","processing"];
@@ -254,7 +255,8 @@ function settingsFocusables(){
   const panel=$("#settings"); if(!panel)return [];
   return [...panel.querySelectorAll(
     'button:not([disabled]),a[href],input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])'
-  )].filter(el=>!el.hidden);
+  )].filter(el=>!el.hidden &&
+    (typeof el.getClientRects!=="function" || el.getClientRects().length>0));
 }
 function trapSettingsFocus(e){
   if(e.key!=="Tab")return;
@@ -937,6 +939,7 @@ function showPlayerPh(text){
 // 切任务先清空上一任务的视图：旧段落/总结/说话人/阶段/横幅绝不残留到新任务
 function clearSelectedTaskView(){
   data=null; summary=null; summaryPhase="none"; summaryError="";
+  moduleStatusKey=null;   // 新任务首次状态仍要让读屏播报
   speakerFilter=null; lastActiveIdx=null; lastIdx=-1; lastSeq=0; resumeWaitId=null;
   followEnabled=true; followSuppressedUntil=0;
   hideSummaryElapsed();
@@ -1015,6 +1018,12 @@ function renderModuleStatus(){
     }
     return [name+"中"];
   }):[];
+  const stateKey=v?`${v.status}|${v.ocr_status||""}|${v.vision_status||""}`:"";
+  const stateChanged=stateKey!==moduleStatusKey;
+  moduleStatusKey=stateKey;
+  // 帧进度每推进一帧都会重绘；先切 aria-live 再写文本，只有 pending/running/终态
+  // 切换才播报，纯数字刷新保持 off，避免读屏被连续数字淹没。
+  el.setAttribute("aria-live", stateChanged ? "polite" : "off");
   el.textContent=labels.join(" · ");
   el.hidden=!labels.length;
 }

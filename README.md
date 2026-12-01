@@ -264,9 +264,9 @@
 >
 > **第三十阶段验证边界**：`test_metadata_urls.py` 覆盖私网/回环/非标准端口/伪协议/用户信息拒绝、非图片响应不落盘、图片重编码为 JPEG；`test_asr_dispatch.py` 覆盖超 20MB 音频在提交前被拒绝；`test_summary.py` 覆盖短 ASCII 证据门槛；`test_process_cancellation.py` 覆盖 generic 下载的 `kill_tree`；`test_task_options.py`/`test_frontend_behavior.py` 覆盖网页读取同一份预设与 staging 失败字段回滚；`test_websearch.py` 覆盖 Bing HTML 解析与预算；`test_diarize_cli.py` 覆盖分离子进程参数/采样率/原子写 JSON；`test_douyin_grab.py` 覆盖 cookie 路径与只加载抖音域。**没有发起真实封面下载、真实云端 ASR、真实 yt-dlp 进程树清理，也没有在真实浏览器验证新预设加载**；全量离线回归 **816 项通过、0 失败**。
 
-> **第三十一阶段（可访问性收口包）**：设置面板补 `aria-modal="true"` 与 `aria-labelledby="settingsTitle"`，`setSettingsOpen` 记录打开前焦点并在关闭时还原；Tab 在面板内循环（Shift+Tab 反向），Esc 与点外部关闭时移除监听。任务列表改为 `role="list"`，任务行由 `role="button"` 改为 `role="listitem"`，不再把「重新处理/暂停/原链接/删除」等交互按钮嵌在 button 语义内；整行点击与 Enter/Space 选择保留，行内按钮继续独立可聚焦。
+> **第三十一阶段（可访问性收口包）**：设置面板补 `aria-modal="true"` 与 `aria-labelledby="settingsTitle"`，`setSettingsOpen` 记录打开前焦点并在关闭时还原；Tab 在面板内循环（Shift+Tab 反向），Esc 与点外部关闭时移除监听。任务列表改为 `role="list"`，任务行由 `role="button"` 改为 `role="listitem"`，不再把「重新处理/暂停/原链接/删除」等交互按钮嵌在 button 语义内；整行点击与 Enter/Space 选择保留，行内按钮继续独立可聚焦。`#moduleStatus` 的 `aria-live` 改为动态：只有 `pending/running/终态` 变化时设为 `polite`，OCR 帧数刷新设为 `off`，避免处理中连续数字打断读屏。
 >
-> **第三十一阶段验证边界**：`test_ui_regressions.py` 断言设置面板的 `aria-modal`/`aria-labelledby`、焦点陷阱函数与 `settingsReturnFocus`，以及任务列表/任务行的角色；**没有在真实浏览器用键盘逐次 Tab、Shift+Tab、Esc 或屏幕阅读器验收焦点循环与播报**。全量离线回归仍为 **816 项通过、0 失败**。
+> **第三十一阶段验证边界**：`test_ui_regressions.py` 断言设置面板的 `aria-modal`/`aria-labelledby`、焦点陷阱函数与 `settingsReturnFocus`，以及任务列表/任务行的角色；`test_frontend_behavior.py` 的 OCR 帧进度场景断言首次/状态切换为 `polite`、纯数字刷新为 `off`。**没有在真实浏览器用键盘逐次 Tab、Shift+Tab、Esc 或屏幕阅读器验收焦点循环、播报与 `aria-live` 行为**。全量离线回归仍为 **816 项通过、0 失败**。
 
 
 
