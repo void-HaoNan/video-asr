@@ -98,6 +98,27 @@ class TaskOptionsTest(unittest.TestCase):
         self.assertEqual(listed["title"], "一个视频讲清AI产品经理的本质")
         self.assertEqual(main.timeline(vid)["video"]["title"], "一个视频讲清AI产品经理的本质")
 
+    def test_failed_staging_rolls_back_reprocess_option_overrides(self):
+        vid = db.create_video("local://staging-fail-" + self.id(), "local")
+        db.update(vid, status="done", force=0, options_customized=0,
+                  asr_backend_override=None, skip_download=0, progress=100,
+                  error=None)
+
+        with mock.patch.object(db, "backup_results", side_effect=RuntimeError("模拟备份失败")), \
+                mock.patch.object(main.worker, "submit") as submit:
+            with self.assertRaises(RuntimeError):
+                main.reprocess(vid, main.ReprocessReq())
+
+        submit.assert_not_called()
+        row = db.get(vid)
+        self.assertEqual(row["status"], "done")
+        self.assertEqual(row["force"], 0)
+        self.assertEqual(row["options_customized"], 0,
+                         "失败的重处理不能把任务永久标成已自定义")
+        self.assertIsNone(row["asr_backend_override"])
+        self.assertEqual(row["skip_download"], 0)
+        self.assertEqual(row["progress"], 100)
+
     def test_reprocess_applies_explicit_options_and_marks_custom(self):
         created = self._create()
         vid = created["id"]

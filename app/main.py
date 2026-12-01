@@ -504,11 +504,14 @@ def create(req: CreateReq):
     return payload
 
 
-def _prepare_staging(vid, previous_status, rollback=False):
+def _prepare_staging(vid, previous_status, rollback=False, restore_fields=None):
     """入队前的 staging 准备：先收口残留备份再重新备份，失败则把状态退回原值，任务仍可重试。
 
     rollback_staging 自行判断残留备份的归属：已完整轮次的备份（done 后提交备份
     失败留下的）直接丢弃，未完成轮次才回滚；随后把当前结果备份为新一轮快照。
+    失败时除 status/stage 外，还要恢复 transition 已写入的 force/options_customized/
+    skip_download/asr_backend_override 等字段，否则一次失败的重处理会把任务永久
+    标成“已自定义”。
     """
     try:
         if rollback and db.has_staging(vid):
@@ -516,7 +519,9 @@ def _prepare_staging(vid, previous_status, rollback=False):
         if not db.has_staging(vid):
             db.backup_results(vid)
     except Exception:
-        db.update(vid, _force_status=True, status=previous_status, stage="重新处理准备失败")
+        fields = dict(restore_fields or {})
+        fields.update(status=previous_status, stage="重新处理准备失败")
+        db.update(vid, _force_status=True, **fields)
         raise
 
 
@@ -539,7 +544,8 @@ def proceed(vid: str):
     # 检查+切换是一条条件 UPDATE：并发重复点击只有第一个能命中并入队
     if not db.transition(vid, ("interrupted", "awaiting_confirm"), **target):
         raise HTTPException(409, "该任务已在处理中，请刷新后重试")
-    _prepare_staging(vid, v["status"], rollback=True)
+    restore = {key: v.get(key) for key in ("force", "progress", "error")}
+    _prepare_staging(vid, v["status"], rollback=True, restore_fields=restore)
     # 新一轮开始前清空上一轮 SSE 缓冲（events.clear 不重置 seq，重连游标仍单调）
     events.clear(vid)
     worker.submit(vid)
@@ -598,7 +604,10 @@ def reprocess(vid: str, req: ReprocessReq):
         raise HTTPException(409, "该任务已在处理中，请刷新后重试")
     # 若上次重新处理中途服务重启，先回滚残留备份，恢复到完整旧结果再重新备份
     # 备份旧结果（含 summaries），清空主表；worker 会在终态提交/回滚
-    _prepare_staging(vid, v["status"], rollback=True)
+    restore = {key: v.get(key) for key in (
+        "force", "progress", "error", "asr_backend_override", "skip_download",
+        "options_customized", *db.OPTION_KEYS)}
+    _prepare_staging(vid, v["status"], rollback=True, restore_fields=restore)
     # 新一轮开始前清空上一轮 SSE 缓冲（events.clear 不重置 seq，重连游标仍单调）
     events.clear(vid)
     events.publish(vid, {"type": "status", "status": "processing", "stage": "重新处理中"})

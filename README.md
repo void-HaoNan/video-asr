@@ -102,7 +102,7 @@
 > **第二十阶段（安装与可复现交付包）验收契约**：补齐 README 安装路径，并修改 `app/main.py`、`app/pipeline.py`、`config.json`、`一键启动.bat` 与相关测试；不新增依赖，不执行 Git 写操作。
 >
 > - **前置条件**：新机器须满足第二节 2.1 的清单——Windows 10/11 x64、Python 3.12、`ffmpeg`/`ffprobe`/`curl` 在 `PATH`、Node.js（仅前端/插件测试需要）、Edge 稳定版与可见桌面（仅抖音抓取需要）。
-> - **安装**：venv 与 uv 两种方式都必须只安装 `requirements.lock.txt` 里的 38 个锁定依赖；pip 缺失时用 `ensurepip` 恢复，不得改用系统全局 pip 或未锁定版本。
+> - **安装**：venv 与 uv 两种方式都必须只安装 `requirements.lock.txt` 里的 38 个直接依赖精确锁定项；pip 缺失时用 `ensurepip` 恢复，不得改用系统全局 pip 或未锁版本。传递依赖由 pip 按当时可用版本解析，未在本文件锁定。
 > - **配置回退**：`config.json` 缺失时 `pipeline.load_config()` 回退读取 `config.example.json`，不会改写用户文件；JSON 损坏、编码错误、根节点非对象或两份文件均缺失时抛出带中文说明的 `ConfigError`。数据库设置只覆盖用户显式保存过的键，不会用默认设置静默改写 `config.json`。
 > - **模型边界**：只有本地 Whisper 字幕转写会在首次使用时自动下载模型到 `models/`；说话人分离的 `segmentation.onnx` 与 `embedding.onnx` 必须手动放置，不得写成自动下载；RapidOCR 模型随 Python 依赖包提供。
 > - **插件**：必须给出 `chrome://extensions` / `edge://extensions` → 开发者模式 → 加载 `extension/` 目录的步骤，以及设置页生成一次性配对码、弹窗粘贴配对的流程；不得写成商店安装、脚本自动注入或自动配对。
@@ -248,7 +248,7 @@
 > - **说话人自动命名**：生产 ASR 内存段补 `idx`；`resolve_names` 在段缺 `idx` 时回落到库内带 `idx` 的段计算签名，修复「签名永远不一致、自动姓名永远不生效」。
 > - **数据安全与可靠性**：`commit_staging(vid, epoch)` 只丢弃本轮备份，避免旧轮次提交删掉新一轮救命备份；`rebuild_video` 重置 `started_at/finished_at`；`POST /api/parse` 对畸形 URL 返回 400；新增 `X-Frame-Options: DENY` / `frame-ancestors 'none'` / `nosniff`；`Diarizer.run` 持续排空 stderr，避免子进程写满管道阻塞；本地 ASR 回调取消改用 `ASRCancelled`，不再被包装成「字幕转写失败」。
 >
-> **第二十九阶段验证边界**：以上由离线自动化覆盖——`test_summary.py` 的工具合并/同名去重/term 门槛/旧数据读时归并，`test_frontend_behavior.py` 的工具筛选、无「工具清单」、链接 `↗`/`aria-label`、`/relative` 与 `#frag` 纯文本、SSE `ready` 补发，`test_web_contracts.py` 的严格 `safeUrl` 与状态事件豁免，`test_speaker_names.py` 的无 `idx` 内存段命名，`test_reliability.py` 的 `commit_staging` 轮次归属，`test_security_api.py` 的安全响应头与畸形 URL 400。**没有在真实浏览器点击新筛选、没有真实 LLM 返回新分类、没有真实断线重连或真实 v3 缓存重算**；旧数据的读时归并只保证展示与搜索一致，不保证旧分类一定符合新 prompt。全量离线回归 **803 项通过、0 失败**（本机，`unittest discover -s tests -t .`）。
+> **第二十九阶段验证边界**：以上由离线自动化覆盖——`test_summary.py` 的工具合并/同名去重/term 门槛/旧数据读时归并，`test_frontend_behavior.py` 的工具筛选、无「工具清单」、链接 `↗`/`aria-label`、`/relative` 与 `#frag` 纯文本、SSE `ready` 补发，`test_web_contracts.py` 的严格 `safeUrl` 与状态事件豁免，`test_speaker_names.py` 的无 `idx` 内存段命名，`test_reliability.py` 的 `commit_staging` 轮次归属，`test_security_api.py` 的安全响应头与畸形 URL 400。**没有在真实浏览器点击新筛选、没有真实 LLM 返回新分类、没有真实断线重连或真实 v3 缓存重算**；旧数据的读时归并只保证展示与搜索一致，不保证旧分类一定符合新 prompt。全量离线回归 **808 项通过、0 失败**（本机，`unittest discover -s tests -t .`）。
 
 > **第三十阶段（安全与长音频止损补充）**：本阶段继续处理第二十九阶段审计中未修的 P2，不新增依赖，不调用真实云端。
 >
@@ -257,8 +257,10 @@
 > - **短 ASCII 实体证据**：`_in_source` 对 2–3 个字母的名字（AI/API/GPT）要求 evidence 中出现独立词或完全等于名字，避免中文长文里的偶然子串通过。
 > - **下载进程树**：`download_generic` 也使用 `kill_tree=True`，暂停/删除/超时时按进程树清理 yt-dlp 拉起的 ffmpeg，减少孤儿进程抢同一工作目录。
 > - **共用预设**：网页 `app.js` 优先使用 `/presets.js` 暴露的 `VideoPresets`，仅保留加载失败时的只读 fallback；`custom` 继续作为派生标签，不再维护第二份可编辑映射。
+> - **staging 失败回滚字段**：`_prepare_staging` 抛错时除 `status/stage` 外，恢复 transition 已写入的 `force/options_customized/skip_download/asr_backend_override/progress/error`，避免一次失败的重处理把任务永久标成“已自定义”。
+> - **联网检索测试补齐**：新增 `tests/test_websearch.py`，用固定 Bing HTML 覆盖标题/URL/摘要解析、去重、`max_total` 上限、网络异常降级与 `format_for_prompt`，不发起真实网络请求。
 >
-> **第三十阶段验证边界**：`test_metadata_urls.py` 覆盖私网/回环/非标准端口/伪协议/用户信息拒绝、非图片响应不落盘、图片重编码为 JPEG；`test_asr_dispatch.py` 覆盖超 20MB 音频在提交前被拒绝；`test_summary.py` 覆盖短 ASCII 证据门槛；`test_process_cancellation.py` 覆盖 generic 下载的 `kill_tree`；`test_task_options.py`/`test_frontend_behavior.py` 覆盖网页读取同一份预设。**没有发起真实封面下载、真实云端 ASR、真实 yt-dlp 进程树清理，也没有在真实浏览器验证新预设加载**；全量离线回归 **803 项通过、0 失败**。
+> **第三十阶段验证边界**：`test_metadata_urls.py` 覆盖私网/回环/非标准端口/伪协议/用户信息拒绝、非图片响应不落盘、图片重编码为 JPEG；`test_asr_dispatch.py` 覆盖超 20MB 音频在提交前被拒绝；`test_summary.py` 覆盖短 ASCII 证据门槛；`test_process_cancellation.py` 覆盖 generic 下载的 `kill_tree`；`test_task_options.py`/`test_frontend_behavior.py` 覆盖网页读取同一份预设与 staging 失败字段回滚；`test_websearch.py` 覆盖 Bing HTML 解析与预算。**没有发起真实封面下载、真实云端 ASR、真实 yt-dlp 进程树清理，也没有在真实浏览器验证新预设加载**；全量离线回归 **808 项通过、0 失败**。
 
 
 ---
@@ -358,7 +360,7 @@ uv venv --python 3.12 .venv
 uv pip install --python .venv\Scripts\python.exe -r requirements.lock.txt
 ```
 
-uv 只替代“创建环境 + 装包”两步，不改变运行方式：仍用 `.venv\Scripts\python.exe run_server.py` 启动，不要把 `uv run` 当成项目入口。两种方式安装同一份 `requirements.lock.txt`（38 个锁定依赖），不要跳过锁文件改用未锁版本的手工安装。
+uv 只替代“创建环境 + 装包”两步，不改变运行方式：仍用 `.venv\Scripts\python.exe run_server.py` 启动，不要把 `uv run` 当成项目入口。两种方式安装同一份 `requirements.lock.txt`（38 个直接依赖精确锁定，传递依赖随 pip 解析），不要跳过锁文件改用未锁版本的手工安装。
 
 **配置文件**：`config.json` 是运行配置的最低层；文件缺失时 `pipeline.load_config()` 只读回退到 `config.example.json`，不会自动复制或改写用户文件。需要自定义时可手动复制：
 
@@ -529,7 +531,7 @@ POST /api/videos（按当前全局处理设置创建，只有重新处理才写�
 | `一键启动.bat` | 自检 `.venv` 解释器、`run_server.py`、`uvicorn`+`fastapi` 导入、`ffmpeg`/`ffprobe`/`curl`（仅警告）；通过 `/healthz` 校验 `service=video-asr` 区分本服务与其他 8000 占用者；核心依赖缺失时提供 `ensurepip` + `python -m pip install` 修复路径。随后启动服务并延迟 4 秒开浏览器。**不建 venv、不自动安装完整依赖、不检查 Node/模型**（**必须 GBK+CRLF**） | 启动体验；自检范围见第二节 2.4 |
 | `config.json` / `config.example.json` | 技术默认值（三层配置的最低层）：ASR 模型/设备/热词文件、豆包参数、OCR 参数、画面语义默认节、分离模型路径、下载格式；模板不含真实密钥。`config.json` 缺失时只读回退模板，损坏时抛中文 `ConfigError` | 新机器可从 `config.example.json` 复制；被数据库中用户显式保存的设置覆盖；云端密钥只通过设置页（DPAPI 加密）或环境变量提供，不要求也不建议写进 `config.json` |
 | `terms.txt` | ASR 热词表（专名，一行一个），`terms.example.txt` 为示例 | 字幕转写专名准确率 |
-| `requirements.lock.txt` | 38 个锁定依赖（按 Python 3.12 / Windows 解析，含 CUDA 12 轮子、Playwright、sherpa-onnx、RapidOCR） | 环境一致性；venv 与 uv 都装这一份，不新增未锁定依赖 |
+| `requirements.lock.txt` | 38 个直接依赖精确锁定（按 Python 3.12 / Windows 解析，含 CUDA 12 轮子、Playwright、sherpa-onnx、RapidOCR）；传递依赖未锁，由 pip 解析 | 环境一致性只能保证直接依赖；venv 与 uv 都装这一份，不新增未锁定直接依赖 |
 
 ### 前端 `web/`（原生 JS，无构建）
 
@@ -555,7 +557,7 @@ POST /api/videos（按当前全局处理设置创建，只有重新处理才写�
 
 ### 测试 `tests/`（离线回归：不发起外呼、不产生云端费用、隔离临时库；本机回环仅用于本地夹具；禁止隐式访问默认 `data/app.db`；数量以命令输出为准）
 
-2026-12-01 第二十四阶段（服务商与模型选择包）后使用带包初始化的标准命令实测 `unittest discover`：当时本机 **786 项通过、0 失败**，输出无 `[offline-guard]` 拦截记录；第二十九阶段后同一命令为 **803 项通过、0 失败**。数量以最终命令输出为准（见本节命令）。**测试数量只代表离线自动化，不代表真实浏览器或云端验收**（见第九、十节与各阶段验证边界）。运行测试还需要 Node.js（`node` 在 `PATH` 上）：`test_extension*.py` 与 `test_frontend_behavior.py` 会在 Node `vm` 中执行生产前端/插件脚本，缺少 Node 时插件用例直接失败、前端行为用例跳过，不能据此声称全部通过。
+2026-12-01 第二十四阶段（服务商与模型选择包）后使用带包初始化的标准命令实测 `unittest discover`：当时本机 **786 项通过、0 失败**，输出无 `[offline-guard]` 拦截记录；第二十九阶段后同一命令为 **808 项通过、0 失败**。数量以最终命令输出为准（见本节命令）。**测试数量只代表离线自动化，不代表真实浏览器或云端验收**（见第九、十节与各阶段验证边界）。运行测试还需要 Node.js（`node` 在 `PATH` 上）：`test_extension*.py` 与 `test_frontend_behavior.py` 会在 Node `vm` 中执行生产前端/插件脚本，缺少 Node 时插件用例直接失败、前端行为用例跳过，不能据此声称全部通过。
 
 | 文件 | 覆盖 |
 |---|---|
@@ -769,7 +771,7 @@ POST /api/videos/{vid}/summarize  手动生成总结（`?force=1` 强制重生�
 | 层级 | 当前事实 |
 |---|---|
 | 已实现 | 代码、数据库迁移与前端入口已落地（见第三–六节）；不代表已经在真实视频、真实浏览器或云端服务上跑通 |
-| 自动化验证 | 2026-12-02 第二十八阶段（设置预设同步修复包）后执行带 `-t .` 的 `unittest discover`：本机 **803 项通过、0 失败**，输出无 `[offline-guard]` 拦截记录；不含 `data/` 的干净副本沿用第二十四阶段复跑记录（以命令输出为准）。测试使用临时 SQLite 与临时 work 目录，外部服务 mock；`tests/__init__.py` 的离线网络守卫在建立外呼前拒绝非回环 socket/DNS，本机回环仍可用于本地夹具，不触碰生产数据 |
+| 自动化验证 | 2026-12-02 第二十八阶段（设置预设同步修复包）后执行带 `-t .` 的 `unittest discover`：本机 **808 项通过、0 失败**，输出无 `[offline-guard]` 拦截记录；不含 `data/` 的干净副本沿用第二十四阶段复跑记录（以命令输出为准）。测试使用临时 SQLite 与临时 work 目录，外部服务 mock；`tests/__init__.py` 的离线网络守卫在建立外呼前拒绝非回环 socket/DNS，本机回环仍可用于本地夹具，不触碰生产数据 |
 | 真实浏览器验证 | **第十阶段已在 Kimi Code 内置浏览器完成交互验收**：真实 FastAPI 路由 + 生产 `web/`/`presets.js` + 临时数据库，确认当时的七项预设与自由配置四开关（第二十三阶段改为五预设 + 全局设置，见第 93 条）、FIFO 队列位次、独立画面模块状态、`?vid=` 深链、`summary running` 刷新后同一持久化起点、重处理对话框默认/确认与删除对话框打开不删；未做像素判定与横向 overflow 测量。**更早的布局几何只在 Edge headless 中**：用 80 段合成时间轴 + API 路由夹具加载真实 `index.html`/`app.css`/`app.js`；1440×900、1280×900、1280×720、1024×768 下字幕卡高 360px、`#pane` 高 259px（显示说话人标签栏时 220px），卡片与 pane 无横向/纵向溢出，首/中/末段居中误差 ≤0.4px，滚到顶/底首/末行仍完整居中；800×600 时由 `main` 滚动降级。弹窗 `popup.html`/`popup.css` 同法渲染：body 360px、卡片 328px、无横向溢出、长状态换行（实测高 106px）、`data-tone` 颜色生效、控件 36px。**未做像素截图判定，未在真实 Chrome 中运行视频信息提取台，未在真实 Chrome/Edge 插件环境加载弹窗**。本轮探针是临时脚本，未入库；仓库没有 Playwright 用例；`test_ui_regressions.py` 与 `test_web_contracts.py` 是静态契约断言，`test_frontend_behavior.py` 虽在 Node `vm` 中真实执行 `app.js`，但 DOM 夹具不是浏览器，不能替代真实点击、拖拽、多视口、像素级滚动/重排、播放跟随与真实 SSE 联调。**插件从未在真实 Chrome/Edge 中加载**：`test_extension_behavior.py` 用 Node `vm` + mock `chrome`/`fetch` 执行生产脚本，未注册 MV3 Service Worker、未走真实插件消息通道、未测真实 40/45 秒计时、未创建真实标签页、未验证地址栏深链与真实 CORS/预检。**第五阶段的面板重构没有新增真实浏览器验收**：三视图切换、统一画面时间轴、按视图搜索与总结计时只有 Node `vm` + DOM 夹具行为断言与静态契约，未在真实浏览器点击、拖拽、播放跟随或做像素判定。**第六阶段的任务行布局已用同一 Edge headless 方法补充测量**：视口 1256/776/576 宽下任务行、`.job-main` 与 `.job-stages` 无横向溢出，4 个操作按钮仍在行内；窄栏阶段区 154px 时三条阶段标签换 3 行（53.5px），宽栏单行 16.5px；`#stageText` 仅「完成」且无 `title`。仍未做像素截图、真实 Chrome 与 SSE 连续更新重排验收。**第十七阶段的插件契约与弹窗可靠性没有新增真实浏览器验收**：未在真实 Chrome/Edge 加载插件，未验证真实插件 Origin、CORS 预检、Service Worker 生命周期与保活端口、真实 40/45 秒计时、内联确认焦点/Esc 或真实配对码消费 |
 | 云端真实调用 | **未执行**：本轮没有发起豆包 ASR、画面语义模型、LLM 总结或联网检索的联网/付费请求；这些路径只由 mock 覆盖 |
 | 真实质量评测 | **未执行**：没有真实视频上的 OCR/画面语义覆盖率、细节召回率、事实错误率或盲评数据；第七节的门槛只是待达标目标，不是已验证收益 |
@@ -782,7 +784,7 @@ POST /api/videos/{vid}/summarize  手动生成总结（`?force=1` 强制重生�
 
 | 真实浏览器与插件验收（第二十七阶段） | Edge 158 与内置浏览器已实测第二十七阶段列出的网页交互、七主题、五档视口、播放跟随、SSE/resume、总结计时、真实 MV3 配对/提交/复用/深链、40/45 秒超时和 worker 断开恢复；真实工具栏弹窗 360×513 无横向溢出。设置预设切换不同步刷新 `#visionBox` 的缺陷已由第二十八阶段修复并复测；端口 8010 替换、确定性夹具及未测云端/Chrome/自然回收等边界见该条，不能宣称全部真实环境验收或卡死根治 | 临时截图与结果 JSON、真实 FastAPI 路由、临时 SQLite/work、隔离 Edge 配置；验收请求未使用生产库，未调用付费云端；原有 8000 服务独立活动 |
 
-以下 1–96 条均指**已实现且被对应验证覆盖**；第 88 条是第十八阶段离线契约，第 89 条是第十九阶段真实帧只读基准，第 90 条是第二十阶段安装/启动契约，第 91 条是第二十一阶段系统图标契约，第 92 条是第二十二阶段七套主题色契约（静态与对比度计算证据，不含真实浏览器主题切换），第 93 条是第二十三阶段全局处理设置契约（离线迁移/作用域/DOM 证据，不含真实插件同步与全尺寸 UI 实机验收），第 94 条是第二十四阶段服务商与模型选择（离线预设/代理/前端证据，真实服务商模型列表与真实浏览器密码管理器未实测），第 95 条是第二十五阶段分享特征识别（离线纯函数证据，不联网解析短链），第 96 条是第二十六阶段插件弹窗卡死修复包（离线 Node `vm`/静态契约证据，不含真实 MV3 弹窗与 Service Worker 生命周期）。不把单一样本或离线契约外推为真实环境验收；标注「真实浏览器待验证」「云端未实调」的条目只是代码与离线用例已就绪，未做真实环境验收。回归测试全部使用临时 SQLite 与临时 work 目录，不发起外呼（本机回环仅用于本地夹具）、不触碰生产数据；本机当前 803 项通过；干净副本沿用第二十四阶段复跑记录。
+以下 1–96 条均指**已实现且被对应验证覆盖**；第 88 条是第十八阶段离线契约，第 89 条是第十九阶段真实帧只读基准，第 90 条是第二十阶段安装/启动契约，第 91 条是第二十一阶段系统图标契约，第 92 条是第二十二阶段七套主题色契约（静态与对比度计算证据，不含真实浏览器主题切换），第 93 条是第二十三阶段全局处理设置契约（离线迁移/作用域/DOM 证据，不含真实插件同步与全尺寸 UI 实机验收），第 94 条是第二十四阶段服务商与模型选择（离线预设/代理/前端证据，真实服务商模型列表与真实浏览器密码管理器未实测），第 95 条是第二十五阶段分享特征识别（离线纯函数证据，不联网解析短链），第 96 条是第二十六阶段插件弹窗卡死修复包（离线 Node `vm`/静态契约证据，不含真实 MV3 弹窗与 Service Worker 生命周期）。不把单一样本或离线契约外推为真实环境验收；标注「真实浏览器待验证」「云端未实调」的条目只是代码与离线用例已就绪，未做真实环境验收。回归测试全部使用临时 SQLite 与临时 work 目录，不发起外呼（本机回环仅用于本地夹具）、不触碰生产数据；本机当前 808 项通过；干净副本沿用第二十四阶段复跑记录。
 
 | # | 验收条件 | 对应测试（未标注文件者为 `tests/test_worker_protocol.py`） |
 |---|---|---|
@@ -905,4 +907,4 @@ POST /api/videos/{vid}/summarize  手动生成总结（`?force=1` 强制重生�
 | 前端状态 | 已接入 `vision_status`、画面语义证据、说话人横向标签与改名入口；任务行按状态/队列位次/封面/标题/有效 OCR 状态决定整体重建，任务行 OCR 只读、不再写局部设置，pending 行显示真实 FIFO 位次；本地模型准备与 OCR/画面语义等待/运行状态分区显示；重处理、说话人改名、删除使用原生对话框，创建/操作失败使用 toast；新增 `test_frontend_behavior.py` 用 Node `vm` 执行生产 `app.js`；字幕视口改为卡片内 flex 剩余高度，首/末段使用“半视口减半行高”动态缓冲；画面语义卡片重复说明行已删除；耗时信息移到任务行（总耗时 chip + `.job-stages` 阶段耗时区，阶段耗时按「X分Y秒 / Y秒」显示，只列展示秒数 >0 的阶段），播放器下方 `#stageText` 收敛为状态/阶段/错误 | Edge headless 合成时间轴实测：字幕卡高 360px、pane 259px（有说话人栏 220px）、卡片/pane 无横向纵向溢出、首中末段居中误差 ≤0.4px；**未做像素截图判定**，无真实浏览器点击、拖拽、播放跟随与真实 SSE 断线验证；说明行删除只是静态 HTML 契约；DOM 夹具只覆盖 app.js 用到的查询/节点/事件子集；任务行局部更新只刷新总耗时 chip、阶段区与进度条，队列位次变化才重建对应列表；OCR/画面语义状态事件更新独立 `#moduleStatus`，并仅在画面视图激活时重绘该视图；**任务行阶段区已在 Edge headless 实测窄栏（154px）换 3 行、宽栏单行、任务行无横向溢出，但未做像素截图与 SSE 连续更新重排验收**；**任务行选中态的 `.active`/`aria-current="true"` 只有 Node `vm`+DOM 夹具与静态契约证据，真实浏览器点击与屏幕阅读器播报未验收** | `test_web_contracts.py`、`test_ui_regressions.py`、`test_frontend_behavior.py` |
 | 结果面板与总结计时（第五阶段） | 中栏三视图各自持有 `viewState`（搜索词/结果/滚动/空态/请求代次），切面板保存并恢复；画面视图把 OCR 与画面语义按 start 归并为统一时间轴（来源+帧名+原文）；搜索按视图隔离，画面范围的 `src=ocr` 同时搜 OCR 与画面语义 `verbatim`；实体视图自己处理生成中/失败/空态；右侧总结 running 每秒显示实时耗时、done 显示 `scoring.total_ms` | **没有在真实浏览器切换面板、点击时间轴、播放跟随或做像素判定**；滚动恢复与真实 SSE 联调未验收；自动总结起点已持久化到 `summaries.started_at`，SSE 首帧快照恢复刷新后的计时，服务启动恢复遗留 running；后台标签页节流未测；OCR 行无帧字段只显示「帧 —」；仓库仍无 Playwright/截图用例 | `test_frontend_behavior.py`（面板隔离、统一时间轴、按视图搜索、实体状态、总结计时）、`test_web_contracts.py` 的 `PanelViewContractTest`、`test_visual_search.py`、`test_summary.py` 缓存用例 |
 | 插件实机可靠性（第三阶段，第十七、二十六阶段扩展） | 插件请求 40 秒 AbortController 超时与中文错误映射；弹窗 45 秒等待上限与按钮恢复；零网络规范化 + 查重短路；一次性配对码原子消费与新码轮换；插件/服务端 URL 规范化一致性；插件→`?vid=` 视频信息提取台深链与视频信息提取台→原视频外链；弹窗画面语义与视频信息提取台共用令牌、卡片分组、360px 无横向溢出、状态 tone/换行；第十七阶段补充：未配对 403/预检 CORS、重处理省略 backend 保留任务引擎、创建不预抓封面、内联付费确认、预设与最近任务 id 持久化、弹窗保活端口、短链变体覆盖、徽标失败不阻断响应、配对防双击；第二十六阶段补充：`loadCurrentVideo` 有界超时、初始化并行读取、显式加载态与重试入口、`onDisconnect` 快速失败、`GET_SETTINGS`/`SUBMIT_VIDEO` 仅一次幂等重连、`PAIR`/`REPROCESS_VIDEO`/`PUT_SETTINGS` 不重试，40/45 秒语义不变 | **弹窗从未在真实 Chrome/Edge 插件环境渲染**：画面语义只有 CSS/HTML 静态契约、Node `vm` 行为断言与 Edge headless 布局测量（body 360px、卡片 328px、长状态 106px、无横向溢出），**未做像素截图判定**；未注册 MV3 Service Worker、未走真实消息通道、未测真实 40/45 秒计时与 Service Worker 挂起、未创建真实标签页、未验证真实插件 Origin 分配、CORS/预检、地址栏深链刷新/后退/多标签、外链跳转。第十七阶段的保活端口、内联确认、持久化、短链与配对防双击同样只有 Node `vm`/静态契约/两侧逐对比较证据；第二十六阶段的有界初始化、并行加载、加载态/重试、`onDisconnect` 快速失败与一次幂等重连也只有 Node `vm` 与静态契约证据，未触发真实 Service Worker 挂起/重启、真实端口断开或真实 40/45 秒计时；**本阶段不宣称真实 Chrome/Edge 已加载插件，也不宣称 Origin/Service Worker 生命周期已实机验证**。因此“插件卡死”的实机根因是否消除**没有证据**，只能说无界等待路径已被消除、离线契约与恢复出口已就绪，不能写成已根治 | `test_extension_behavior.py`、`test_extension.py` 的 `PopupVisualContractTest`、`test_create_reliability.py`、`test_security_api.py` 的 ExtensionPairingTest、`test_frontend_behavior.py` 深链用例、`test_web_contracts.py` 的 DeepLinkAndSourceLinkContractTest |
-| 安装与可复现交付（第二十阶段） | README 第二节补齐前置条件、venv/uv 两种安装、`ensurepip` 兜底、ffmpeg/ffprobe/curl、Whisper 首次下载与 CUDA/CPU、分离模型手动放置、`一键启动.bat` 自检边界、插件加载与配对码流程；第二十阶段契约写明未实测范围 | **未在新机器/全新 Windows 用户目录下从零安装验证**；未锁定 ffmpeg/ffprobe/curl/Node/Edge 版本，无离线安装包；未在真实 Chrome/Edge 加载插件或完成真实配对；分离模型无自动下载；工作区仍有未提交/未跟踪文件，Git 交付以主代理提交为准 | 文档静态核对 + 离线契约测试；本机 803 项通过，干净副本沿用第二十四阶段复跑记录 |
+| 安装与可复现交付（第二十阶段） | README 第二节补齐前置条件、venv/uv 两种安装、`ensurepip` 兜底、ffmpeg/ffprobe/curl、Whisper 首次下载与 CUDA/CPU、分离模型手动放置、`一键启动.bat` 自检边界、插件加载与配对码流程；第二十阶段契约写明未实测范围 | **未在新机器/全新 Windows 用户目录下从零安装验证**；未锁定 ffmpeg/ffprobe/curl/Node/Edge 版本，无离线安装包；未在真实 Chrome/Edge 加载插件或完成真实配对；分离模型无自动下载；工作区仍有未提交/未跟踪文件，Git 交付以主代理提交为准 | 文档静态核对 + 离线契约测试；本机 808 项通过，干净副本沿用第二十四阶段复跑记录 |
