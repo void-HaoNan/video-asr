@@ -32,8 +32,8 @@
   </div>
 </header>
 
-<div class="settings glass-panel" id="settings" role="dialog" aria-label="设置面板">
-  <h3>设置 <button id="settingsClose" aria-label="关闭设置"><svg class="ico"><use href="#i-close"/></svg></button></h3>
+<div class="settings glass-panel" id="settings" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+  <h3 id="settingsTitle">设置 <button id="settingsClose" aria-label="关闭设置"><svg class="ico"><use href="#i-close"/></svg></button></h3>
 
   <div class="sec accent sec-base">处理方式</div>
   <div class="card task-options-card">
@@ -122,7 +122,7 @@
       <input id="taskSearch" type="search" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="search" placeholder="搜索任务…" aria-label="搜索任务" />
       <div class="task-filter-row"><select id="platformFilter" aria-label="按平台筛选"><option value="all">全部平台</option></select><select id="statusFilter" aria-label="按状态筛选"><option value="all">全部状态</option><option value="active">进行中</option><option value="done">已完成</option><option value="failed">失败</option><option value="paused">已暂停</option></select></div>
     </div>
-    <div class="scroll" id="list"><div class="empty">暂无任务</div></div>
+    <div class="scroll" id="list" role="list"><div class="empty">暂无任务</div></div>
   </section>
 
   <div class="split s1" id="s1" role="separator" aria-label="调整任务列表宽度" aria-orientation="vertical"></div>

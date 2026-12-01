@@ -249,12 +249,43 @@ applyTheme();
 })();
 
 /* ---- 设置面板 ---- */
+let settingsReturnFocus=null;
+function settingsFocusables(){
+  const panel=$("#settings"); if(!panel)return [];
+  return [...panel.querySelectorAll(
+    'button:not([disabled]),a[href],input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])'
+  )].filter(el=>!el.hidden);
+}
+function trapSettingsFocus(e){
+  if(e.key!=="Tab")return;
+  const panel=$("#settings");
+  if(!panel||!panel.classList.contains("show"))return;
+  const items=settingsFocusables();
+  if(!items.length)return;
+  const first=items[0], last=items[items.length-1];
+  if(e.shiftKey&&document.activeElement===first){
+    e.preventDefault(); last.focus();
+  }else if(!e.shiftKey&&document.activeElement===last){
+    e.preventDefault(); first.focus();
+  }
+}
 function setSettingsOpen(open,restoreFocus=true){
   const panel=$("#settings"), trigger=$("#settingsBtn");
+  const wasOpen=panel.classList.contains("show");
+  if(open&&!wasOpen) settingsReturnFocus=document.activeElement;
   panel.classList.toggle("show",open);
   trigger.setAttribute("aria-expanded",String(open));
-  if(open) $("#setProvider").focus();
-  else if(restoreFocus) trigger.focus();
+  if(open){
+    document.addEventListener("keydown",trapSettingsFocus);
+    $("#setProvider").focus();
+  }else{
+    document.removeEventListener("keydown",trapSettingsFocus);
+    const target=settingsReturnFocus; settingsReturnFocus=null;
+    if(restoreFocus){
+      try{ (target&&target.focus?target:trigger).focus(); }
+      catch(e){ trigger.focus(); }
+    }
+  }
 }
 $("#settingsBtn").onclick=()=>setSettingsOpen(!$("#settings").classList.contains("show"));
 $("#settingsClose").onclick=()=>setSettingsOpen(false);
@@ -852,7 +883,7 @@ async function loadList(){
           title="删除任务及结果" aria-label="删除任务">
           <svg class="ico"><use href="#i-trash"/></svg></button>
       </div>`;
-    return `<div class="job" data-id="${v.id}" data-status="${v.status}" data-queue-position="${v.queue_position||''}" data-cover="${esc(v.cover_path||'')}" role="button" tabindex="0"
+    return `<div class="job" data-id="${v.id}" data-status="${v.status}" data-queue-position="${v.queue_position||''}" data-cover="${esc(v.cover_path||'')}" role="listitem" tabindex="0"
          aria-label="打开任务 ${esc(v.title||v.source)}">
       <div class="job-cover"><img src="/api/videos/${v.id}/cover?v=${encodeURIComponent(v.cover_path||'placeholder')}" alt="" loading="lazy"
         onerror="this.style.display='none'" /></div>

@@ -243,9 +243,14 @@ class InteractionContractTest(unittest.TestCase):
     def test_settings_escape_focus_and_trigger_state(self):
         self.assertIn('aria-expanded="false"', HTML)
         self.assertIn('aria-haspopup="dialog"', HTML)
+        self.assertIn('aria-modal="true"', HTML)
+        self.assertIn('aria-labelledby="settingsTitle"', HTML)
+        self.assertIn('id="settingsTitle"', HTML)
         self.assertIn('"Escape"', JS)
         self.assertIn("trigger.focus()", JS)
         self.assertIn("setProvider\").focus()", JS)
+        self.assertIn("trapSettingsFocus", JS)
+        self.assertIn("settingsReturnFocus", JS)
 
     def test_tooltip_escape_suppresses_current_hover_until_pointer_leaves(self):
         self.assertIn("tip-dismissed", JS)
@@ -254,6 +259,9 @@ class InteractionContractTest(unittest.TestCase):
 
     def test_nested_task_buttons_do_not_trigger_row_keyboard_selection(self):
         self.assertIn("if(e.target!==el)return", JS)
+        self.assertIn('role="listitem"', JS,
+                      "任务行不应再用 role=button 包裹内部按钮")
+        self.assertIn('id="list" role="list"', HTML)
 
 
 class NamingConsistencyContractTest(unittest.TestCase):
