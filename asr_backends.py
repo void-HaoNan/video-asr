@@ -188,6 +188,9 @@ SUBMIT_URL = "https://openspeech.bytedance.com/api/v3/auc/bigmodel/submit"
 QUERY_URL = "https://openspeech.bytedance.com/api/v3/auc/bigmodel/query"
 OK_CODE = "20000000"
 PENDING_CODES = {"20000001", "20000002"}
+# 无公网 URL 时整段音频 base64 直传：给一个硬上限，超限直接按配置错误
+# 走本地回退，避免长视频把内存和请求体撑爆。
+MAX_INLINE_AUDIO_BYTES = 20 * 1024 * 1024
 
 
 def _post(url, payload, headers, timeout=60):
@@ -281,6 +284,15 @@ def _transcribe_doubao(audio_path, conf, audio_public_url=None, should_stop=None
                 "  2) 或在 asr.doubao.audio_public_url 填入公网 URL；\n"
                 f"  当前路径：{audio_path}"
             )
+        try:
+            audio_size = os.path.getsize(audio_path)
+        except OSError as e:
+            raise ASRConfigError(f"读取音频失败：{e}")
+        if audio_size > MAX_INLINE_AUDIO_BYTES:
+            raise ASRConfigError(
+                f"音频文件过大（{audio_size / 1024 / 1024:.1f}MB），"
+                "无公网 URL 时云端字幕转写不再整段 base64 直传；"
+                "请配置 asr.doubao.audio_public_url，或改用本地字幕转写")
         try:
             with open(audio_path, "rb") as f:
                 audio_b64 = base64.b64encode(f.read()).decode("ascii")

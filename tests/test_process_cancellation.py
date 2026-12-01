@@ -314,6 +314,8 @@ class DownloadCheckpointForwardingTest(unittest.TestCase):
 
         self.assertEqual(result, os.path.join(workdir, "source.mp4"))
         self.assertIs(run_mock.call_args.kwargs["checkpoint"], checkpoint)
+        self.assertTrue(run_mock.call_args.kwargs["kill_tree"],
+                        "yt-dlp 可能拉起 ffmpeg 子进程，取消/超时必须按进程树清理")
 
     def test_download_douyin_forwards_checkpoint_and_kill_tree(self):
         workdir = os.path.join(self.temp.name, "work")
@@ -471,7 +473,8 @@ class _DownloadFake:
         self.stdout = stdout
         self.stderr = stderr
 
-    def __call__(self, cmd, timeout, checkpoint=None):
+    def __call__(self, cmd, timeout, checkpoint=None, **kwargs):
+        self.last_kwargs = kwargs
         for name in self.files:
             with open(os.path.join(self._workdir, name), "wb") as file:
                 file.write(b"media")

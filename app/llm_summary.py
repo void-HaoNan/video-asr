@@ -640,7 +640,22 @@ def _score(value, default=60):
 
 
 def _in_source(name, context, source_blob):
-    """self-verification：实体名或原文证据必须真的出现在字幕转写/画面文字里。"""
+    """self-verification：实体名或原文证据必须真的出现在字幕转写/画面文字里。
+
+    2–3 个字母的 ASCII 名字（AI/API/GPT）在中文长文里极易碰巧命中，
+    因此额外要求 evidence 中出现独立词，避免纯靠子串通过。
+    """
+    raw = str(name or "").strip()
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+#._-]{1,2}", raw):
+        evidence = str(context or "").strip()
+        if evidence.lower() == raw.lower():
+            return True
+        if len(evidence) < 6:
+            return False
+        if not re.search(r"(?<![A-Za-z0-9])" + re.escape(raw) + r"(?![A-Za-z0-9])",
+                         evidence, re.I):
+            return False
+        return True
     name_n = _norm(name)
     if len(name_n) >= 2 and name_n in source_blob:
         return True

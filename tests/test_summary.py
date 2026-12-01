@@ -460,6 +460,13 @@ class SummaryTest(unittest.TestCase):
         self.assertEqual(len(found["items"]), 1)
         self.assertEqual(found["items"][0]["type"], "tool")
 
+    def test_short_ascii_entity_needs_a_real_evidence_token(self):
+        blob = llm_summary._norm("今天用 Cursor 写代码，顺便聊聊大模型")
+        self.assertFalse(llm_summary._in_source("AI", "said", blob),
+                         "2 个字母的名字不能靠中文长文里的子串通过")
+        self.assertTrue(llm_summary._in_source("AI", "这里讲 AI 和 API", blob),
+                        "独立词证据应允许 2 个字母的名字")
+
     def test_schema_version_change_invalidates_cached_input_digest(self):
         self._segments(2)
         tl = db.get_timeline(self.vid)

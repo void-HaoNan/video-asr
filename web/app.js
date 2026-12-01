@@ -422,7 +422,9 @@ function visionDraft(){
   return values;
 }
 const TASK_OPTION_KEYS = ["asr_enabled","ocr_enabled","vision_enabled","diarization_enabled"];
-const TASK_PRESETS = {
+// 网页与插件共用 extension/presets.js（经 /presets.js 加载）；这里的 fallback
+// 只用于脚本加载失败时保持可用，不再维护第二份可编辑预设表。
+const TASK_PRESETS = (typeof VideoPresets === "object" && VideoPresets) ? VideoPresets : {
   asr: {title:"字幕转写", options:{asr_enabled:true, ocr_enabled:false,
     vision_enabled:false, diarization_enabled:false}},
   asr_ocr: {title:"字幕图文", options:{asr_enabled:true, ocr_enabled:true,
@@ -452,7 +454,8 @@ function taskOptionsFromInputs(){
 }
 function presetForOptions(value){
   for(const [key,preset] of Object.entries(TASK_PRESETS)){
-    if(preset.options && TASK_OPTION_KEYS.every(
+    if(key==="custom"||!preset.options) continue;
+    if(TASK_OPTION_KEYS.every(
       k=>!!preset.options[k]===!!value[k])) return key;
   }
   return "custom";

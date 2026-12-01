@@ -450,7 +450,7 @@ def download_generic(url, workdir, cfg, checkpoint=None):
     if ck:
         cmd[1:1] = ["--cookies-from-browser", ck]
 
-    p = run(cmd, 3600, checkpoint=checkpoint)
+    p = run(cmd, 3600, checkpoint=checkpoint, kill_tree=True)
     if p.returncode != 0:
         raise RuntimeError(f"下载失败：{(p.stderr or p.stdout or '')[-500:]}")
 

@@ -175,6 +175,17 @@ class CloudRequestErrorTest(_DispatchTestBase):
                 asr_backends.doubao_submit_probe(self.audio, self._doubao_conf())
 
 
+class InlineAudioLimitTest(_DispatchTestBase):
+    def test_oversized_inline_audio_is_rejected_before_upload(self):
+        with mock.patch.object(asr_backends.os.path, "getsize",
+                               return_value=asr_backends.MAX_INLINE_AUDIO_BYTES + 1), \
+                mock.patch.object(asr_backends, "_post") as post:
+            with self.assertRaises(asr_backends.ASRConfigError) as caught:
+                asr_backends.transcribe_doubao(self.audio, self._doubao_conf())
+        self.assertIn("音频文件过大", str(caught.exception))
+        post.assert_not_called()
+
+
 class CloudFallbackTest(_DispatchTestBase):
     def _local_result(self):
         return {"backend": "local", "segments": [{"start": 0.0, "end": 1.0, "text": "本地"}]}

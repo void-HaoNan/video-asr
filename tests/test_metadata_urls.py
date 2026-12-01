@@ -3,9 +3,12 @@
 
 全部离线，不调用 yt-dlp、不联网、不读写生产数据库。
 """
+import io
 import os
 import sys
+import tempfile
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 for path in (ROOT, os.path.join(ROOT, "app")):
@@ -173,6 +176,57 @@ class CleanShareTextTest(unittest.TestCase):
     def test_context_words_inside_unrelated_prose_do_not_capture_link(self):
         raw = "https://example.com/a 这是复制此链接教程 https://example.com/b"
         self.assertEqual(metadata.clean_share_text(raw)["url"], "https://example.com/a")
+
+
+class ThumbnailSecurityTest(unittest.TestCase):
+    def test_private_loopback_and_odd_ports_are_rejected(self):
+        cases = (
+            "http://127.0.0.1/cover.jpg",
+            "http://[::1]/cover.jpg",
+            "http://localhost/cover.jpg",
+            "http://169.254.1.1/cover.jpg",
+            "https://example.com:8443/cover.jpg",
+            "file:///C:/secret.jpg",
+            "https://user:pass@example.com/cover.jpg",
+        )
+        for url in cases:
+            with self.subTest(url=url):
+                self.assertFalse(metadata._thumbnail_url_allowed(url))
+
+    def test_public_https_url_is_allowed(self):
+        with mock.patch.object(metadata, "_host_is_public", return_value=True):
+            self.assertTrue(metadata._thumbnail_url_allowed("https://cdn.example.com/a.jpg"))
+
+    def test_non_image_content_is_not_written(self):
+        class _Response:
+            headers = {"Content-Type": "text/html"}
+            def read(self, _n=-1): return b"<html>not an image</html>"
+            def close(self): pass
+            def geturl(self): return "https://cdn.example.com/a.jpg"
+
+        with tempfile.TemporaryDirectory() as temp, \
+                mock.patch.object(metadata, "_open_thumbnail", return_value=_Response()):
+            self.assertEqual(metadata.download_thumbnail("https://cdn.example.com/a.jpg", temp), "")
+            self.assertFalse(os.path.exists(os.path.join(temp, "cover.jpg")))
+
+    def test_image_is_reencoded_to_jpeg(self):
+        from PIL import Image
+        buf = io.BytesIO()
+        Image.new("RGB", (32, 32), "red").save(buf, "PNG")
+
+        class _Response:
+            headers = {"Content-Type": "image/png"}
+            def read(self, _n=-1): return buf.getvalue()
+            def close(self): pass
+            def geturl(self): return "https://cdn.example.com/a.png"
+
+        with tempfile.TemporaryDirectory() as temp, \
+                mock.patch.object(metadata, "_open_thumbnail", return_value=_Response()), \
+                mock.patch.object(metadata, "BASE", temp):
+            rel = metadata.download_thumbnail("https://cdn.example.com/a.png", temp)
+            self.assertTrue(rel.endswith("cover.jpg"))
+            with open(os.path.join(temp, "cover.jpg"), "rb") as file:
+                self.assertEqual(file.read(2), b"\xff\xd8")
 
 
 if __name__ == "__main__":

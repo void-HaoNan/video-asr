@@ -4,14 +4,18 @@
 目标：把「一段分享文案」变成可直接入库的规范链接、标题、标签、封面地址。
 本地完成，不把用户链接发给第三方解析站；yt-dlp 不可用时自动降级为文案解析。
 """
+import io
+import ipaddress
 import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import urllib.parse
 import urllib.request
+import urllib.error
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PY = sys.executable
@@ -298,25 +302,121 @@ def parse(raw: str, timeout: int = 25) -> dict:
     return result
 
 
-def download_thumbnail(url: str, workdir: str) -> str:
-    """把封面落到本地，返回相对项目根目录的路径；失败返回空串。"""
-    if not url or not url.startswith(("http://", "https://")):
-        return ""
+THUMBNAIL_MAX_BYTES = 5 * 1024 * 1024
+THUMBNAIL_TIMEOUT = 12
+THUMBNAIL_MAX_REDIRECTS = 3
+
+
+def _ip_is_public(ip):
+    return not (ip.is_private or ip.is_loopback or ip.is_link_local
+                or ip.is_reserved or ip.is_multicast or ip.is_unspecified)
+
+
+def _host_is_public(host):
+    """拒绝回环、私网、链路本地、保留与组播地址；解析失败一律拒绝。"""
+    if not host or host.lower() in ("localhost", "localhost.localdomain"):
+        return False
     try:
-        os.makedirs(workdir, exist_ok=True)
-        req = urllib.request.Request(url, headers={
+        return _ip_is_public(ipaddress.ip_address(host))
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except (socket.gaierror, UnicodeError, OSError):
+        return False
+    if not infos:
+        return False
+    for info in infos:
+        try:
+            ip = ipaddress.ip_address(info[4][0])
+        except ValueError:
+            return False
+        if not _ip_is_public(ip):
+            return False
+    return True
+
+
+def _thumbnail_url_allowed(url):
+    """封面 URL 只允许 http(s)、默认/80/443 端口、公网主机，且不得带用户信息。"""
+    try:
+        parts = urllib.parse.urlsplit((url or "").strip())
+    except ValueError:
+        return False
+    if parts.scheme not in ("http", "https"):
+        return False
+    if parts.username or parts.password:
+        return False
+    try:
+        port = parts.port
+    except ValueError:
+        return False
+    if port not in (None, 80, 443):
+        return False
+    return _host_is_public(parts.hostname or "")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """手动跟随重定向，每一跳都重新校验目标，避免被 302 带去内网。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _open_thumbnail(url):
+    """只抓取公网图片；最多 3 跳，每跳先校验再请求。"""
+    current = url
+    opener = urllib.request.build_opener(_NoRedirect)
+    for _ in range(THUMBNAIL_MAX_REDIRECTS + 1):
+        if not _thumbnail_url_allowed(current):
+            raise ValueError("封面地址不在允许范围")
+        req = urllib.request.Request(current, headers={
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36",
             "Referer": "https://www.bilibili.com/",
         })
-        with urllib.request.urlopen(req, timeout=12) as r:
-            data = r.read(5 * 1024 * 1024)
-            ctype = (r.headers.get("Content-Type") or "").lower()
-        if not data:
-            return ""
-        ext = ".webp" if "webp" in ctype else (".png" if "png" in ctype else ".jpg")
-        path = os.path.join(workdir, "cover" + ext)
-        with open(path, "wb") as f:
-            f.write(data)
+        try:
+            response = opener.open(req, timeout=THUMBNAIL_TIMEOUT)
+        except urllib.error.HTTPError as exc:
+            location = (exc.headers or {}).get("Location")
+            if exc.code in (301, 302, 303, 307, 308) and location:
+                current = urllib.parse.urljoin(current, location)
+                continue
+            raise
+        final_url = response.geturl()
+        if not _thumbnail_url_allowed(final_url):
+            response.close()
+            raise ValueError("封面重定向到不允许的地址")
+        return response
+    raise ValueError("封面重定向次数过多")
+
+
+def download_thumbnail(url: str, workdir: str) -> str:
+    """把封面落到本地，返回相对项目根目录的路径；失败返回空串。
+
+    安全边界：只抓公网 http(s) 图片、限制 5MB、校验 Content-Type 并用
+    Pillow 重新编码为 JPEG，绝不把远端返回的任意字节直接写进工作目录。
+    """
+    if not url or not str(url).startswith(("http://", "https://")):
+        return ""
+    try:
+        os.makedirs(workdir, exist_ok=True)
+        response = _open_thumbnail(str(url).strip())
+        try:
+            content_type = (response.headers.get("Content-Type") or "").lower()
+            if not content_type.startswith("image/"):
+                return ""
+            data = response.read(THUMBNAIL_MAX_BYTES + 1)
+            if not data or len(data) > THUMBNAIL_MAX_BYTES:
+                return ""
+        finally:
+            response.close()
+        from PIL import Image
+        with Image.open(io.BytesIO(data)) as image:
+            image.verify()
+        with Image.open(io.BytesIO(data)) as image:
+            image = image.convert("RGB")
+            image.thumbnail((640, 640))
+            path = os.path.join(workdir, "cover.jpg")
+            image.save(path, "JPEG", quality=85)
         return os.path.relpath(path, BASE).replace("\\", "/")
     except Exception:
         return ""
