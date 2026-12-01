@@ -66,6 +66,8 @@ button[hidden]{display:none}
 .primary:hover:not(:disabled){background:var(--accent-deep)}
 .secondary{border:1px solid var(--line);background:var(--surface);color:var(--text)}
 .secondary:hover:not(:disabled){border-color:var(--accent);color:var(--accent)}
+.retry{border-color:var(--err);color:var(--err)}
+.retry:hover:not(:disabled){border-color:var(--err);color:var(--err);background:var(--err-bg)}
 
 .actions{display:flex;flex-direction:column;gap:var(--s2)}
 .pairing-actions{display:flex;flex-direction:column;gap:var(--s2);margin-top:var(--s3)}

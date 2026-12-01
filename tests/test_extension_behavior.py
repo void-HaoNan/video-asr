@@ -131,10 +131,18 @@ function loadPopupHelpers() {
   return context.module.exports;
 }
 
+function guard(ms = 2000) {
+  const timer = setTimeout(() => {
+    console.error('测试在 ' + ms + 'ms 内未完成，判定为无限等待');
+    process.exit(1);
+  }, ms);
+  return () => clearTimeout(timer);
+}
+
 function loadPopup(options = {}) {
   const selectors = ['#preset', '#asr', '#ocr', '#vision', '#diarization', '#summary',
-    '#custom', '#cloud', '#visionConsent', '#process', '#reprocess', '#status',
-    '#pairToken', '#video', '#pair', '#openConsole', '#openConsolePair'];
+    '#custom', '#cloud', '#visionConsent', '#process', '#reprocess', '#retrySettings',
+    '#status', '#pairToken', '#video', '#pair', '#openConsole', '#openConsolePair'];
   const elements = new Map(selectors.map(selector => [selector, element()]));
   elements.get('#asr').checked = true;
   const storage = options.storage || {};
@@ -164,6 +172,10 @@ function loadPopup(options = {}) {
     runtime: {
       sendMessage: async message => {
         messages.push(message);
+        if (options.onMessage) {
+          const handled = options.onMessage(message, messages.length);
+          if (handled !== undefined) return handled;
+        }
         if (message.type === 'GET_SETTINGS') {
           if (options.settingsError) return {ok: false, error: options.settingsError};
           return {ok: true, result: {...DEFAULT_SETTINGS, ...(options.settings || {})}};
@@ -180,18 +192,32 @@ function loadPopup(options = {}) {
         const port = {
           name: info && info.name,
           disconnected: false,
+          listeners: [],
+          onDisconnect: {addListener(fn) { port.listeners.push(fn); }},
           disconnect() { this.disconnected = true; },
+          drop() {
+            chrome.runtime.lastError = {message: 'The message port closed before a response was received.'};
+            try {
+              for (const fn of [...port.listeners]) fn(port);
+            } finally {
+              chrome.runtime.lastError = undefined;
+            }
+          },
         };
         ports.push(port);
         return port;
       },
     },
     tabs: {
-      query: async () => [options.tab || {
-        id: 1,
-        url: 'https://www.bilibili.com/video/BV1xx411c7mD',
-      }],
-      sendMessage: async () => {
+      query: async () => {
+        if (options.tabsQuery) return options.tabsQuery();
+        return [options.tab || {
+          id: 1,
+          url: 'https://www.bilibili.com/video/BV1xx411c7mD',
+        }];
+      },
+      sendMessage: async (tabId, message) => {
+        if (options.tabsSendMessage) return options.tabsSendMessage(tabId, message);
         if (options.videoError) throw options.videoError;
         return options.videoInfo || {
           url: 'https://www.bilibili.com/video/BV1xx411c7mD',
@@ -1126,6 +1152,202 @@ assert.equal(popup.consoleUrl(''), 'http://127.0.0.1:8000/');
   assert.equal(popup.el('#pair').disabled, false);
   assert.equal(popup.el('#pairToken').value, '');
   assert.equal(popup.el('#status').textContent, '插件配对成功');
+})().catch(error => { console.error(error); process.exit(1); });
+"""
+        run_node(script)
+
+    def test_current_video_probe_is_bounded_and_runs_beside_settings(self):
+        script = POPUP_HELPER + r"""
+(async () => {
+  const done = guard();
+  const popup = loadPopup({tabsSendMessage: () => new Promise(() => {})});
+  assert.equal(popup.el('#status').textContent, '正在读取全局处理设置…',
+               '初始化必须立即给出可解释的加载态');
+  assert.equal(popup.el('#retrySettings').hidden, true);
+  assert.equal(popup.el('#preset').disabled, true);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(popup.el('#preset').disabled, false, '全局设置不得等待页面探测');
+  assert.equal(popup.el('#video').textContent, '正在读取当前视频…',
+               '页面探测超时前仍处于读取态');
+  await popup.ready;
+  assert.match(popup.el('#video').textContent, /插件脚本未注入当前页面/);
+  assert.equal(popup.el('#status').textContent, '', '设置读取成功后清空加载提示');
+  assert.equal(popup.el('#retrySettings').hidden, true);
+  assert.ok(popup.ports.every(port => port.disconnected === true), '超时后不得遗留端口');
+  done();
+})().catch(error => { console.error(error); process.exit(1); });
+"""
+        run_node(script)
+
+    def test_tab_query_timeout_also_shows_refresh_hint(self):
+        script = POPUP_HELPER + r"""
+(async () => {
+  const done = guard();
+  const popup = loadPopup({tabsQuery: () => new Promise(() => {})});
+  await popup.ready;
+  assert.match(popup.el('#video').textContent, /插件脚本未注入当前页面/);
+  assert.equal(popup.el('#preset').disabled, false, '标签页探测超时不得阻塞全局设置');
+  assert.equal(popup.el('#retrySettings').hidden, true);
+  assert.ok(popup.ports.every(port => port.disconnected === true));
+  done();
+})().catch(error => { console.error(error); process.exit(1); });
+"""
+        run_node(script)
+
+    def test_settings_failure_shows_retry_button_and_recovers(self):
+        script = POPUP_HELPER + r"""
+(async () => {
+  const options = {settingsError: '插件未配对或配对已失效，请重新配对'};
+  const popup = loadPopup(options);
+  await popup.ready;
+  assert.equal(popup.el('#status').textContent, options.settingsError);
+  assert.equal(popup.el('#status').dataset.tone, 'error');
+  assert.equal(popup.el('#retrySettings').hidden, false, '读取失败必须给出重试入口');
+  assert.equal(popup.el('#retrySettings').disabled, false);
+  assert.equal(popup.el('#preset').disabled, true);
+
+  delete options.settingsError;
+  await popup.el('#retrySettings').fire('click');
+  assert.equal(popup.el('#status').textContent, '', '重试成功后必须清空错误提示');
+  assert.equal(popup.el('#retrySettings').hidden, true, '成功后重试入口必须隐藏');
+  assert.equal(popup.el('#preset').disabled, false);
+  assert.equal(popup.el('#process').disabled, false);
+  assert.ok(popup.ports.every(port => port.disconnected === true));
+})().catch(error => { console.error(error); process.exit(1); });
+"""
+        run_node(script)
+
+    def test_settings_retry_is_idempotent_while_pending(self):
+        script = POPUP_HELPER + r"""
+(async () => {
+  const options = {settingsError: '插件未配对或配对已失效，请重新配对'};
+  const popup = loadPopup(options);
+  await popup.ready;
+  assert.equal(popup.messages.filter(message => message.type === 'GET_SETTINGS').length, 1);
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  options.onMessage = message => message.type === 'GET_SETTINGS' ? pending : undefined;
+  delete options.settingsError;
+  const first = popup.el('#retrySettings').fire('click');
+  await Promise.resolve();
+  const second = popup.el('#retrySettings').fire('click');
+  assert.equal(popup.messages.filter(message => message.type === 'GET_SETTINGS').length, 2,
+               '重复点击重试不得叠加请求');
+  release({ok: true, result: {...DEFAULT_SETTINGS}});
+  await Promise.all([first, second]);
+  assert.equal(popup.el('#retrySettings').hidden, true);
+  assert.equal(popup.el('#preset').disabled, false);
+  assert.ok(popup.ports.every(port => port.disconnected === true));
+})().catch(error => { console.error(error); process.exit(1); });
+"""
+        run_node(script)
+
+    def test_channel_failure_retries_settings_once_on_cold_start(self):
+        script = POPUP_HELPER + r"""
+(async () => {
+  let attempts = 0;
+  const popup = loadPopup({onMessage: message => {
+    if (message.type !== 'GET_SETTINGS') return undefined;
+    attempts += 1;
+    if (attempts === 1) throw new Error('Could not establish connection. Receiving end does not exist.');
+    return {ok: true, result: {task_preset: 'ocr_vision', asr_enabled: false, ocr_enabled: true,
+      vision_enabled: true, diarization_enabled: false}};
+  }});
+  await popup.ready;
+  assert.equal(attempts, 2, '冷启动首次通道失败后应重连重试一次');
+  assert.equal(popup.el('#preset').value, 'ocr_vision');
+  assert.equal(popup.el('#status').textContent, '', '重试成功后不得留下错误提示');
+  assert.equal(popup.el('#retrySettings').hidden, true);
+  assert.equal(popup.ports.length, 2, '每次尝试各持一个保活端口');
+  assert.ok(popup.ports.every(port => port.disconnected === true), '重试后不得遗留端口');
+})().catch(error => { console.error(error); process.exit(1); });
+"""
+        run_node(script)
+
+    def test_side_effecting_messages_are_never_retried(self):
+        script = POPUP_HELPER + r"""
+(async () => {
+  const messages = {
+    PAIR: {type: 'PAIR', token: 'one-time'},
+    PUT_SETTINGS: {type: 'PUT_SETTINGS', values: {task_preset: 'asr'}},
+    REPROCESS_VIDEO: {type: 'REPROCESS_VIDEO', id: 'vid-1', options: {asr_enabled: true}},
+  };
+  for (const type of Object.keys(messages)) {
+    let attempts = 0;
+    const popup = loadPopup({onMessage: message => {
+      if (message.type !== type) return undefined;
+      attempts += 1;
+      throw new Error('Extension context invalidated.');
+    }});
+    await popup.ready;
+    const before = popup.messages.length;
+    let error = null;
+    try { await popup.api.call(messages[type]); } catch (caught) { error = caught; }
+    assert.ok(error, type);
+    assert.match(error.message, /后台未响应/, type);
+    assert.doesNotMatch(error.message, /超时/, type);
+    assert.equal(attempts, 1, type + ' 不得自动重试');
+    assert.equal(popup.messages.length - before, 1, type + ' 只允许一次请求');
+    assert.ok(popup.ports.every(port => port.disconnected === true), type);
+  }
+})().catch(error => { console.error(error); process.exit(1); });
+"""
+        run_node(script)
+
+    def test_port_disconnect_fails_immediately_without_waiting_for_timeout(self):
+        script = POPUP_HELPER + r"""
+(async () => {
+  const popup = loadPopup({
+    onMessage: message => message.type === 'PAIR' ? new Promise(() => {}) : undefined,
+  });
+  await popup.ready;
+  const pending = popup.api.call({type: 'PAIR', token: 'one-time'});
+  const port = popup.ports[popup.ports.length - 1];
+  assert.equal(port.name, 'keepalive');
+  port.drop();
+  let error = null;
+  try { await pending; } catch (caught) { error = caught; }
+  assert.ok(error, '端口断开必须立即失败');
+  assert.match(error.message, /后台未响应/);
+  assert.doesNotMatch(error.message, /超时/, '不得等到 45 秒超时');
+  assert.equal(popup.messages.filter(message => message.type === 'PAIR').length, 1,
+               '一次性配对码不得重试');
+  assert.equal(port.disconnected, true, '断开后仍要释放端口');
+})().catch(error => { console.error(error); process.exit(1); });
+"""
+        run_node(script)
+
+    def test_submit_retries_once_on_channel_failure_and_dedupes_by_source(self):
+        script = POPUP_HELPER + r"""
+(async () => {
+  let submits = 0;
+  const popup = loadPopup({onMessage: message => {
+    if (message.type !== 'SUBMIT_VIDEO') return undefined;
+    submits += 1;
+    if (submits === 1) throw new Error('The message port closed before a response was received.');
+    return {ok: true, result: {id: 'vid-1', reused: false}};
+  }});
+  await popup.ready;
+  await popup.el('#process').fire('click');
+  assert.equal(submits, 2, '通道错误后应重连重试一次');
+  assert.match(popup.el('#status').textContent, /已提交任务 vid-1/);
+  assert.ok(popup.ports.every(port => port.disconnected === true));
+
+  const dedupe = loadPopup({onMessage: message => {
+    if (message.type !== 'SUBMIT_VIDEO') return undefined;
+    return new Promise(resolve => setTimeout(
+      () => resolve({ok: true, result: {id: 'vid-2'}}), 5));
+  }});
+  await dedupe.ready;
+  const source = 'https://www.bilibili.com/video/BV1same';
+  const first = dedupe.api.call({type: 'SUBMIT_VIDEO', url: source});
+  const second = dedupe.api.call({type: 'SUBMIT_VIDEO', url: source});
+  const [left, right] = await Promise.all([first, second]);
+  assert.equal(left.id, 'vid-2');
+  assert.equal(right.id, 'vid-2');
+  assert.equal(dedupe.messages.filter(message => message.type === 'SUBMIT_VIDEO').length, 1,
+               '同一来源的并发创建只允许发出一次请求');
+  assert.ok(dedupe.ports.every(port => port.disconnected === true));
 })().catch(error => { console.error(error); process.exit(1); });
 """
         run_node(script)

@@ -1,5 +1,7 @@
 const $ = selector => document.querySelector(selector);
 const MESSAGE_TIMEOUT_MS = 45000;
+// 标签页探测只走本机浏览器进程，3 秒足够；超时按未注入处理，避免弹窗一直卡在加载态。
+const TAB_TIMEOUT_MS = 3000;
 const CONSOLE_BASE = "http://127.0.0.1:8000/";
 const CUSTOM_PRESET = "custom";
 const PRESET_KEYS = ["asr", "asr_ocr", "ocr_vision", "interview", "full"];
@@ -23,13 +25,21 @@ const SUPPORTED_HOSTS = [
   "youtube.com", "youtu.be", "youtube-nocookie.com",
 ];
 const UNSUPPORTED_PAGE_TEXT = "当前页面不是支持的视频详情页（支持 B站 / 抖音 / YouTube）";
+const VIDEO_LOADING_TEXT = "正在读取当前视频…";
 const MISSING_SCRIPT_TEXT = "插件脚本未注入当前页面，请刷新页面后重试";
 const VISION_CONSENT_REQUIRED = "请先勾选确认：画面语义转写会把视频抽帧上传到所配置的云端模型，并产生费用。";
 const SETTINGS_UNAVAILABLE_TEXT = "尚未读取全局处理设置，请重新配对或稍后重试";
+const SETTINGS_LOADING_TEXT = "正在读取全局处理设置…";
+const SETTINGS_EMPTY_TEXT = "本机服务未返回全局处理设置";
+const CHANNEL_ERROR_PATTERN = /Could not establish connection|Receiving end does not exist|message port closed|Extension context invalidated/i;
+// 只有幂等读取与按来源去重的创建允许自动重连重试；一次性码与有副作用的写入绝不重试。
+const AUTO_RETRY_TYPES = new Set(["GET_SETTINGS", "SUBMIT_VIDEO"]);
 let currentVideo = null;
 let currentTaskId = "";
 let settingsLoaded = false;
+let settingsLoading = false;
 let pairing = false;
+const pendingSubmissions = new Map();
 
 function presetTable() {
   return typeof VideoPresets === "object" && VideoPresets ? VideoPresets : {};
@@ -127,12 +137,47 @@ function statusText(status) {
   return STATUS_TEXT[status] || (status ? String(status) : "未知");
 }
 
+function isChannelError(error) {
+  if (!error) return false;
+  if (error.channel === true) return true;
+  return CHANNEL_ERROR_PATTERN.test(String(error.message || error));
+}
+
 function friendlyError(error) {
   const message = String((error && error.message) || "");
-  if (/Could not establish connection|Receiving end does not exist|message port closed|Extension context invalidated/i.test(message)) {
+  if (isChannelError(error)) {
     return "插件后台未响应，请重新打开插件后重试";
   }
   return message || "插件请求失败，请重试";
+}
+
+function channelFailure(message) {
+  const error = new Error(message);
+  error.channel = true;
+  return error;
+}
+
+function timeoutFailure(message) {
+  const error = new Error(message);
+  error.timeout = true;
+  return error;
+}
+
+function normalizeFailure(error) {
+  const wrapped = new Error(friendlyError(error));
+  if (isChannelError(error)) wrapped.channel = true;
+  if (error && error.timeout) wrapped.timeout = true;
+  return wrapped;
+}
+
+function withTimeout(promise, timeoutMs, message) {
+  let timer = null;
+  const guard = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(timeoutFailure(message)), timeoutMs);
+  });
+  return Promise.race([Promise.resolve(promise), guard]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
 }
 
 function setStatus(text, tone = "info") {
@@ -191,31 +236,60 @@ function clearBadge() {
   }
 }
 
-async function call(message, timeoutMs = MESSAGE_TIMEOUT_MS) {
-  let port = null;
+function openKeepAlivePort() {
   try {
     if (chrome.runtime && typeof chrome.runtime.connect === "function") {
-      port = chrome.runtime.connect({name: KEEPALIVE_PORT});
+      return chrome.runtime.connect({name: KEEPALIVE_PORT});
     }
   } catch {
-    port = null;
+    // 无法建立保活端口时仍然尝试发送消息。
   }
+  return null;
+}
+
+function sendOnce(message, timeoutMs) {
+  const port = openKeepAlivePort();
   let timer = null;
-  try {
-    const response = await Promise.race([
-      chrome.runtime.sendMessage(message),
-      new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error(
-          `插件后台响应超时（${Math.round(timeoutMs / 1000)} 秒）：请确认视频信息提取台已启动后重试`)), timeoutMs);
-      }),
-    ]);
-    if (!response) throw new Error("插件后台未响应，请重新打开插件后重试");
-    if (!response.ok) throw new Error(response.error || "本机服务请求失败");
-    return response.result;
-  } catch (error) {
-    throw new Error(friendlyError(error));
-  } finally {
-    if (timer) clearTimeout(timer);
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (settle, value) => {
+      if (settled) return;
+      settled = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      settle(value);
+    };
+    const fail = error => finish(reject, error);
+    if (port && port.onDisconnect && typeof port.onDisconnect.addListener === "function") {
+      try {
+        port.onDisconnect.addListener(() => {
+          let detail = "";
+          try {
+            const lastError = chrome.runtime && chrome.runtime.lastError;
+            detail = String((lastError && lastError.message) || "");
+          } catch {
+            detail = "";
+          }
+          fail(channelFailure(
+            `插件后台连接已断开（${detail || "message port closed"}）`));
+        });
+      } catch {
+        // 端口已关闭时不再注册。
+      }
+    }
+    timer = setTimeout(() => fail(timeoutFailure(
+      `插件后台响应超时（${Math.round(timeoutMs / 1000)} 秒）：请确认视频信息提取台已启动后重试`)), timeoutMs);
+    let request = null;
+    try {
+      request = chrome.runtime.sendMessage(message);
+    } catch (error) {
+      fail(error);
+      return;
+    }
+    Promise.resolve(request).then(value => finish(resolve, value), fail);
+  }).finally(() => {
     if (port) {
       try {
         port.disconnect();
@@ -223,6 +297,50 @@ async function call(message, timeoutMs = MESSAGE_TIMEOUT_MS) {
         // 端口已随弹窗关闭时无需再次处理。
       }
     }
+  });
+}
+
+async function callOnce(message, timeoutMs) {
+  try {
+    const response = await sendOnce(message, timeoutMs);
+    if (!response) throw new Error("插件后台未响应，请重新打开插件后重试");
+    if (!response.ok) throw new Error(response.error || "本机服务请求失败");
+    return response.result;
+  } catch (error) {
+    throw normalizeFailure(error);
+  }
+}
+
+function autoRetryable(message) {
+  return Boolean(message) && AUTO_RETRY_TYPES.has(message.type);
+}
+
+async function callWithRetry(message, timeoutMs) {
+  try {
+    return await callOnce(message, timeoutMs);
+  } catch (error) {
+    if (!autoRetryable(message) || !isChannelError(error)) throw error;
+    return callOnce(message, timeoutMs);
+  }
+}
+
+function submissionSource(message) {
+  return String((message && (message.url || message.source)) || "");
+}
+
+async function call(message, timeoutMs = MESSAGE_TIMEOUT_MS) {
+  if (!message || message.type !== "SUBMIT_VIDEO") {
+    return callWithRetry(message, timeoutMs);
+  }
+  const source = submissionSource(message);
+  const pending = pendingSubmissions.get(source);
+  if (pending) return pending;
+  const task = callWithRetry(message, timeoutMs);
+  pendingSubmissions.set(source, task);
+  try {
+    return await task;
+  } finally {
+    pendingSubmissions.delete(source);
   }
 }
 
@@ -232,17 +350,30 @@ function globalSettings() {
   return {task_preset: preset, ...value};
 }
 
+function clearLoadingStatus() {
+  if ($("#status").textContent === SETTINGS_LOADING_TEXT) setStatus("");
+}
+
 async function loadGlobalSettings() {
+  if (settingsLoading) return settingsLoaded;
+  settingsLoading = true;
+  setStatus(SETTINGS_LOADING_TEXT);
+  $("#retrySettings").hidden = true;
   try {
     const settings = await call({type: "GET_SETTINGS"});
-    if (!settings || typeof settings !== "object") throw new Error("本机服务未返回全局处理设置");
+    if (!settings || typeof settings !== "object") throw new Error(SETTINGS_EMPTY_TEXT);
     applyGlobalSettings(settings);
     settingsLoaded = true;
+    clearLoadingStatus();
   } catch (error) {
     settingsLoaded = false;
     setStatus(friendlyError(error), "error");
+  } finally {
+    settingsLoading = false;
+    $("#retrySettings").hidden = settingsLoaded;
+    updateSummary();
   }
-  updateSummary();
+  return settingsLoaded;
 }
 
 async function rememberTask(id) {
@@ -350,6 +481,10 @@ function bindEvents() {
     }
   });
 
+  $("#retrySettings").addEventListener("click", async () => {
+    await loadGlobalSettings();
+  });
+
   $("#openConsole").addEventListener("click", () => {
     chrome.tabs.create({url: consoleUrl(currentTaskId)});
   });
@@ -366,8 +501,8 @@ function bindEvents() {
     try {
       await call({type: "PAIR", token});
       $("#pairToken").value = "";
-      setStatus("插件配对成功", "ok");
       await loadGlobalSettings();
+      if (settingsLoaded) setStatus("插件配对成功", "ok");
     } catch (error) {
       setStatus(friendlyError(error), "error");
     } finally {
@@ -379,19 +514,31 @@ function bindEvents() {
 
 async function loadCurrentVideo() {
   currentVideo = null;
+  $("#video").textContent = VIDEO_LOADING_TEXT;
   let tab = null;
   try {
-    [tab] = await chrome.tabs.query({active: true, currentWindow: true});
+    const tabs = await withTimeout(
+      chrome.tabs.query({active: true, currentWindow: true}),
+      TAB_TIMEOUT_MS,
+      "读取当前标签页超时",
+    );
+    tab = tabs && tabs[0] ? tabs[0] : null;
   } catch {
-    $("#video").textContent = UNSUPPORTED_PAGE_TEXT;
+    $("#video").textContent = MISSING_SCRIPT_TEXT;
+    updateSummary();
     return;
   }
   if (tab && tab.url && !supportedUrl(tab.url)) {
     $("#video").textContent = UNSUPPORTED_PAGE_TEXT;
+    updateSummary();
     return;
   }
   try {
-    const info = await chrome.tabs.sendMessage(tab.id, {type: "GET_VIDEO_INFO"});
+    const info = await withTimeout(
+      chrome.tabs.sendMessage(tab.id, {type: "GET_VIDEO_INFO"}),
+      TAB_TIMEOUT_MS,
+      "读取页面视频信息超时",
+    );
     if (!info || !info.url) {
       currentVideo = null;
       $("#video").textContent = UNSUPPORTED_PAGE_TEXT;
@@ -401,17 +548,14 @@ async function loadCurrentVideo() {
     $("#video").textContent = info.title;
   } catch (error) {
     currentVideo = null;
-    const message = String((error && error.message) || error || "");
-    const missing = /Receiving end does not exist|Could not establish connection|message port closed/i.test(message);
+    const missing = Boolean(error && error.timeout) || isChannelError(error);
     $("#video").textContent = missing ? MISSING_SCRIPT_TEXT : UNSUPPORTED_PAGE_TEXT;
+  } finally {
+    updateSummary();
   }
 }
 
-async function init() {
-  bindEvents();
-  clearBadge();
-  populatePresets();
-  updateSummary();
+async function restoreTaskId() {
   let stored = {};
   try {
     stored = await chrome.storage.local.get(STORAGE_KEYS) || {};
@@ -420,18 +564,36 @@ async function init() {
   }
   if (stored && stored.currentTaskId) currentTaskId = String(stored.currentTaskId);
   $("#openConsole").dataset.id = currentTaskId;
-  await loadCurrentVideo();
-  await loadGlobalSettings();
+}
+
+function reportInitFailure(error) {
+  try {
+    setStatus(friendlyError(error), "error");
+    $("#retrySettings").hidden = false;
+  } catch {
+    // 初始化失败时同样不得留下未处理异常。
+  }
+  return null;
+}
+
+async function init() {
+  bindEvents();
+  clearBadge();
+  populatePresets();
+  $("#retrySettings").hidden = true;
+  updateSummary();
+  await Promise.all([loadGlobalSettings(), loadCurrentVideo(), restoreTaskId()]);
   updateSummary();
 }
 
-const ready = typeof document !== "undefined" ? init() : Promise.resolve();
+const ready = typeof document !== "undefined" ? init().catch(reportInitFailure) : Promise.resolve();
 if (typeof module !== "undefined") {
   module.exports = {
-    MESSAGE_TIMEOUT_MS, CONSOLE_BASE, CUSTOM_PRESET, PRESET_KEYS, OPTION_KEYS,
-    call, canReprocess, consoleUrl, statusText, friendlyError, setStatus,
+    MESSAGE_TIMEOUT_MS, TAB_TIMEOUT_MS, CONSOLE_BASE, CUSTOM_PRESET, PRESET_KEYS, OPTION_KEYS,
+    SETTINGS_LOADING_TEXT, AUTO_RETRY_TYPES,
+    call, canReprocess, consoleUrl, statusText, friendlyError, isChannelError, setStatus,
     options, updateSummary, applyGlobalSettings, matchingPreset, syncOptionsFromPreset,
-    syncPresetFromOptions, loadGlobalSettings, ready,
+    syncPresetFromOptions, loadGlobalSettings, loadCurrentVideo, withTimeout, ready,
     needsVisionConsent, resetVisionConsent, supportedUrl,
   };
 }

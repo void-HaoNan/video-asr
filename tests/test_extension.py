@@ -129,6 +129,29 @@ assert.equal(sites.canonicalize('https://example.com/watch?v=abc'), '');
         self.assertNotIn("onchange=", popup_html)
         self.assertNotIn("onchange=", popup)
 
+    def test_popup_bounds_page_probe_and_explains_settings_loading(self):
+        popup = read_text("extension", "popup.js")
+        popup_html = read_text("extension", "popup.html")
+        self.assertIn("TAB_TIMEOUT_MS = 3000", popup)
+        self.assertIn("正在读取全局处理设置…", popup)
+        self.assertIn("MISSING_SCRIPT_TEXT", popup)
+        self.assertIn("Promise.all(", popup)
+        self.assertIn("init().catch(", popup)
+        self.assertIn('id="retrySettings"', popup_html)
+        self.assertIn("重试读取设置", popup_html)
+        self.assertIn('"#retrySettings"', popup)
+        self.assertIn("onDisconnect", popup)
+
+    def test_popup_only_auto_retries_idempotent_messages(self):
+        popup = read_text("extension", "popup.js")
+        self.assertIn('AUTO_RETRY_TYPES = new Set(["GET_SETTINGS", "SUBMIT_VIDEO"])', popup)
+        self.assertIn("pendingSubmissions", popup)
+        for retried in ("SUBMIT_VIDEO", "GET_SETTINGS"):
+            self.assertIn(retried, popup)
+        worker = read_text("extension", "service-worker.js")
+        self.assertIn("PAIR", worker)
+        self.assertIn("REPROCESS_VIDEO", worker)
+
     def test_main_settings_can_generate_one_time_pairing_token(self):
         with open(os.path.join(ROOT, "web", "index.html"), encoding="utf-8") as file:
             html = file.read()
@@ -390,9 +413,17 @@ class PopupVisualContractTest(unittest.TestCase):
         self.assertNotIn("style=", self.html)
         self.assertNotIn("onchange=", self.html)
         for control in ("preset", "asr", "ocr", "vision", "diarization", "visionConsent",
-                        "process", "reprocess", "status", "openConsole", "pairToken",
-                        "pair", "openConsolePair", "summary", "custom", "cloud", "video"):
+                        "process", "reprocess", "retrySettings", "status", "openConsole",
+                        "pairToken", "pair", "openConsolePair", "summary", "custom", "cloud",
+                        "video"):
             self.assertIn('id="%s"' % control, self.html)
+
+    def test_retry_settings_button_is_a_visible_recovery_action(self):
+        retry = css_rule(self.css, ".retry")
+        self.assertIn("var(--err)", retry)
+        self.assertIn("button[hidden]{display:none}", self.css)
+        self.assertIn('id="retrySettings"', self.html)
+        self.assertIn("重试读取设置", self.html)
 
     def test_vision_consent_is_an_inline_checkbox_with_shared_styles(self):
         self.assertIn('id="visionConsent"', self.html)
