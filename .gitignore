@@ -11,6 +11,9 @@ data/*.db-shm
 data/*.db-wal
 data/*.db.bak*
 
+# ===== 本地运行配置（由 config.example.json 复制，可能含个人路径，不入库）=====
+/config.json
+
 # ===== 任务产物与临时文件（可重建，保留空目录占位）=====
 work/*
 tmp/*

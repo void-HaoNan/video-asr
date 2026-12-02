@@ -686,17 +686,21 @@ class ConfigLoadTest(unittest.TestCase):
 
 
 class ShippedConfigTest(unittest.TestCase):
-    """仓库内 config.json 必须带与 example 相同的 vision 默认节，且不含密钥。"""
+    """config.example.json 是唯一入库模板；本地 config.json 若存在则不得含密钥。"""
 
     def _load(self, name):
         with open(os.path.join(ROOT, name), encoding="utf-8") as f:
             return json.load(f)
 
-    def test_config_json_has_same_vision_defaults_as_example(self):
-        cfg = self._load("config.json")
+    def test_example_config_is_template_and_local_config_has_no_secrets(self):
         example = self._load("config.example.json")
         self.assertIn("vision", example)
-        self.assertIn("vision", cfg, "config.json 必须补上与 config.example.json 相同的 vision 默认节")
+        self.assertNotIn("api_key", example["vision"])
+        self.assertEqual(example["asr"]["doubao"].get("api_key"), "")
+        local_path = os.path.join(ROOT, "config.json")
+        if not os.path.isfile(local_path):
+            self.skipTest("config.json 不入 Git；本机未创建时只校验 example")
+        cfg = self._load("config.json")
         self.assertEqual(cfg["vision"], example["vision"])
         self.assertNotIn("api_key", cfg["vision"])
         self.assertEqual(cfg["asr"]["doubao"].get("api_key"), "")
