@@ -65,6 +65,7 @@ REM ---- 3b) 检查外部命令（视频处理需要；缺失时提示，不阻断启动）----
 set "MISSING="
 where ffmpeg >nul 2>&1 || set "MISSING=!MISSING! ffmpeg"
 where ffprobe >nul 2>&1 || set "MISSING=!MISSING! ffprobe"
+where curl >nul 2>&1 || set "MISSING=!MISSING! curl"
 if defined MISSING (
     echo  [提醒] 未找到外部命令：!MISSING!
     echo         这些命令供下载/处理视频使用；服务仍可启动，但外部视频会失败。

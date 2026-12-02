@@ -734,6 +734,12 @@ class StartupScriptContractTest(unittest.TestCase):
         self.assertGreaterEqual(install_at, 0)
         self.assertLess(ensure_at, install_at, "必须先 ensurepip，再执行 pip install")
 
+    def test_script_checks_ffmpeg_ffprobe_and_curl(self):
+        _, text = self._read()
+        for command in ("ffmpeg", "ffprobe", "curl"):
+            self.assertIn(f'where {command}', text,
+                          f"启动脚本缺少 {command} 的 PATH 检查")
+
 
 class OfflineGuardTest(unittest.TestCase):
     """进程级离线守卫：任何测试外呼都必须在联网前失败。
