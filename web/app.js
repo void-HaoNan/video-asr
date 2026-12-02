@@ -118,21 +118,25 @@ const ENTITY_LABELS = {person:"人物",company:"公司",ai:"AI",tool:"工具",te
                        game:"游戏",music:"音乐",media:"影视书籍",resource:"资料课程",
                        link:"链接",method:"方法"};  // link/method 仅旧规则数据兼容
 const label = t => ENTITY_LABELS[t] || t;
-// 公共实体 chip 渲染：中间面板与右侧「关键实体」共用，保证分类/字段/样式完全一致。
-// 链接只认完整 http/https，并带 ↗ 与动作说明；非链接 chip 是可键盘触发的 seek 按钮。
+// 实体动作：链接（无官网时退回搜索）、搜索、播放时间点；三者都是独立可聚焦控件。
+const ENTITY_SEARCH_BASE = "https://www.bing.com/search?q=";
+const entitySearchUrl = name => ENTITY_SEARCH_BASE + encodeURIComponent(String(name || "").trim());
 function entityChip(e, cls){
   const type=ENTITY_TYPES.includes(e.type)?e.type:'term';
   const name=String(e.name||e.value||'');
   const href=safeUrl(e.url);
-  const action=href?'打开官网（新标签页）':`跳到 ${fmt(e.t||0)}`;
+  const search=entitySearchUrl(name);
+  const target=href||search;
+  const action=href?'打开官网（新标签页）':`用 Bing 搜索（新标签页）`;
   const title=esc(e.context||'')+(e.evidence?'｜原文：'+esc(e.evidence):'')+`｜${action}`;
-  const body=`<span class="k">${label(type)}</span>${esc(name)}`+
-             `<span class="escore">${e.score||''}</span>`+
-             (href?'<svg class="ent-ico ent-ext" aria-hidden="true"><use href="#i-external"/></svg>'
-                  :'<svg class="ent-ico ent-seek" aria-hidden="true"><use href="#i-seek"/></svg>');
-  const aria=`${esc(label(type)+' '+name)}，${esc(action)}`;
-  if(href) return `<a class="ent-chip ent-${type} ${cls||''}" href="${esc(href)}" target="_blank" rel="noopener noreferrer" title="${title}" aria-label="${aria}">${body}</a>`;
-  return `<span class="ent-chip ent-${type} ${cls||''}" data-t="${e.t||0}" role="button" tabindex="0" title="${title}" aria-label="${aria}">${body}</span>`;
+  const aria=esc(label(type)+' '+name);
+  const linkLabel=href?`${aria}，打开官网（新标签页）`:`${aria}，未找到官网，搜索（新标签页）`;
+  return `<span class="ent-chip ent-${type} ${cls||''}" title="${title}">`+
+    `<span class="k">${label(type)}</span>${esc(name)}<span class="escore">${e.score||''}</span>`+
+    `<a class="ent-act ent-link" href="${esc(target)}" target="_blank" rel="noopener noreferrer" title="${esc(label(type)+' '+name+'，'+(href?'打开官网':'搜索'))}" aria-label="${linkLabel}"><svg class="ent-ico ent-ext" aria-hidden="true"><use href="#i-external"/></svg></a>`+
+    `<a class="ent-act ent-search" href="${esc(search)}" target="_blank" rel="noopener noreferrer" title="${esc('用 Bing 搜索 '+name)}" aria-label="${esc(aria+'，搜索（新标签页）')}"><svg class="ent-ico" aria-hidden="true"><use href="#i-search"/></svg></a>`+
+    `<button type="button" class="ent-act ent-play" data-t="${e.t||0}" title="${esc('播放 '+fmt(e.t||0))}" aria-label="${esc(aria+'，播放 '+fmt(e.t||0))}"><svg class="ent-ico ent-seek" aria-hidden="true"><use href="#i-seek"/></svg></button>`+
+    `</span>`;
 }
 // FastAPI 错误体是 {"detail": "..."}：解析出 detail 文案，别把原始 JSON 糊到界面
 const api = async (p,o) => {
@@ -1269,7 +1273,7 @@ function renderEntityView(){
       +`<button type="button" class="ent-filter" data-ent-filter="all" aria-pressed="${filter==="all"}">全部 ${ents.length}</button>`
       +`<button type="button" class="ent-filter" data-ent-filter="tool" aria-pressed="${filter==="tool"}">工具 ${tools.length}</button>`
       +'</div>';
-    html+='<div class="ent-legend" aria-hidden="true"><svg class="ent-ico ent-ext"><use href="#i-external"/></svg> 可打开外部链接 · <svg class="ent-ico ent-seek"><use href="#i-seek"/></svg> 点击跳到对应时间点</div>';
+    html+='<div class="ent-legend" aria-hidden="true"><svg class="ent-ico ent-ext"><use href="#i-external"/></svg> 链接/搜索 · <svg class="ent-ico"><use href="#i-search"/></svg> 搜索 · <svg class="ent-ico ent-seek"><use href="#i-seek"/></svg> 播放</div>';
     if(filter==="tool"){
       html+=tools.length
         ? `<div class="ent-group">工具 · ${tools.length}</div>`+tools.map(e=>entityChip(e,'')).join("")
@@ -1285,12 +1289,8 @@ function renderEntityView(){
     html+='<div class="empty">尚未生成关键实体，请先在右侧生成总结</div>';
   }
   setPaneContent("ent",paneFrame(html),pane=>{
-    pane.querySelectorAll(".ent-chip[data-t]").forEach(el=>{
+    pane.querySelectorAll(".ent-play[data-t]").forEach(el=>{
       el.onclick=()=>seek(+el.dataset.t);
-      el.onkeydown=event=>{
-        if(event.key!=="Enter"&&event.key!==" ")return;
-        event.preventDefault(); seek(+el.dataset.t);
-      };
     });
     pane.querySelectorAll("[data-ent-filter]").forEach(button=>{
       button.onclick=()=>{
@@ -1700,7 +1700,7 @@ function renderSummary(){
     `<div class="sum-chapter" data-t="${c.t||0}"><b><span class="t" style="color:var(--accent-ink)">${fmt(c.t||0)}</span> ${esc(c.title||'')}</b>${scoreHtml(c.score||0)}<p>${esc(c.summary||'')}</p></div>`).join("")}</div>`;
   if(s.entities?.length){
     html+='<div class="sum-sec"><h4>关键实体</h4>';
-    html+='<div class="ent-legend" aria-hidden="true"><svg class="ent-ico ent-ext"><use href="#i-external"/></svg> 可打开外部链接 · <svg class="ent-ico ent-seek"><use href="#i-seek"/></svg> 点击跳到对应时间点</div>';
+    html+='<div class="ent-legend" aria-hidden="true"><svg class="ent-ico ent-ext"><use href="#i-external"/></svg> 链接/搜索 · <svg class="ent-ico"><use href="#i-search"/></svg> 搜索 · <svg class="ent-ico ent-seek"><use href="#i-seek"/></svg> 播放</div>';
     for(const type of ENTITY_TYPES){
       const arr=s.entities.filter(e=>e.type===type); if(!arr.length)continue;
       html+=`<div style="font-size:var(--fs-aux);color:var(--text-3);margin:var(--s2) 0 var(--s1)">${label(type)} · ${arr.length}</div>`;
@@ -1721,12 +1721,6 @@ function renderSummary(){
   $("#sumBody").innerHTML=html;
   $("#sumBody").querySelectorAll("[data-t]").forEach(el=>{
     el.onclick=()=>seek(+el.dataset.t);
-    if(el.classList.contains("ent-chip")){
-      el.onkeydown=event=>{
-        if(event.key!=="Enter"&&event.key!==" ")return;
-        event.preventDefault(); seek(+el.dataset.t);
-      };
-    }
   });
   setSummaryButtonLabel();
 }

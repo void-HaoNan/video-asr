@@ -622,11 +622,15 @@ class EntityLinkContractTest(unittest.TestCase):
     def test_entity_chip_uses_safe_url_whitelist(self):
         chip = _function_block(self.src, "function entityChip(e, cls){")
         self.assertIn("safeUrl(e.url)", chip, "实体 url 必须先过 safeUrl 白名单")
-        self.assertIn('href="${esc(href)}"', chip, "href 写入前必须转义")
+        self.assertIn('href="${esc(target)}"', chip, "链接动作 href 写入前必须转义")
+        self.assertIn('href="${esc(search)}"', chip, "搜索动作 href 写入前必须转义")
         self.assertIn('target="_blank"', chip)
         self.assertIn('rel="noopener noreferrer"', chip)
         self.assertIn('class="ent-chip ent-${type}', chip,
-                      "链接与普通 chip 必须共用同一套分类样式")
+                      "实体容器必须沿用同一套分类样式")
+        self.assertIn('class="ent-act ent-link"', chip)
+        self.assertIn('class="ent-act ent-search"', chip)
+        self.assertIn('class="ent-act ent-play"', chip)
         safe = re.search(r"const safeUrl = .*?;\n", self.src)
         self.assertIsNotNone(safe, "缺少 safeUrl 白名单")
         self.assertIn(r"/^https?:\/\/[^\s]+$/i", safe.group(0),
@@ -635,20 +639,24 @@ class EntityLinkContractTest(unittest.TestCase):
 
     def test_entity_link_never_carries_seek_binding(self):
         chip = _function_block(self.src, "function entityChip(e, cls){")
-        anchor = self._line(chip, '<a class="ent-chip')
-        span = self._line(chip, '<span class="ent-chip')
-        self.assertNotIn("data-t", anchor, "链接带 data-t 会同时触发 seek")
-        self.assertIn("data-t=", span, "普通 chip 仍需 data-t 跳转时间点")
-        self.assertIn('pane.querySelectorAll(".ent-chip[data-t]")', self.src,
-                      "seek 绑定必须只选带 data-t 的 chip")
+        link = self._line(chip, 'class="ent-act ent-link"')
+        play = self._line(chip, 'class="ent-act ent-play"')
+        self.assertNotIn("data-t", link, "链接动作带 data-t 会同时触发 seek")
+        self.assertIn('data-t="${e.t||0}"', play, "播放动作必须携带时间点")
+        self.assertIn('pane.querySelectorAll(".ent-play[data-t]")', self.src,
+                      "seek 绑定必须只选播放动作")
         self.assertIn('$("#sumBody").querySelectorAll("[data-t]")', self.src,
                       "总结面板同样只能绑定带 data-t 的元素")
 
-    def test_entity_link_css_inherits_chip_without_underline(self):
-        self.assertRegex(self.css, r"a\.ent-chip\{[^}]*text-decoration:none",
-                         "实体链接应去掉下划线、沿用 chip 外观")
-        self.assertNotRegex(self.css, r"a\.ent-chip\{[^}]*color:inherit",
-                            "a.ent-chip 覆盖颜色会让分类配色失效")
+    def test_entity_action_css_keeps_chip_colors_and_icon_size(self):
+        self.assertRegex(self.css, r"\.ent-act\{[^}]*text-decoration:none",
+                         "实体动作应去掉下划线、沿用 chip 外观")
+        self.assertRegex(self.css, r"\.ent-act\{[^}]*color:inherit",
+                         "动作按钮应继承分类配色")
+        self.assertRegex(self.css, r"\.ent-ico\{[^}]*width:12px",
+                         "三个动作图标必须统一 12px")
+        self.assertRegex(self.css, r"\.ent-act\{[^}]*width:16px",
+                         "三个动作必须有统一点击区")
 
 
 class EntityTypeContractTest(unittest.TestCase):

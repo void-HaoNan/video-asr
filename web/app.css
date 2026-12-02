@@ -408,17 +408,19 @@ mark{background:var(--accent-weak);color:var(--accent-ink);border-radius:3px;pad
 .sum-chapter{padding:var(--s2) 0;border-bottom:1px solid var(--line);cursor:pointer}
 .sum-chapter b{font-size:var(--fs-small);font-weight:600}
 .sum-chapter p{margin:2px 0 0;font-size:var(--fs-aux);color:var(--text-2);line-height:1.6}
-.ent-chip{display:inline-flex;align-items:center;gap:var(--s1);padding:3px 9px;margin:0 var(--s1) var(--s2) 0;
-  border-radius:999px;font-size:var(--fs-aux);cursor:pointer;border:1px solid transparent;transition:transform .1s;
+.ent-chip{display:inline-flex;align-items:center;gap:4px;padding:3px 9px;margin:0 var(--s1) var(--s2) 0;
+  border-radius:999px;font-size:var(--fs-aux);cursor:default;border:1px solid transparent;
   max-width:100%;min-width:0;overflow-wrap:anywhere;font-family:inherit}
-.ent-chip:hover{transform:translateY(-1px)}
-/* 实体链接沿用 chip 的分类配色与胶囊外观；↗ 提示可跳转，悬停才加下划线 */
-a.ent-chip{text-decoration:none}
-a.ent-chip:hover{text-decoration:underline}
 .ent-chip .k{font-weight:600;opacity:.7}
-.ent-chip .ent-ico,.ent-legend .ent-ico{width:12px;height:12px;display:inline-block;vertical-align:middle;flex:none;opacity:.72}
-.ent-ico.ent-ext{fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
-.ent-ico.ent-seek{fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+/* 实体三个动作：链接/搜索、搜索、播放；统一 12px 矢量图标与 16px 点击区 */
+.ent-act{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;padding:0;
+  border:0;border-radius:4px;background:none;color:inherit;text-decoration:none;cursor:pointer;
+  opacity:.62;flex:none;font:inherit}
+.ent-act:hover{opacity:1}
+.ent-act:focus-visible{opacity:1;outline:2px solid currentColor;outline-offset:1px}
+.ent-ico{width:12px;height:12px;display:inline-block;vertical-align:middle;flex:none;
+  fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.ent-legend .ent-ico{margin:0 2px}
 .ent-legend{font-size:var(--fs-aux);color:var(--text-3);margin:var(--s1) 0 var(--s2);line-height:1.5}
 .ent-filters{display:flex;flex-wrap:wrap;gap:var(--s1);margin:var(--s2) 0 var(--s1)}
 .ent-filter{border:1px solid var(--line);background:var(--surface);color:var(--text-2);

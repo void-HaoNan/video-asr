@@ -1384,7 +1384,7 @@ const scenarios = {
     APP.fns.switchTab(document.querySelector('.tab[data-tab="ent"]'));
     const chips = [...pane.querySelectorAll('.ent-chip')];
     document.querySelector('#player').src = '/api/videos/v1/stream';
-    chips[0].onclick();
+    chips[0].querySelector('.ent-play').onclick();
     const afterJump = {
       tab: APP.peek().tab,
       time: document.querySelector('#player').currentTime,
@@ -1458,26 +1458,28 @@ const scenarios = {
     APP.fns.switchTab(document.querySelector('.tab[data-tab="ent"]'));
     const chips = [...pane.querySelectorAll('.ent-chip')];
     const byName = name => chips.find(c => c.textContent.includes(name));
-    const link = byName('官网工具');
+    const linkChip = byName('官网工具');
     const unsafe = byName('危险实体');
     const relative = byName('相对路径');
     const fragment = byName('锚点实体');
     const plain = byName('无链接实体');
+    const pick = (chip, cls) => chip.querySelector(cls);
+    const link = pick(linkChip, '.ent-link');
+    const linkSearch = pick(linkChip, '.ent-search');
+    const linkPlay = pick(linkChip, '.ent-play');
+    const unsafeLink = pick(unsafe, '.ent-link');
+    const relativeLink = pick(relative, '.ent-link');
+    const fragmentLink = pick(fragment, '.ent-link');
+    const plainLink = pick(plain, '.ent-link');
+    const plainSearch = pick(plain, '.ent-search');
+    const plainPlay = pick(plain, '.ent-play');
     const player = document.querySelector('#player');
     player.src = '/api/videos/v1/stream';
     player.currentTime = 0;
-    if (typeof link.onclick === 'function') link.onclick();
+    linkPlay.onclick();
     const linkJumped = player.currentTime;
-    const boundSeekNames = [...pane.querySelectorAll('.ent-chip[data-t]')]
-      .map(el => el.textContent);
-    plain.onclick();
+    plainPlay.onclick();
     const plainJumped = player.currentTime;
-    unsafe.onclick();
-    const unsafeJumped = player.currentTime;
-    relative.onclick();
-    const relativeJumped = player.currentTime;
-    fragment.onclick();
-    const fragmentJumped = player.currentTime;
 
     APP.set({ summary: {
       status: 'done', model: 'mock', provider: 'test', overview: '概要',
@@ -1485,43 +1487,28 @@ const scenarios = {
       entities, scoring: {}
     } });
     APP.fns.renderSummary();
-    const sumLink = document.querySelector('#sumBody a.ent-chip');
-    const sumUnsafe = [...document.querySelectorAll('#sumBody .ent-chip')]
-      .find(el => el.textContent.includes('危险实体'));
+    const sumLink = document.querySelector('#sumBody .ent-link');
+    const sumPlay = document.querySelector('#sumBody .ent-play');
     return {
-      linkTag: link._tag,
+      linkTag: linkChip._tag,
       linkHref: link.getAttribute('href'),
       linkTarget: link.getAttribute('target'),
       linkRel: link.getAttribute('rel'),
-      linkHasDataT: link.hasAttribute('data-t'),
-      linkBoundSeek: typeof link.onclick === 'function',
-      linkJumped,
       linkAria: link.getAttribute('aria-label'),
-      linkHasExt: Boolean(link.querySelector('.ent-ext')),
-      linkExtTag: link.querySelector('.ent-ext') ? link.querySelector('.ent-ext')._tag : null,
-      linkUseHref: link.querySelector('.ent-ext use') ? link.querySelector('.ent-ext use').getAttribute('href') : null,
-      plainSeekTag: plain.querySelector('.ent-seek') ? plain.querySelector('.ent-seek')._tag : null,
-      plainSeekHref: plain.querySelector('.ent-seek use') ? plain.querySelector('.ent-seek use').getAttribute('href') : null,
-      unsafeTag: unsafe._tag,
-      unsafeDataT: unsafe.getAttribute('data-t'),
-      unsafeHasHref: unsafe.hasAttribute('href'),
-      unsafeJumped,
-      relativeTag: relative._tag,
-      relativeHasHref: relative.hasAttribute('href'),
-      relativeJumped,
-      fragmentTag: fragment._tag,
-      fragmentHasHref: fragment.hasAttribute('href'),
-      fragmentJumped,
-      plainTag: plain._tag,
-      plainDataT: plain.getAttribute('data-t'),
+      linkSearchHref: linkSearch.getAttribute('href'),
+      linkPlayDataT: linkPlay.getAttribute('data-t'),
+      linkJumped,
+      seekCount: pane.querySelectorAll('.ent-play[data-t]').length,
+      unsafeLinkHref: unsafeLink.getAttribute('href'),
+      relativeLinkHref: relativeLink.getAttribute('href'),
+      fragmentLinkHref: fragmentLink.getAttribute('href'),
+      plainLinkHref: plainLink.getAttribute('href'),
+      plainSearchHref: plainSearch.getAttribute('href'),
+      plainPlayDataT: plainPlay.getAttribute('data-t'),
       plainJumped,
-      boundSeekNames,
       sumLinkHref: sumLink ? sumLink.getAttribute('href') : null,
       sumLinkRel: sumLink ? sumLink.getAttribute('rel') : null,
-      sumLinkDataT: sumLink ? sumLink.hasAttribute('data-t') : null,
-      sumLinkBoundSeek: sumLink ? typeof sumLink.onclick === 'function' : null,
-      sumUnsafeTag: sumUnsafe ? sumUnsafe._tag : null,
-      sumUnsafeDataT: sumUnsafe ? sumUnsafe.getAttribute('data-t') : null
+      sumPlayDataT: sumPlay ? sumPlay.getAttribute('data-t') : null
     };
   },
 
@@ -1544,6 +1531,10 @@ const scenarios = {
     const byName = name => chips.find(c => c.textContent.includes(name));
     const game = byName('示例游戏');
     const resource = byName('示例课程');
+    const gameLink = game.querySelector('.ent-link');
+    const gameSearch = game.querySelector('.ent-search');
+    const gamePlay = game.querySelector('.ent-play');
+    const resourceLink = resource.querySelector('.ent-link');
     const keyOf = el => el.querySelector('.k') ? el.querySelector('.k').textContent : '';
     APP.set({ summary: {
       status: 'done', model: 'mock', provider: 'test', overview: '概要',
@@ -1553,19 +1544,22 @@ const scenarios = {
     APP.fns.renderSummary();
     const sumGame = [...document.querySelectorAll('#sumBody .ent-chip')]
       .find(el => el.textContent.includes('示例游戏'));
+    const sumGameLink = sumGame ? sumGame.querySelector('.ent-link') : null;
     return {
       chipCount: chips.length,
       gameTag: game._tag,
-      gameHref: game.getAttribute('href'),
+      gameHref: gameLink.getAttribute('href'),
+      gameSearchHref: gameSearch.getAttribute('href'),
+      gamePlayDataT: gamePlay.getAttribute('data-t'),
       gameClass: game.className,
       gameLabel: keyOf(game),
       gameText: game.textContent,
       resourceTag: resource._tag,
-      resourceHref: resource.hasAttribute('href') ? resource.getAttribute('href') : null,
+      resourceHref: resourceLink.getAttribute('href'),
       resourceClass: resource.className,
       resourceLabel: keyOf(resource),
       groups: [...pane.querySelectorAll('.ent-group')].map(el => el.textContent),
-      sumGameHref: sumGame ? sumGame.getAttribute('href') : null,
+      sumGameHref: sumGameLink ? sumGameLink.getAttribute('href') : null,
       sumGameClass: sumGame ? sumGame.className : ''
     };
   },
@@ -2849,54 +2843,46 @@ class FrontendBehaviorTest(unittest.TestCase):
 
     def test_entity_chip_links_only_valid_urls_and_never_binds_seek(self):
         r = self.run_scenario("entity_url_chips")
-        self.assertEqual(r["linkTag"], "a", "合法 url 应渲染为链接")
+        self.assertEqual(r["linkTag"], "span", "实体 chip 是动作容器，不再整块当链接")
         self.assertEqual(r["linkHref"], "https://example.com/tool")
         self.assertEqual(r["linkTarget"], "_blank", "实体链接应在新标签打开")
         self.assertIn("noopener", r["linkRel"])
         self.assertIn("noreferrer", r["linkRel"])
         self.assertIn("打开官网", r["linkAria"])
-        self.assertTrue(r["linkHasExt"], "链接 chip 必须有 ↗ 可跳转提示")
-        self.assertEqual(r["linkExtTag"], "svg", "可跳转提示必须是矢量图标而不是文本字符")
-        self.assertEqual(r["linkUseHref"], "#i-external")
-        self.assertEqual(r["plainSeekTag"], "svg", "跳转时间点提示必须是矢量图标")
-        self.assertEqual(r["plainSeekHref"], "#i-seek")
-        self.assertFalse(r["linkHasDataT"], "链接不应携带 data-t，否则点击会同时 seek")
-        self.assertFalse(r["linkBoundSeek"], "链接不应绑定跳转时间点的处理器")
-        self.assertEqual(r["linkJumped"], 0, "点击实体链接不应改写播放位置")
-        self.assertNotIn("官网工具", r["boundSeekNames"],
-                         "seek 绑定只能作用于带 data-t 的 chip")
-        self.assertEqual(r["unsafeTag"], "span", "非法 url 必须退回普通 chip")
-        self.assertFalse(r["unsafeHasHref"])
-        self.assertEqual(r["unsafeDataT"], "9", "非法 url 仍保留 data-t 供跳转")
-        self.assertEqual(r["unsafeJumped"], 9, "非法 url 的 chip 仍应跳转时间点")
-        self.assertEqual(r["relativeTag"], "span", "相对路径不得渲染为链接")
-        self.assertFalse(r["relativeHasHref"])
-        self.assertEqual(r["relativeJumped"], 10)
-        self.assertEqual(r["fragmentTag"], "span", "# 锚点不得渲染为链接")
-        self.assertFalse(r["fragmentHasHref"])
-        self.assertEqual(r["fragmentJumped"], 11)
-        self.assertEqual(r["plainTag"], "span")
-        self.assertEqual(r["plainDataT"], "12")
+        self.assertTrue(r["linkSearchHref"].startswith("https://www.bing.com/search?q="),
+                        "每个实体都应带搜索动作")
+        self.assertEqual(r["linkPlayDataT"], "5")
+        self.assertEqual(r["linkJumped"], 5, "播放图标应跳到实体时间点")
+        self.assertEqual(r["seekCount"], 5, "每个实体都应有播放图标")
+        self.assertTrue(r["unsafeLinkHref"].startswith("https://www.bing.com/search?q="),
+                        "伪协议/无有效链接时，链接图标应退回搜索")
+        self.assertNotIn("javascript", r["unsafeLinkHref"].lower())
+        self.assertTrue(r["relativeLinkHref"].startswith("https://www.bing.com/search?q="))
+        self.assertTrue(r["fragmentLinkHref"].startswith("https://www.bing.com/search?q="))
+        self.assertTrue(r["plainLinkHref"].startswith("https://www.bing.com/search?q="),
+                        "无链接实体应退回浏览器搜索")
+        self.assertTrue(r["plainSearchHref"].startswith("https://www.bing.com/search?q="))
+        self.assertEqual(r["plainPlayDataT"], "12")
         self.assertEqual(r["plainJumped"], 12)
         # 右侧总结面板与中栏实体视图共用 entityChip，契约一致
         self.assertEqual(r["sumLinkHref"], "https://example.com/tool")
         self.assertIn("noopener", r["sumLinkRel"])
-        self.assertFalse(r["sumLinkDataT"], "总结面板的实体链接同样不得带 data-t")
-        self.assertFalse(r["sumLinkBoundSeek"])
-        self.assertEqual(r["sumUnsafeTag"], "span")
-        self.assertEqual(r["sumUnsafeDataT"], "9")
+        self.assertEqual(r["sumPlayDataT"], "5")
 
     def test_entity_game_type_renders_link_and_game_label(self):
         r = self.run_scenario("entity_game_type_link")
         self.assertEqual(r["chipCount"], 2)
-        self.assertEqual(r["gameTag"], "a", "game 实体带合法 url 时应渲染为链接")
+        self.assertEqual(r["gameTag"], "span", "实体 chip 是动作容器")
         self.assertEqual(r["gameHref"], "https://example.com/game")
+        self.assertTrue(r["gameSearchHref"].startswith("https://www.bing.com/search?q="))
+        self.assertEqual(r["gamePlayDataT"], "7")
         self.assertIn("ent-game", r["gameClass"], "game 实体应使用 ent-game 胶囊")
         self.assertEqual(r["gameLabel"], "游戏", "game 类型的标签应为「游戏」")
         self.assertIn("示例游戏", r["gameText"])
         self.assertEqual(r["resourceTag"], "span",
-                         "resource 实体的伪协议 url 必须退回纯文本 chip")
-        self.assertIsNone(r["resourceHref"])
+                         "resource 实体无有效官网 url 时仍渲染为实体 chip")
+        self.assertTrue(r["resourceHref"].startswith("https://www.bing.com/search?q="),
+                        "无有效官网 url 时链接图标应退回搜索")
         self.assertIn("ent-resource", r["resourceClass"])
         self.assertEqual(r["resourceLabel"], "资料课程")
         self.assertEqual(r["groups"], ["游戏 · 1", "资料课程 · 1"],
