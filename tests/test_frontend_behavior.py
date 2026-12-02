@@ -165,9 +165,21 @@ class El {
     }
     return null;
   }
-  focus() {}
+  focus(opts) {
+    if (this.ownerDocument) this.ownerDocument.activeElement = this;
+    // 模拟浏览器：聚焦窗格内元素默认会把它滚进视口（本夹具取顶部），
+    // preventScroll 才保持当前 scrollTop；用来锁定筛选重建后的滚动恢复。
+    if (!(opts && opts.preventScroll)) {
+      const pane = this.closest('#pane');
+      if (pane) pane.scrollTop = 0;
+    }
+  }
   select() {}
-  blur() {}
+  blur() {
+    if (this.ownerDocument && this.ownerDocument.activeElement === this) {
+      this.ownerDocument.activeElement = this.ownerDocument.body;
+    }
+  }
   click() { if (typeof this.onclick === 'function') this.onclick({ target: this, stopPropagation() {} }); }
   showModal() { this.open = true; this.setAttribute('open', ''); }
   close() { this.open = false; this.removeAttribute('open'); }
@@ -295,6 +307,7 @@ document.documentElement = new El('html');
 document.documentElement.ownerDocument = document;
 document.body = new El('body');
 document.body.ownerDocument = document;
+document.activeElement = document.body;
 
 (function parseDocument(html) {
   const bodyStart = html.search(/<body[^>]*>/i);
@@ -307,6 +320,13 @@ document.body.ownerDocument = document;
 
 let searchItems = [];
 let searchBySrc = config.searchBySrc || null;
+// 动态时间线：用于模拟「另一个标签页已推进的新轮次」；不传则沿用 config.data。
+let timelineOverride = null;
+// 可控定时器：只记录回调，场景按需手动 tick，避免真实等待与定时器泄漏。
+let timerSeq = 0;
+const intervals = new Map();
+function intervalSpecs() { return [...intervals.values()].map(item => item.ms); }
+function tickIntervals() { [...intervals.values()].forEach(item => item.fn()); }
 // 生产脚本不得再调用原生 prompt/confirm/alert：被调用时只记录，由场景断言为空
 const nativeCalls = [];
 // 失败注入：让后续单个请求返回错误，验证前端错误提示路径
@@ -374,11 +394,16 @@ function fetchImpl(url, opts) {
   }
   const timeline = url.match(/^\/api\/videos\/([^/]+)\/timeline$/);
   if (timeline) {
+    const timelineId = decodeURIComponent(timeline[1]);
+    if ((config.missingTimeline || []).includes(timelineId)) {
+      return errorResponse(404, '视频不存在（模拟）');
+    }
     if (failTimelineOnce) {
       failTimelineOnce = false;
       return errorResponse(500, '时间线加载失败（模拟）');
     }
-    const d = baseData(config.data || {});
+    // 每次响应深拷贝：避免时间线数组被前端追加段后反向污染下一次响应
+    const d = baseData(JSON.parse(JSON.stringify(timelineOverride || config.data || {})));
     d.video = Object.assign({}, d.video, { id: decodeURIComponent(timeline[1]) });
     return jsonResponse(d);
   }
@@ -423,11 +448,15 @@ const sandbox = {
   performance: { now: () => Date.now() },
   setTimeout: () => 0,
   clearTimeout() {},
-  setInterval: () => 0,
-  clearInterval() {},
+  setInterval: (fn, ms) => { const id = ++timerSeq; intervals.set(id, { fn, ms }); return id; },
+  clearInterval: id => { intervals.delete(id); },
   fetch: fetchImpl,
   requests,
   requestDetails,
+  setListItems: items => { listItems = items; },
+  setTimeline: data => { timelineOverride = data; },
+  intervalSpecs,
+  tickIntervals,
   EventSource,
   openedStreams,
   location,
@@ -458,14 +487,19 @@ globalThis.__app = {
     source.onmessage({ data: JSON.stringify(payload) });
   },
   streamCount: () => openedStreams.length,
+  streamUrls: () => openedStreams.map(source => source.url),
   peek: () => ({ current, data, tab, speakerFilter, searchActive, lastIdx, lastSeq,
                  streamOn, resumeWaitId, followEnabled, lastActiveIdx, summary: summary ? 1 : 0,
-                 summaryPhase, nativeCalls: nativeCalls.slice(),
+                 summaryPhase, summaryError, nativeCalls: nativeCalls.slice(),
                  views: Object.fromEntries(Object.entries(viewState).map(([k,v]) =>
                    [k, { query:v.query, active:!!v.active, items:(v.items||[]).length,
                          scrollTop:v.scrollTop||0, error:v.error||'' }])) }),
   requests: () => requests.slice(),
   details: () => requestDetails.slice(),
+  setListItems,
+  setTimeline,
+  intervalSpecs,
+  tickIntervals,
   fire: (el, type, evt) => (el._listeners[type] || []).forEach(fn => fn(evt || { target: el })),
   set(patch) {
     if (Object.prototype.hasOwnProperty.call(patch, 'current')) current = patch.current;
@@ -1092,6 +1126,30 @@ const scenarios = {
       toast: toastEl ? toastEl.textContent : '',
       timelineRequests: requests.filter(r => /\/timeline$/.test(r))
     };
+  },
+
+  async deep_link_missing_race() {
+    await flush();
+    const snapshotRows = () => {
+      const rows = [...document.querySelectorAll('#list .job')];
+      return {
+        active: rows.filter(r => r.classList.contains('active')).map(r => r.dataset.id),
+        current: rows.filter(r => r.getAttribute('aria-current') === 'true')
+          .map(r => r.dataset.id),
+        selectedId: APP.peek().current,
+        dataNull: APP.peek().data === null,
+        stageText: document.querySelector('#stageText').textContent,
+        toast: document.querySelector('#toast') ? document.querySelector('#toast').textContent : ''
+      };
+    };
+    // 列表先渲染出目标行，timeline 的 404 后到：不能留下幽灵 active/aria-current。
+    const afterLateTimeline404 = snapshotRows();
+    // 反向竞态：timeline 404 先落地，列表稍后才重绘，同样不能重新点亮旧选中。
+    APP.fns.select('ffffffffffff', { deepLink: true });
+    APP.fns.loadList();
+    await flush();
+    const afterLateListRepaint = snapshotRows();
+    return { afterLateTimeline404, afterLateListRepaint };
   },
 
   async deep_link_invalid() {
@@ -2072,8 +2130,11 @@ const scenarios = {
   },
 
   async sse_snapshot_seq_ordering() {
+    const data = baseData();
+    data.video.status = 'processing';
+    data.video.stage = '字幕转写';
     APP.set({
-      current: 'v1', data: baseData(), tab: 'asr', speakerFilter: null,
+      current: 'v1', data, tab: 'asr', speakerFilter: null,
       searchActive: false, lastSeq: 0, streamOn: true
     });
     APP.fns.openStream('v1', 0, 0);
@@ -2105,8 +2166,11 @@ const scenarios = {
   },
 
   async sse_snapshot_without_seq_keeps_events() {
+    const data = baseData();
+    data.video.status = 'processing';
+    data.video.stage = '字幕转写';
     APP.set({
-      current: 'v1', data: baseData(), tab: 'asr', speakerFilter: null,
+      current: 'v1', data, tab: 'asr', speakerFilter: null,
       searchActive: false, lastSeq: 0, streamOn: true
     });
     APP.fns.openStream('v1', 0, 0);
@@ -2271,6 +2335,557 @@ const scenarios = {
     await document.querySelector('#deleteConfirm').onclick();
     const local = snapshot();
     return { sse, local };
+  },
+
+  async summary_draft_key() {
+    await flush();
+    const key = document.querySelector('#setKey');
+    const lastBody = (method, url) => {
+      const rows = APP.details().filter(row => row.method === method && row.url === url);
+      return rows.length ? rows[rows.length - 1].body : null;
+    };
+    key.value = 'sk-typed-draft';
+    await document.querySelector('#setTest').onclick();
+    const typedTest = lastBody('POST', '/api/settings/test');
+    key.value = '';
+    await document.querySelector('#setTest').onclick();
+    const blankTest = lastBody('POST', '/api/settings/test');
+    key.value = 'sk-***masked';
+    await document.querySelector('#setTest').onclick();
+    const maskedTest = lastBody('POST', '/api/settings/test');
+    key.value = 'sk-models-draft';
+    await document.querySelector('#setModelFetch').onclick();
+    const models = lastBody('POST', '/api/settings/models');
+    return { typedTest, blankTest, maskedTest, models };
+  },
+
+  async speaker_tab_focus_restore() {
+    const data = baseData({
+      segments: [
+        { idx: 0, start: 0, end: 1, text: '甲说话', speaker: 0 },
+        { idx: 1, start: 1, end: 2, text: '乙说话', speaker: 1 }
+      ],
+      speakers: [{ id: '0', label: '张三' }, { id: '1', label: '李四' }]
+    });
+    APP.set({ current: 'v1', data, tab: 'asr', speakerFilter: null, searchActive: false });
+    APP.fns.render();
+    const tabs = () => [...document.querySelectorAll('#speakerTabs .speaker-tab')];
+    const second = tabs()[2];
+    second.focus();
+    document.querySelector('#speakerTabs').onclick({ target: second, stopPropagation() {} });
+    const selected = document.querySelector('#speakerTabs .speaker-tab[aria-selected="true"]');
+    const clicked = {
+      speakerFilter: APP.peek().speakerFilter,
+      activeIsSelected: document.activeElement === selected,
+      activeSpeaker: document.activeElement ? document.activeElement.dataset.speaker : null,
+      activeTabIndex: document.activeElement ? document.activeElement.getAttribute('tabindex') : null,
+      activeTag: document.activeElement ? document.activeElement._tag : null,
+      selectedText: selected ? selected.textContent : '',
+      tabIndexes: tabs().map(tab => tab.getAttribute('tabindex')),
+      tabTags: tabs().map(tab => tab._tag)
+    };
+    const first = tabs()[0];
+    first.focus();
+    APP.fire(document.querySelector('#speakerTabs'), 'keydown',
+             { key: 'ArrowRight', preventDefault() {}, target: first });
+    const arrow = {
+      activeSpeaker: document.activeElement ? document.activeElement.dataset.speaker : null,
+      activeTag: document.activeElement ? document.activeElement._tag : null
+    };
+    // 不预先聚焦也能把焦点落到新选中的 tab（Safari/脚本点击路径）
+    document.querySelector('#speakerTabs').onclick({ target: tabs()[0], stopPropagation() {} });
+    const unfocusedClick = {
+      activeIsSelected: document.activeElement === document.querySelector(
+        '#speakerTabs .speaker-tab[aria-selected="true"]'),
+      selectedText: document.querySelector('#speakerTabs .speaker-tab[aria-selected="true"]').textContent
+    };
+    return { clicked, arrow, unfocusedClick };
+  },
+
+  async entity_filter_focus_restore() {
+    const entities = [
+      { type: 'tool', name: 'Workbuddy', t: 1, score: 80, context: '工具' },
+      { type: 'person', name: '张三', t: 2, score: 70, context: '人物' }
+    ];
+    const data = baseData({ segments: [], llm_entities: entities });
+    APP.set({ current: 'v1', data, tab: 'asr', speakerFilter: null, searchActive: false });
+    APP.fns.render();
+    const pane = document.querySelector('#pane');
+    APP.fns.switchTab(document.querySelector('.tab[data-tab="ent"]'));
+    const toolButton = pane.querySelector('[data-ent-filter="tool"]');
+    toolButton.focus();
+    toolButton.click();
+    const selected = pane.querySelector('[data-ent-filter="tool"]');
+    const toolState = {
+      activeIsSelected: document.activeElement === selected,
+      activePressed: document.activeElement ? document.activeElement.getAttribute('aria-pressed') : null,
+      activeText: document.activeElement ? document.activeElement.textContent : '',
+      selectedPressed: selected ? selected.getAttribute('aria-pressed') : null,
+      chipText: [...pane.querySelectorAll('.ent-chip')].map(el => el.textContent)
+    };
+    pane.querySelector('[data-ent-filter="all"]').click();
+    const allButton = pane.querySelector('[data-ent-filter="all"]');
+    return Object.assign({}, toolState, {
+      allActiveIsSelected: document.activeElement === allButton,
+      allPressed: allButton ? allButton.getAttribute('aria-pressed') : null,
+      allChipCount: pane.querySelectorAll('.ent-chip').length
+    });
+  },
+
+  async hint_escape_focus() {
+    await flush();
+    const settings = document.querySelector('#settings');
+    const trigger = document.querySelector('#settingsBtn');
+    const hint = document.querySelector('#settings .hint-icon');
+    const provider = document.querySelector('#setProvider');
+    const escape = { key: 'Escape' };
+    trigger.focus();
+    trigger.onclick();
+    const opened = settings.classList.contains('show');
+    const focusedOnOpen = document.activeElement === provider;
+    APP.fire(document, 'keydown', escape);
+    const plainEscape = {
+      open: settings.classList.contains('show'),
+      activeIsTrigger: document.activeElement === trigger,
+      dismissedCount: document.querySelectorAll('.hint-icon.tip-dismissed').length
+    };
+    trigger.onclick();
+    const reopened = settings.classList.contains('show');
+    hint.focus();
+    APP.fire(document, 'keydown', escape);
+    const tipEscape = {
+      open: settings.classList.contains('show'),
+      activeIsHint: document.activeElement === hint,
+      dismissed: hint.classList.contains('tip-dismissed'),
+      tipOpen: hint.classList.contains('tip-open')
+    };
+    APP.fire(document, 'keydown', escape);
+    const afterSecond = {
+      open: settings.classList.contains('show'),
+      activeIsTrigger: document.activeElement === trigger
+    };
+    return { opened, focusedOnOpen, plainEscape, reopened, tipEscape, afterSecond };
+  },
+
+  async local_round_preset_no_second_reset() {
+    const old = baseData({
+      segments: [
+        { idx: 0, start: 0, end: 1, text: '旧段一', speaker: null },
+        { idx: 1, start: 1, end: 2, text: '旧段二', speaker: null }
+      ]
+    });
+    old.video.status = 'done';
+    old.video.stage = '已完成';
+    APP.set({ current: 'v1', data: old, tab: 'asr', speakerFilter: null,
+              searchActive: false, lastIdx: 1, lastSeq: 9, streamOn: true,
+              resumeWaitId: null });
+    APP.fns.openStream('v1', 2, 9);
+    await APP.fns.jobAction('reprocess', 'v1');
+    const streamsBefore = APP.streamCount();
+    await APP.fns.submitReprocess();
+    const reprocessSubmit = {
+      status: APP.peek().data.video.status,
+      stage: APP.peek().data.video.stage,
+      lastIdx: APP.peek().lastIdx,
+      streams: APP.streamCount() - streamsBefore
+    };
+    APP.emitStream({ type: 'snapshot', id: 'v1', stream_id: 'boot-a', seq: 10,
+                     status: 'processing', stage: '重新处理中 · doubao',
+                     progress: 10, error: '' });
+    await flush();
+    const reprocessSnapshot = {
+      status: APP.peek().data.video.status,
+      stage: APP.peek().data.video.stage,
+      segments: (APP.peek().data.segments || []).length,
+      lastIdx: APP.peek().lastIdx,
+      streams: APP.streamCount() - streamsBefore
+    };
+
+    const cdata = baseData({
+      segments: [{ idx: 0, start: 0, end: 1, text: '中断前旧段', speaker: null }]
+    });
+    cdata.video.status = 'interrupted';
+    cdata.video.stage = '已中断';
+    APP.fns.closeStream();
+    APP.set({ current: 'v1', data: cdata, tab: 'asr', speakerFilter: null,
+              searchActive: false, lastIdx: 0, lastSeq: 20, streamOn: false,
+              resumeWaitId: null });
+    const continueBefore = APP.streamCount();
+    await document.querySelector('#continueBtn').onclick();
+    const continueSubmit = {
+      status: APP.peek().data.video.status,
+      stage: APP.peek().data.video.stage,
+      lastIdx: APP.peek().lastIdx,
+      streams: APP.streamCount() - continueBefore
+    };
+    APP.emitStream({ type: 'snapshot', id: 'v1', stream_id: 'boot-a', seq: 21,
+                     status: 'processing', stage: '重试中', progress: 5, error: '' });
+    await flush();
+    const continueSnapshot = {
+      status: APP.peek().data.video.status,
+      stage: APP.peek().data.video.stage,
+      segments: (APP.peek().data.segments || []).length,
+      lastIdx: APP.peek().lastIdx,
+      streams: APP.streamCount() - continueBefore
+    };
+    return { reprocessSubmit, reprocessSnapshot, continueSubmit, continueSnapshot };
+  },
+
+  async terminal_tab_idle_poll_detects_remote_round() {
+    const idleStatus = config.idleStatus || 'done';
+    const idleStage = idleStatus === 'failed' ? '失败'
+      : idleStatus === 'interrupted' ? '已中断' : '已完成';
+    const terminalItem = { id: 'v1', title: '已完成任务', platform: 'local', status: idleStatus,
+                       stage: idleStage, progress: idleStatus === 'done' ? 100 : 40,
+                       cover_path: '', duration: 60, source: 'D:\\videos\\v1.mp4' };
+    APP.setListItems([terminalItem]);
+    APP.setTimeline({ video: { id: 'v1', status: 'processing', stage: '继续处理',
+                               tags: [], ocr_status: 'ok', ocr_error: '',
+                               vision_status: 'skipped', vision_error: '' },
+                      segments: [{ idx: 0, start: 0, end: 1, text: '新轮段', speaker: null }] });
+    const old = baseData({
+      segments: [{ idx: 0, start: 0, end: 1, text: '旧轮段', speaker: null }]
+    });
+    old.video.status = idleStatus;
+    old.video.stage = idleStage;
+    APP.set({ current: 'v1', data: old, tab: 'asr', speakerFilter: null,
+              searchActive: false, lastIdx: 0, lastSeq: 9, streamOn: false });
+    await APP.fns.loadList();
+    const idleMs = APP.intervalSpecs().filter(ms => ms >= 5000);
+    APP.setListItems([Object.assign({}, terminalItem, {
+      status: 'processing', stage: '继续处理', progress: 5 })]);
+    const streamsBefore = APP.streamCount();
+    APP.tickIntervals();
+    await flush(8);
+    const s = APP.peek();
+    const urls = APP.streamUrls();
+    return {
+      idleMs,
+      status: s.data.video.status,
+      stage: s.data.video.stage,
+      segments: (s.data.segments || []).map(seg => seg.text),
+      lastIdx: s.lastIdx,
+      streams: APP.streamCount() - streamsBefore,
+      url: urls[urls.length - 1] || '',
+      idleAfter: APP.intervalSpecs().filter(ms => ms >= 5000)
+    };
+  },
+
+  async remote_round_restores_full_timeline() {
+    const segments = Array.from({ length: 1500 }, (_, i) =>
+      ({ idx: i, start: i, end: i + 1, text: '新段' + i, speaker: null }));
+    APP.setTimeline({ video: { id: 'v1', status: 'processing', stage: '继续处理',
+                               tags: [], ocr_status: 'ok', ocr_error: '',
+                               vision_status: 'skipped', vision_error: '' },
+                      segments });
+    const old = baseData({
+      segments: [{ idx: 0, start: 0, end: 1, text: '旧段', speaker: null }]
+    });
+    old.video.status = 'done';
+    old.video.stage = '已完成';
+    APP.set({ current: 'v1', data: old, tab: 'asr', speakerFilter: null,
+              searchActive: false, lastIdx: 0, lastSeq: 9, streamOn: true });
+    APP.fns.openStream('v1', 1, 9);
+    const streamsBefore = APP.streamCount();
+    APP.emitStream({ type: 'status', status: 'processing', stage: '继续处理', seq: 10 });
+    await flush(10);
+    const s = APP.peek();
+    const urls = APP.streamUrls();
+    return {
+      size: (s.data.segments || []).length,
+      lastIdx: s.lastIdx,
+      lastSeq: s.lastSeq,
+      streams: APP.streamCount() - streamsBefore,
+      url: urls[urls.length - 1] || '',
+      first: s.data.segments.length ? s.data.segments[0].text : '',
+      last: s.data.segments.length ? s.data.segments[s.data.segments.length - 1].text : '',
+      paneRows: document.querySelectorAll('#pane .row').length
+    };
+  },
+
+  async entity_filter_focus_keeps_scroll() {
+    const entities = Array.from({ length: 40 }, (_, i) =>
+      ({ type: 'tool', name: '工具' + i, t: i, score: 70, context: '工具' }));
+    const data = baseData({ segments: [], llm_entities: entities });
+    APP.set({ current: 'v1', data, tab: 'ent', speakerFilter: null,
+              searchActive: false, lastIdx: -1, streamOn: false });
+    APP.fns.render();
+    const pane = document.querySelector('#pane');
+    const tool = pane.querySelector('[data-ent-filter="tool"]');
+    tool.focus();
+    tool.click();
+    pane.scrollTop = 320;
+    APP.fire(pane, 'scroll', { target: pane });
+    const saved = APP.peek().views.ent.scrollTop;
+    const next = baseData({
+      segments: [],
+      llm_entities: entities.concat([{ type: 'person', name: '新人物', t: 1, score: 60 }])
+    });
+    APP.set({ data: next, summaryPhase: 'done' });
+    APP.fns.renderPane();
+    return {
+      saved,
+      after: pane.scrollTop,
+      focused: document.activeElement ? document.activeElement.getAttribute('data-ent-filter') : null,
+      focusedTag: document.activeElement ? document.activeElement._tag : null
+    };
+  },
+
+  async other_tab_resume_marker() {
+    APP.setTimeline({ video: { id: 'v1', status: 'processing', stage: '继续处理',
+                                tags: [], ocr_status: 'ok', ocr_error: '',
+                                vision_status: 'skipped', vision_error: '' }, segments: [] });
+    const data = baseData({
+      segments: [
+        { idx: 0, start: 0, end: 1, text: '旧段一', speaker: null },
+        { idx: 1, start: 1, end: 2, text: '旧段二', speaker: null }
+      ]
+    });
+    APP.set({ current: 'v1', data, tab: 'asr', speakerFilter: null, searchActive: false,
+              lastIdx: 1, streamOn: true, resumeWaitId: null });
+    APP.fns.openStream('v1', 2, 0);
+    const streamsBefore = APP.streamCount();
+    APP.emitStream({ type: 'status', status: 'processing', stage: '继续处理' });
+    await flush();
+    const cleared = {
+      marker: APP.peek().resumeWaitId,
+      segments: (APP.peek().data.segments || []).map(seg => seg.text),
+      lastIdx: APP.peek().lastIdx,
+      streams: APP.streamCount() - streamsBefore
+    };
+    APP.emitStream({ type: 'segment', idx: 0,
+                     segment: { start: 0, end: 1, text: '从头重跑段', speaker: null } });
+    const afterRestart = {
+      segments: (APP.peek().data.segments || []).map(seg => seg.text),
+      lastIdx: APP.peek().lastIdx
+    };
+    const snapshotData = baseData({
+      segments: [{ idx: 0, start: 0, end: 1, text: '快照旧段', speaker: null }]
+    });
+    APP.set({ current: 'v1', data: snapshotData, lastIdx: 0, streamOn: true, resumeWaitId: null });
+    APP.fns.closeStream();
+    APP.fns.openStream('v1', 1, 0);
+    APP.emitStream({ type: 'snapshot', id: 'v1', seq: 1, status: 'processing',
+                     stage: '继续处理', progress: 5, error: '' });
+    await flush();
+    const snapshotCleared = {
+      marker: APP.peek().resumeWaitId,
+      segments: (APP.peek().data.segments || []).map(seg => seg.text),
+      lastIdx: APP.peek().lastIdx
+    };
+    return { cleared, afterRestart, snapshotCleared };
+  },
+
+  async other_tab_new_round_resets_cursor() {
+    const stage = config.roundStage || '继续处理';
+    const source = config.roundSource || 'status';
+    APP.setTimeline({ video: { id: 'v1', status: 'processing', stage,
+                               tags: [], ocr_status: 'ok', ocr_error: '',
+                               vision_status: 'skipped', vision_error: '' }, segments: [] });
+    const old = baseData({
+      segments: [
+        { idx: 0, start: 0, end: 1, text: '旧轮段一', speaker: null },
+        { idx: 1, start: 1, end: 2, text: '旧轮段二', speaker: null }
+      ],
+      ocr: [{ start: 0, end: 1, text: '旧轮画面字' }],
+      llm_entities: [{ type: 'person', name: '旧轮实体' }]
+    });
+    old.video.status = config.oldStatus || 'done';
+    old.video.stage = config.oldStage || '已完成';
+    const seedSummary = prefix => {
+      APP.set({ summary: { overview: prefix + '总结', model: prefix + '模型' },
+                summaryPhase: 'done', summaryError: prefix + '错误' });
+      document.querySelector('#sumBody').innerHTML = prefix + '总结正文';
+      document.querySelector('#sumModel').textContent = prefix + '模型';
+      document.querySelector('#sumState').textContent = '分段 2 · 实体 1';
+      const elapsed = document.querySelector('#sumElapsed');
+      elapsed.hidden = false;
+      elapsed.textContent = '⏱ 12.3秒';
+      elapsed.dataset.start = '2026-11-29T10:00:00.000Z';
+    };
+    const summaryView = () => ({
+      phase: APP.peek().summaryPhase,
+      error: APP.peek().summaryError,
+      hasSummary: APP.peek().summary,
+      entities: (APP.peek().data.llm_entities || []).length,
+      body: document.querySelector('#sumBody').textContent,
+      model: document.querySelector('#sumModel').textContent,
+      state: document.querySelector('#sumState').textContent,
+      elapsedHidden: document.querySelector('#sumElapsed').hidden,
+      elapsedText: document.querySelector('#sumElapsed').textContent,
+      elapsedStart: document.querySelector('#sumElapsed').dataset.start || ''
+    });
+    APP.set({ current: 'v1', data: old, tab: 'asr', speakerFilter: null,
+              searchActive: false, lastIdx: 1, lastSeq: 9, streamOn: true,
+              resumeWaitId: '旧标记' });
+    seedSummary('旧轮');
+    const sendRoundEvent = async seq => {
+      if (source.startsWith('snapshot')) {
+        APP.emitStream({ type: 'snapshot', id: 'v1', stream_id: 'boot-x', seq,
+                         status: 'processing',
+                         stage: source === 'snapshotNoStage' ? '' : stage,
+                         progress: 5, error: '' });
+      } else {
+        const payload = { type: 'status', status: 'processing', seq };
+        if (source !== 'statusNoStage') payload.stage = stage;
+        APP.emitStream(payload);
+      }
+      await flush();
+    };
+    APP.fns.openStream('v1', 2, 9);
+    const streamsBefore = APP.streamCount();
+    await sendRoundEvent(10);
+    const afterStage = Object.assign(summaryView(), {
+      segments: (APP.peek().data.segments || []).map(seg => seg.text),
+      lastIdx: APP.peek().lastIdx,
+      resumeWaitId: APP.peek().resumeWaitId,
+      lastSeq: APP.peek().lastSeq,
+      reconnected: APP.streamCount() - streamsBefore,
+      pane: document.querySelector('#pane').textContent
+    });
+    // 同一轮次重复回放同一阶段（重连快照/补发）不得再清一次
+    seedSummary('第二轮');
+    const streamsAfterReset = APP.streamCount();
+    await sendRoundEvent(11);
+    const afterDuplicate = Object.assign(summaryView(), {
+      reconnected: APP.streamCount() - streamsAfterReset
+    });
+    APP.emitStream({ type: 'segment', idx: 0,
+                     segment: { start: 0, end: 1, text: '新轮段一', speaker: null },
+                     progress: 41, seq: 12 });
+    APP.emitStream({ type: 'segment', idx: 1,
+                     segment: { start: 1, end: 2, text: '新轮段二', speaker: null },
+                     progress: 42, seq: 13 });
+    const afterSegments = {
+      segments: (APP.peek().data.segments || []).map(seg => seg.text),
+      lastIdx: APP.peek().lastIdx,
+      rows: [...document.querySelectorAll('#pane .row')]
+        .map(row => row.querySelector('.txt').textContent)
+    };
+    return { stage, source, afterStage, afterDuplicate, afterSegments };
+  },
+
+  async sse_processing_transition_keeps_round() {
+    const old = baseData({
+      segments: [{ idx: 0, start: 0, end: 1, text: '本轮已下载段', speaker: null }]
+    });
+    old.video.status = 'downloading';
+    old.video.stage = '下载视频中';
+    APP.set({ current: 'v1', data: old, tab: 'asr', speakerFilter: null,
+              searchActive: false, lastIdx: 0, lastSeq: 9, streamOn: true,
+              resumeWaitId: null,
+              summary: { overview: '本轮总结', model: '本轮模型' },
+              summaryPhase: 'done', summaryError: '本轮提示' });
+    document.querySelector('#sumBody').innerHTML = '本轮总结正文';
+    document.querySelector('#sumModel').textContent = '本轮模型';
+    document.querySelector('#sumState').textContent = '分段 1 · 实体 0';
+    const elapsed = document.querySelector('#sumElapsed');
+    elapsed.hidden = false;
+    elapsed.textContent = '⏱ 8.1秒';
+    elapsed.dataset.start = '2026-11-29T10:00:00.000Z';
+    APP.fns.openStream('v1', 1, 9);
+    const streamsBefore = APP.streamCount();
+    APP.emitStream({ type: 'status', status: 'processing', stage: '字幕转写', seq: 10 });
+    return {
+      segments: (APP.peek().data.segments || []).map(seg => seg.text),
+      lastIdx: APP.peek().lastIdx,
+      lastSeq: APP.peek().lastSeq,
+      reconnected: APP.streamCount() - streamsBefore,
+      summaryPhase: APP.peek().summaryPhase,
+      summaryError: APP.peek().summaryError,
+      hasSummary: APP.peek().summary,
+      sumBody: document.querySelector('#sumBody').textContent,
+      sumModel: document.querySelector('#sumModel').textContent,
+      sumState: document.querySelector('#sumState').textContent,
+      elapsedHidden: document.querySelector('#sumElapsed').hidden,
+      elapsedStart: document.querySelector('#sumElapsed').dataset.start || ''
+    };
+  },
+
+  async sse_stream_id_reset() {
+    const data = baseData();
+    data.video.status = 'processing';
+    APP.set({
+      current: 'v1', data, tab: 'asr', speakerFilter: null,
+      searchActive: false, lastSeq: 0, streamOn: true
+    });
+    APP.fns.openStream('v1', 0, 0);
+    const stage = () => document.querySelector('#stageText').textContent;
+    APP.emitStream({ type: 'snapshot', id: 'v1', stream_id: 'boot-a', seq: 10,
+                     status: 'processing', stage: '旧进程', progress: 10, error: '' });
+    const before = { lastSeq: APP.peek().lastSeq, stage: stage() };
+    APP.emitStream({ type: 'snapshot', id: 'v1', stream_id: 'boot-b', seq: 2,
+                     status: 'processing', stage: '新进程', progress: 1, error: '' });
+    const reset = { lastSeq: APP.peek().lastSeq, stage: stage() };
+    APP.emitStream({ type: 'stage', stage: '重启后阶段', seq: 3 });
+    const afterEvent = { lastSeq: APP.peek().lastSeq, stage: stage() };
+    APP.emitStream({ type: 'snapshot', id: 'v1', stream_id: 'boot-b', seq: 5,
+                     status: 'processing', stage: '同进程', progress: 2, error: '' });
+    const sameStream = { lastSeq: APP.peek().lastSeq, stage: stage() };
+    return { before, reset, afterEvent, sameStream };
+  },
+
+  async sse_reconnect_after_cursor_ahead() {
+    const data = baseData();
+    data.video.status = 'processing';
+    APP.set({
+      current: 'v1', data, tab: 'asr', speakerFilter: null,
+      searchActive: false, lastSeq: 0, streamOn: true
+    });
+    APP.fns.openStream('v1', 0, 0);
+    // 旧连接已推进到 seq=50；服务重启或缓存清理后本进程 current_seq 更低。
+    APP.emitStream({ type: 'snapshot', id: 'v1', stream_id: 'boot-a', seq: 50,
+                     status: 'processing', stage: '字幕转写', progress: 40, error: '' });
+    const beforeReconnect = APP.peek().lastSeq;
+    // 客户端按本地游标重连；新服务端把 after>current_seq 视为不可信并从 0 补发。
+    APP.fns.openStream('v1', 0, 50);
+    const reconnectUrl = APP.streamUrls()[APP.streamUrls().length - 1];
+    APP.emitStream({ type: 'snapshot', id: 'v1', stream_id: 'boot-a', seq: 2,
+                     status: 'processing', stage: '字幕转写', progress: 40, error: '' });
+    const afterSnapshot = APP.peek().lastSeq;
+    // 补发中排在快照之后、但序号仍小于旧游标的状态事件不能被吞掉。
+    APP.emitStream({ type: 'status', status: 'paused', stage: '已暂停', seq: 3 });
+    const afterReplay = {
+      lastSeq: APP.peek().lastSeq,
+      status: APP.peek().data.video.status,
+      stageText: document.querySelector('#stageText').textContent
+    };
+    return { beforeReconnect, reconnectUrl, afterSnapshot, afterReplay };
+  },
+
+  async entity_aria_escaping() {
+    const entities = [
+      { type: 'tool', name: 'Tom & Jerry <Live>', t: 5, score: 88, context: 'A&B' }
+    ];
+    const data = baseData({ segments: [], llm_entities: entities });
+    APP.set({ current: 'v1', data, tab: 'asr', speakerFilter: null, searchActive: false });
+    APP.fns.render();
+    const pane = document.querySelector('#pane');
+    APP.fns.switchTab(document.querySelector('.tab[data-tab="ent"]'));
+    const chip = pane.querySelector('.ent-chip');
+    const link = chip.querySelector('.ent-link');
+    const search = chip.querySelector('.ent-search');
+    const play = chip.querySelector('.ent-play');
+    const icon = (el) => el.querySelector('.ent-ico');
+    const use = (el) => {
+      const svg = icon(el);
+      const node = svg ? svg.querySelector('use') : null;
+      return node ? node.getAttribute('href') : null;
+    };
+    return {
+      linkAria: link.getAttribute('aria-label'),
+      searchAria: search.getAttribute('aria-label'),
+      playAria: play.getAttribute('aria-label'),
+      linkTag: link._tag,
+      searchTag: search._tag,
+      playTag: play._tag,
+      linkIconTag: icon(link) ? icon(link)._tag : null,
+      linkIconHref: use(link),
+      searchIconTag: icon(search) ? icon(search)._tag : null,
+      searchIconHref: use(search),
+      playIconTag: icon(play) ? icon(play)._tag : null,
+      playIconHref: use(play)
+    };
   },
 
   async theme_state() {
@@ -2713,13 +3328,26 @@ class FrontendBehaviorTest(unittest.TestCase):
         self.assertEqual(r["timelineRequests"], ["GET /api/videos/aaaa11112222/timeline"])
         self.assertEqual(r["stageText"], "已完成")
 
-    def test_deep_link_unknown_task_warns_without_selecting(self):
-        r = self.run_scenario("deep_link_missing",
-                              {"search": "?vid=ffffffffffff", "items": LIST_ITEMS})
-        self.assertIsNone(r["current"], "不存在的深链 id 不应选中任务")
+    def test_deep_link_opens_task_outside_latest_list(self):
+        r = self.run_scenario("deep_link_selects",
+                              {"search": "?vid=eeee55556666", "items": LIST_ITEMS})
+        self.assertEqual(r["current"], "eeee55556666",
+                         "合法深链不应因任务不在最新列表里而被丢弃")
+        self.assertEqual(r["dataVideoId"], "eeee55556666", "深链未加载目标任务时间线")
+        self.assertEqual(r["timelineRequests"],
+                         ["GET /api/videos/eeee55556666/timeline"])
+        self.assertEqual(r["activeIds"], [], "未出现在当前列表的深链任务没有可高亮的行")
+
+    def test_deep_link_missing_task_is_judged_by_timeline_404(self):
+        r = self.run_scenario("deep_link_missing", {
+            "search": "?vid=ffffffffffff", "items": LIST_ITEMS,
+            "missingTimeline": ["ffffffffffff"]})
+        self.assertEqual(r["timelineRequests"],
+                         ["GET /api/videos/ffffffffffff/timeline"],
+                         "深链应直接以时间线请求判定任务是否存在")
+        self.assertIn("未找到", r["toast"], "时间线 404 时应提示任务缺失")
+        self.assertIsNone(r["current"], "404 后不应保留幽灵选中任务")
         self.assertTrue(r["dataNull"])
-        self.assertEqual(r["timelineRequests"], [], "不存在的深链 id 不应请求时间线")
-        self.assertIn("未找到", r["toast"], "深链目标缺失时应提示")
 
     def test_deep_link_rejects_invalid_id(self):
         r = self.run_scenario("deep_link_invalid",
@@ -2727,6 +3355,26 @@ class FrontendBehaviorTest(unittest.TestCase):
         self.assertIsNone(r["current"], "非法深链 id 不应选中任务")
         self.assertEqual(r["timelineRequests"], [], "非法深链 id 不应拼进 API 路径")
         self.assertFalse(r["toastEl"], "非法深链 id 不应提示成任务缺失")
+
+    def test_deep_link_timeline_404_clears_active_and_aria_current_in_both_race_orders(self):
+        items = LIST_ITEMS + [{
+            "id": "ffffffffffff", "title": "列表里仍有、服务端已删", "platform": "local",
+            "status": "done", "progress": 100, "cover_path": "", "ocr_enabled": 1,
+            "duration": 0, "source": "D:\\videos\\gone.mp4"}]
+        r = self.run_scenario("deep_link_missing_race", {
+            "search": "?vid=ffffffffffff", "items": items,
+            "missingTimeline": ["ffffffffffff"]})
+        for key, label in (("afterLateTimeline404", "列表先渲染、timeline 404 后到"),
+                           ("afterLateListRepaint", "timeline 404 先到、列表后重绘")):
+            state = r[key]
+            self.assertEqual(state["active"], [],
+                             "%s：残留了 .active 选中行" % label)
+            self.assertEqual(state["current"], [],
+                             "%s：残留了 aria-current=true" % label)
+            self.assertIsNone(state["selectedId"], "%s：仍保留幽灵 current" % label)
+            self.assertTrue(state["dataNull"], "%s：仍保留幽灵任务数据" % label)
+            self.assertIn("未找到", state["toast"], "%s：缺少任务缺失提示" % label)
+            self.assertIn("未选择", state["stageText"], "%s：未回到未选择状态" % label)
 
     def test_subtitle_follow_centers_long_first_and_last_rows_in_real_viewport(self):
         r = self.run_scenario("transcript_geometry")
@@ -2890,6 +3538,290 @@ class FrontendBehaviorTest(unittest.TestCase):
         self.assertEqual(r["sumGameHref"], "https://example.com/game",
                          "右侧总结面板与实体视图共用同一套类型与链接渲染")
         self.assertIn("ent-game", r["sumGameClass"])
+
+    def test_entity_action_aria_labels_are_escaped_once_and_icons_stay_svg(self):
+        r = self.run_scenario("entity_aria_escaping")
+        base = "工具 Tom &amp; Jerry &lt;Live&gt;"
+        self.assertEqual(r["linkAria"], base + "，未找到官网，搜索（新标签页）",
+                         "链接动作 aria-label 必须单次转义")
+        self.assertEqual(r["searchAria"], base + "，搜索（新标签页）",
+                         "搜索动作 aria-label 被重复转义")
+        self.assertEqual(r["playAria"], base + "，播放 00:05",
+                         "播放动作 aria-label 被重复转义")
+        for key in ("linkAria", "searchAria", "playAria"):
+            self.assertNotIn("&amp;amp;", r[key], "%s 出现双重转义" % key)
+        for prefix, href in (("link", "#i-external"), ("search", "#i-search"),
+                             ("play", "#i-seek")):
+            self.assertEqual(r[prefix + "IconTag"], "svg",
+                             "%s 动作的图标必须是矢量 SVG" % prefix)
+            self.assertEqual(r[prefix + "IconHref"], href)
+        self.assertEqual(r["linkTag"], "a")
+        self.assertEqual(r["searchTag"], "a")
+        self.assertEqual(r["playTag"], "button", "播放动作必须是原生 button")
+
+    def test_speaker_tabs_restore_focus_to_selected_tab_after_redraw(self):
+        r = self.run_scenario("speaker_tab_focus_restore")
+        clicked = r["clicked"]
+        self.assertEqual(clicked["speakerFilter"], "1")
+        self.assertTrue(clicked["activeIsSelected"],
+                        "说话人 tab 重绘后焦点落回未重建的旧节点或 body")
+        self.assertEqual(clicked["activeSpeaker"], "1")
+        self.assertEqual(clicked["activeTabIndex"], "0", "选中 tab 应保持 roving tabindex 0")
+        self.assertEqual(clicked["activeTag"], "button", "说话人 tab 必须是原生 button")
+        self.assertEqual(clicked["tabIndexes"].count("0"), 1,
+                         "说话人 tab 只允许一个 tabindex=0")
+        self.assertTrue(all(tag == "button" for tag in clicked["tabTags"]))
+        self.assertEqual(r["arrow"]["activeSpeaker"], "0",
+                         "左右方向键应移动焦点到下一个说话人 tab")
+        self.assertEqual(r["arrow"]["activeTag"], "button")
+        self.assertTrue(r["unfocusedClick"]["activeIsSelected"],
+                        "点击未预先聚焦的说话人 tab 时，焦点仍应落到新选中项")
+        self.assertEqual(r["unfocusedClick"]["selectedText"], "完整字幕")
+
+    def test_entity_filter_restores_focus_to_pressed_button_after_redraw(self):
+        r = self.run_scenario("entity_filter_focus_restore")
+        self.assertTrue(r["activeIsSelected"],
+                        "实体筛选重绘后焦点落回未重建的旧节点或 body")
+        self.assertEqual(r["activePressed"], "true")
+        self.assertEqual(r["activeText"], "工具 1")
+        self.assertEqual(r["selectedPressed"], "true")
+        self.assertEqual(len(r["chipText"]), 1, "工具筛选应只保留工具实体")
+        self.assertTrue(r["allActiveIsSelected"],
+                        "点击未预先聚焦的筛选按钮时，焦点仍应落到新选中项")
+        self.assertEqual(r["allPressed"], "true")
+        self.assertEqual(r["allChipCount"], 2)
+
+    def test_summary_test_connection_sends_typed_key_and_backend_handles_blank_or_mask(self):
+        r = self.run_scenario("summary_draft_key", {"models": MODEL_FIXTURE})
+        typed = r["typedTest"]["values"]
+        self.assertEqual(typed["api_key"], "sk-typed-draft",
+                         "测试连接必须提交当前输入框中的密钥草稿")
+        self.assertEqual(typed["provider"], "deepseek")
+        self.assertEqual(set(typed), {"provider", "model", "api_base", "api_key"})
+        self.assertNotIn("api_key", r["blankTest"]["values"],
+                         "空白密钥不应发给后端覆盖已保存密钥")
+        self.assertEqual(r["maskedTest"]["values"]["api_key"], "sk-***masked",
+                         "掩码应由后端识别并回退到已保存密钥")
+        self.assertEqual(r["models"]["values"]["api_key"], "sk-models-draft",
+                         "获取模型列表同样必须提交密钥草稿")
+
+    def test_other_tab_resume_stage_immediately_discards_old_round(self):
+        r = self.run_scenario("other_tab_resume_marker")
+        self.assertIsNone(r["cleared"]["marker"],
+                          "新轮次开始时必须清掉上一轮的 resumeWaitId")
+        self.assertEqual(r["cleared"]["segments"], [],
+                         "stage=继续处理 到达时应立即作废旧段，不能等首个新段才清")
+        self.assertEqual(r["cleared"]["lastIdx"], -1, "新轮次未重置 lastIdx")
+        self.assertEqual(r["cleared"]["streams"], 1,
+                         "新轮次未从 0 重连补发，旧快照可能与新段混合")
+        self.assertEqual(r["afterRestart"]["segments"], ["从头重跑段"],
+                         "resume 后首个 idx=0 新段未触发从头重跑")
+        self.assertEqual(r["afterRestart"]["lastIdx"], 0)
+        self.assertIsNone(r["snapshotCleared"]["marker"],
+                          "重连快照的 stage=继续处理 也必须立即开新轮次")
+        self.assertEqual(r["snapshotCleared"]["segments"], [], "快照旧段未被作废")
+        self.assertEqual(r["snapshotCleared"]["lastIdx"], -1)
+
+    def test_other_tab_retry_and_reprocess_stages_also_start_a_new_round(self):
+        for source in ("status", "snapshot"):
+            for stage in ("继续处理", "重试中", "重新处理中", "重新处理中 · doubao"):
+                with self.subTest(source=source, stage=stage):
+                    r = self.run_scenario("other_tab_new_round_resets_cursor", {
+                        "roundStage": stage, "roundSource": source})
+                    after_stage = r["afterStage"]
+                    self.assertEqual(after_stage["segments"], [],
+                                     "%s/%s：旧段没有立即作废" % (source, stage))
+                    self.assertEqual(after_stage["lastIdx"], -1,
+                                     "%s/%s：lastIdx 未重置" % (source, stage))
+                    self.assertIsNone(after_stage["resumeWaitId"],
+                                      "%s/%s：resumeWaitId 未重置" % (source, stage))
+                    self.assertEqual(after_stage["lastSeq"], 10,
+                                     "%s/%s：新轮次应保留服务端 seq 游标并等重放" % (source, stage))
+                    self.assertEqual(after_stage["reconnected"], 1,
+                                     "%s/%s：没有从 0 重连补发" % (source, stage))
+                    self.assertNotIn("旧轮段", after_stage["pane"],
+                                     "%s/%s：旧段仍留在 pane" % (source, stage))
+                    self.assertEqual(after_stage["hasSummary"], 0,
+                                     "%s/%s：新轮次仍保留旧 summary 对象" % (source, stage))
+                    self.assertEqual(after_stage["phase"], "none",
+                                     "%s/%s：新轮次未重置 summaryPhase" % (source, stage))
+                    self.assertEqual(after_stage["error"], "",
+                                     "%s/%s：新轮次未清空 summaryError" % (source, stage))
+                    self.assertEqual(after_stage["entities"], 0,
+                                     "%s/%s：新轮次仍保留旧实体" % (source, stage))
+                    self.assertNotIn("旧轮总结", after_stage["body"],
+                                     "%s/%s：旧总结正文残留在总结面板" % (source, stage))
+                    self.assertEqual(after_stage["model"], "",
+                                     "%s/%s：旧总结模型残留" % (source, stage))
+                    self.assertNotIn("实体 1", after_stage["state"],
+                                     "%s/%s：旧实体计数残留在 sumState" % (source, stage))
+                    self.assertTrue(after_stage["elapsedHidden"],
+                                    "%s/%s：旧总结计时残留在新轮次" % (source, stage))
+                    self.assertEqual(after_stage["elapsedText"], "")
+                    self.assertEqual(after_stage["elapsedStart"], "")
+                    duplicate = r["afterDuplicate"]
+                    self.assertEqual(duplicate["reconnected"], 0,
+                                     "%s/%s：重复快照/补发又误开了新轮次" % (source, stage))
+                    self.assertEqual(duplicate["phase"], "done",
+                                     "%s/%s：同一轮次重复回放误清了总结阶段" % (source, stage))
+                    self.assertEqual(duplicate["hasSummary"], 1,
+                                     "%s/%s：同一轮次重复回放误清了 summary" % (source, stage))
+                    self.assertEqual(duplicate["body"], "第二轮总结正文",
+                                     "%s/%s：同一轮次重复回放误清了总结正文" % (source, stage))
+                    self.assertEqual(duplicate["model"], "第二轮模型")
+                    self.assertEqual(duplicate["state"], "分段 2 · 实体 1")
+                    self.assertFalse(duplicate["elapsedHidden"],
+                                     "%s/%s：同一轮次重复回放误清了总结计时" % (source, stage))
+                    after_segments = r["afterSegments"]
+                    self.assertEqual(after_segments["segments"], ["新轮段一", "新轮段二"],
+                                     "%s/%s：新段与旧段混合或新段被游标吞掉" % (source, stage))
+                    self.assertEqual(after_segments["lastIdx"], 1)
+                    self.assertEqual(after_segments["rows"], ["新轮段一", "新轮段二"],
+                                     "%s/%s：pane 仍残留旧行" % (source, stage))
+
+    def test_local_reprocess_and_continue_preset_processing_without_second_stream(self):
+        r = self.run_scenario("local_round_preset_no_second_reset")
+        submit = r["reprocessSubmit"]
+        self.assertEqual(submit["status"], "processing",
+                         "本机重新处理成功后应立即把本地状态预置为 processing")
+        self.assertEqual(submit["stage"], "重新处理中")
+        self.assertEqual(submit["lastIdx"], -1)
+        self.assertEqual(submit["streams"], 1, "本机重新处理应只建立一条新流")
+        snapshot = r["reprocessSnapshot"]
+        self.assertEqual(snapshot["streams"], 1,
+                         "首个 snapshot 不得把刚预置的 processing 再次当成跨标签页新轮次重连")
+        self.assertEqual(snapshot["status"], "processing")
+        self.assertIn("重新处理中", snapshot["stage"])
+        self.assertEqual(snapshot["segments"], 0)
+        self.assertEqual(snapshot["lastIdx"], -1)
+
+        resumed = r["continueSubmit"]
+        self.assertEqual(resumed["status"], "processing",
+                         "本机继续处理成功后应立即把本地状态预置为 processing")
+        self.assertEqual(resumed["stage"], "重试中")
+        self.assertEqual(resumed["streams"], 1)
+        snapshot = r["continueSnapshot"]
+        self.assertEqual(snapshot["streams"], 1,
+                         "继续处理后的首个 snapshot 不得再次清空重连")
+        self.assertEqual(snapshot["status"], "processing")
+        self.assertEqual(snapshot["segments"], 0)
+        self.assertEqual(snapshot["lastIdx"], -1)
+
+    def test_terminal_tab_keeps_low_frequency_poll_for_remote_new_round(self):
+        for status in ("done", "failed", "interrupted"):
+            with self.subTest(status=status):
+                r = self.run_scenario("terminal_tab_idle_poll_detects_remote_round",
+                                      {"idleStatus": status})
+                self.assertTrue(r["idleMs"],
+                                "%s 终态任务标签页没有任何轮询，跨标签页新轮次永远不可见" % status)
+                self.assertTrue(all(ms >= 5000 for ms in r["idleMs"]),
+                                "%s 终态标签页不应继续 2 秒高频轮询，应使用低频探活" % status)
+                self.assertEqual(r["status"], "processing",
+                                 "%s 终态未感知到其他标签页开启的新轮次" % status)
+                self.assertIn("继续处理", r["stage"])
+                self.assertEqual(r["segments"], ["新轮段"], "新轮次恢复的时间线未替换旧结果")
+                self.assertEqual(r["lastIdx"], 0)
+                self.assertEqual(r["streams"], 1, "感知新轮次后应恢复且只恢复一条实时流")
+                self.assertIn("since=1", r["url"],
+                              "恢复实时流应从事务时间线末尾继续，不能再次从 0 依赖 1000 段补发上限")
+                self.assertNotIn("since=0", r["url"])
+                self.assertFalse(r["idleAfter"], "已开始实时流后低频探活应停止，避免重复请求")
+
+    def test_remote_new_round_restores_full_timeline_without_second_reconnect(self):
+        r = self.run_scenario("remote_round_restores_full_timeline")
+        self.assertEqual(r["size"], 1500,
+                         "跨标签页新轮次只依赖 segments_since(0) 的 1000 条上限，丢失了后续段")
+        self.assertEqual(r["first"], "新段0")
+        self.assertEqual(r["last"], "新段1499")
+        self.assertEqual(r["lastIdx"], 1499)
+        self.assertEqual(r["streams"], 1, "时间线恢复后应只重连一次实时流")
+        self.assertIn("since=1500", r["url"],
+                      "恢复后的实时流应从事务时间线末尾继续，不能从 0 重放")
+        self.assertEqual(r["paneRows"], 1500, "恢复的完整时间线没有落到字幕窗格")
+
+    def test_entity_filter_focus_keeps_restored_scroll_position(self):
+        r = self.run_scenario("entity_filter_focus_keeps_scroll")
+        self.assertEqual(r["saved"], 320)
+        self.assertEqual(r["after"], 320,
+                         "实体筛选重建后恢复焦点把字幕窗格滚回了顶部")
+        self.assertEqual(r["focused"], "tool", "筛选重建后焦点未落回同值按钮")
+        self.assertEqual(r["focusedTag"], "button")
+
+    def test_interrupted_retry_without_stage_notice_still_starts_new_round(self):
+        # 中断重试的 /continue 接口只改库里的 stage=重试中，跨标签页可能收不到
+        # 阶段事件；旧状态（interrupted）重新回到 processing 本身就是新轮次信号。
+        for source in ("statusNoStage", "snapshotNoStage"):
+            with self.subTest(source=source):
+                r = self.run_scenario("other_tab_new_round_resets_cursor", {
+                    "roundStage": "重试中", "roundSource": source,
+                    "oldStatus": "interrupted", "oldStage": "已中断"})
+                self.assertEqual(r["afterStage"]["segments"], [],
+                                 "%s：没有阶段事件时旧段未作废" % source)
+                self.assertEqual(r["afterStage"]["lastIdx"], -1)
+                self.assertIsNone(r["afterStage"]["resumeWaitId"])
+                self.assertEqual(r["afterStage"]["reconnected"], 1)
+                self.assertEqual(r["afterSegments"]["segments"],
+                                 ["新轮段一", "新轮段二"],
+                                 "%s：重试新段与旧段混合" % source)
+
+    def test_normal_downloading_to_processing_transition_keeps_current_round(self):
+        r = self.run_scenario("sse_processing_transition_keeps_round")
+        self.assertEqual(r["segments"], ["本轮已下载段"],
+                         "同一轮内 downloading→processing 被误判成新轮次并清空")
+        self.assertEqual(r["lastIdx"], 0)
+        self.assertEqual(r["lastSeq"], 10)
+        self.assertEqual(r["reconnected"], 0, "正常阶段推进不应重连重放")
+        self.assertEqual(r["hasSummary"], 1, "正常阶段推进误清了本轮 summary")
+        self.assertEqual(r["summaryPhase"], "done", "正常阶段推进误重置了总结阶段")
+        self.assertEqual(r["summaryError"], "本轮提示")
+        self.assertEqual(r["sumBody"], "本轮总结正文", "正常阶段推进误清了总结正文")
+        self.assertEqual(r["sumModel"], "本轮模型")
+        self.assertEqual(r["sumState"], "分段 1 · 实体 0")
+        self.assertFalse(r["elapsedHidden"], "正常阶段推进误清了总结计时")
+        self.assertEqual(r["elapsedStart"], "2026-11-29T10:00:00.000Z")
+
+    def test_reconnect_cursor_ahead_is_rewound_to_snapshot_and_replay_applies(self):
+        r = self.run_scenario("sse_reconnect_after_cursor_ahead")
+        self.assertEqual(r["beforeReconnect"], 50)
+        self.assertIn("after=50", r["reconnectUrl"],
+                      "重连没有带上本地事件游标")
+        self.assertIn("stream_id=boot-a", r["reconnectUrl"],
+                      "重连没有带上上次的 stream_id，服务端无法识别旧进程游标")
+        self.assertEqual(r["afterSnapshot"], 2,
+                         "after>current_seq 的快照未把游标回退到新进程序号，补发事件会被吞")
+        self.assertEqual(r["afterReplay"]["lastSeq"], 3)
+        self.assertEqual(r["afterReplay"]["status"], "paused",
+                         "补发中序号低于旧游标的状态事件未生效")
+        self.assertIn("已暂停", r["afterReplay"]["stageText"])
+
+    def test_sse_stream_id_change_resets_seq_cursor_after_restart(self):
+        r = self.run_scenario("sse_stream_id_reset")
+        self.assertEqual(r["before"]["lastSeq"], 10)
+        self.assertEqual(r["reset"]["lastSeq"], 2,
+                         "服务重启换 stream_id 后必须重置 lastSeq，否则新事件被吞")
+        self.assertIn("新进程", r["reset"]["stage"])
+        self.assertEqual(r["afterEvent"]["lastSeq"], 3)
+        self.assertEqual(r["afterEvent"]["stage"], "重启后阶段",
+                         "新 stream 的低序号事件仍被旧游标丢弃")
+        self.assertEqual(r["sameStream"]["lastSeq"], 5,
+                         "同一 stream_id 内的快照不得重置游标")
+
+    def test_escape_dismisses_only_expanded_hint_and_keeps_focus(self):
+        r = self.run_scenario("hint_escape_focus")
+        self.assertTrue(r["opened"])
+        self.assertTrue(r["focusedOnOpen"])
+        plain = r["plainEscape"]
+        self.assertFalse(plain["open"], "没有展开提示时 Esc 应直接关闭设置")
+        self.assertTrue(plain["activeIsTrigger"], "关闭设置后焦点应回到入口按钮")
+        self.assertEqual(plain["dismissedCount"], 0, "未展开的提示不应被误 dismiss")
+        self.assertTrue(r["reopened"])
+        tip = r["tipEscape"]
+        self.assertTrue(tip["open"], "收起提示时不应同时关闭设置")
+        self.assertTrue(tip["activeIsHint"], "收起提示不得把焦点丢到 body")
+        self.assertTrue(tip["dismissed"])
+        self.assertFalse(tip["tipOpen"])
+        self.assertFalse(r["afterSecond"]["open"], "提示收起后再次 Esc 才关闭设置")
+        self.assertTrue(r["afterSecond"]["activeIsTrigger"])
 
     def test_summary_running_restores_persisted_start_after_reload(self):
         r = self.run_scenario("summary_running_restores_persisted_start", {

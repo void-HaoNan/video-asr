@@ -222,6 +222,15 @@ class SpeakerTabsContractTest(unittest.TestCase):
         self.assertIn('"ArrowLeft"', JS)
         self.assertIn('"ArrowRight"', JS)
 
+    def test_speaker_tabs_restore_focus_after_redraw(self):
+        start = JS.index("function renderSpeakerTabs(){")
+        block = JS[start:JS.index('$("#speakerTabs").addEventListener', start)]
+        self.assertIn("document.activeElement", block,
+                      "重绘前必须记住当前焦点所在的说话人 tab")
+        self.assertIn("focusedSpeaker", block)
+        self.assertIn(".focus()", block, "重绘后必须把焦点还给新按钮节点")
+        self.assertIn('role="tab"', block, "说话人筛选仍应使用原生 button + tab 角色")
+
 
 class TaskCoverRefreshContractTest(unittest.TestCase):
     def test_cover_and_title_changes_force_row_refresh_and_bust_image_cache(self):
@@ -262,6 +271,28 @@ class InteractionContractTest(unittest.TestCase):
         self.assertIn("tip-dismissed", JS)
         self.assertIn("tip-dismissed", CSS)
         self.assertIn("mouseenter", JS)
+        self.assertIn("mouseleave", JS, "悬停状态需显式跟踪，避免用 :hover 误判展开")
+        start = JS.index("function expandedHintIcon(){")
+        block = JS[start:JS.index("document.querySelectorAll(\".hint-icon\")", start)]
+        self.assertIn("document.activeElement", block,
+                      "Esc 必须先看当前焦点上的提示，而不是任意 hover/focus 选择器")
+        self.assertIn('contains("tip-dismissed")', block,
+                      "已收起的提示不能被下一次 Esc 再次命中")
+        esc_start = JS.index('if(e.key!=="Escape")return;', start)
+        esc = JS[esc_start:JS.index("document.querySelectorAll(\".hint-icon\")", esc_start)]
+        self.assertIn("expandedHintIcon()", esc)
+        self.assertNotIn(".blur()", esc, "收起提示不得把焦点丢到 body")
+        self.assertNotIn('querySelector(".hint-icon.tip-open, .hint-icon:hover',
+                         JS, "不得用 :hover 查询判断提示是否展开")
+
+    def test_entity_filter_restores_focus_after_redraw(self):
+        start = JS.index("function renderEntityView(){")
+        block = JS[start:JS.index("function renderSearchResults", start)]
+        self.assertIn("document.activeElement", block,
+                      "实体筛选重绘前必须记住焦点来源")
+        self.assertIn("focusedFilter", block)
+        self.assertRegex(block, r"\.focus\(\s*\{\s*preventScroll:\s*true\s*\}\s*\)",
+                         "重绘后必须把焦点还给新的筛选按钮，且不得滚动视口")
 
     def test_nested_task_buttons_do_not_trigger_row_keyboard_selection(self):
         self.assertIn("if(e.target!==el)return", JS)

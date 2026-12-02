@@ -1,11 +1,15 @@
 # -*- coding: utf-8 -*-
 """总结链路回归：外部 LLM 全部 mock，不产生网络请求或费用。"""
+import http.server
+import io
 import json
 import os
 import re
 import sys
 import tempfile
+import threading
 import unittest
+import urllib.error
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -14,6 +18,8 @@ for path in (ROOT, os.path.join(ROOT, "app")):
         sys.path.insert(0, path)
 
 import db
+import entity_merge
+import http_redirect
 import llm_summary
 import main
 
@@ -119,6 +125,217 @@ class SummaryTest(unittest.TestCase):
                 request = urlopen.call_args.args[0]
                 payload = json.loads(request.data.decode("utf-8"))
                 self.assertEqual(payload["temperature"], expected)
+
+    @staticmethod
+    def _redirect(url, location, code=302):
+        return urllib.error.HTTPError(
+            url, code, "Found", {"Location": location}, io.BytesIO(b""))
+
+    @staticmethod
+    def _json_response(payload):
+        class _Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self, *args):
+                return json.dumps(payload).encode("utf-8")
+
+        return _Response()
+
+    def test_llm_refuses_cross_host_redirect_without_reusing_key(self):
+        error = self._redirect(
+            "https://api.example.com/v1/chat/completions",
+            "https://evil.example.com/v1/chat/completions")
+        with mock.patch.object(llm_summary, "_resolve_config",
+                               return_value=("https://api.example.com/v1",
+                                             "test-key", "test-model", "openai")), \
+                mock.patch.object(llm_summary.urllib.request, "urlopen",
+                                  side_effect=error) as urlopen:
+            with self.assertRaises(llm_summary.SummarizeError) as caught:
+                llm_summary._call_llm([{"role": "user", "content": "测试"}],
+                                      json_mode=False)
+
+        self.assertIn("重定向", str(caught.exception))
+        self.assertEqual(urlopen.call_count, 1)
+        request = urlopen.call_args.args[0]
+        self.assertEqual(request.get_header("Authorization"), "Bearer test-key")
+        self.assertEqual(request.headers.get("Authorization"), None)
+        self.assertGreaterEqual(len(request.redirect_dict), 10)
+
+    def test_llm_follows_same_origin_redirect_with_key(self):
+        error = self._redirect(
+            "https://api.example.com/v1/chat/completions",
+            "https://api.example.com/v2/chat/completions")
+        response = self._json_response(
+            {"choices": [{"message": {"content": "可用"}}]})
+        with mock.patch.object(llm_summary, "_resolve_config",
+                               return_value=("https://api.example.com/v1",
+                                             "test-key", "test-model", "openai")), \
+                mock.patch.object(llm_summary.urllib.request, "urlopen",
+                                  side_effect=[error, response]) as urlopen:
+            content, _, _ = llm_summary._call_llm(
+                [{"role": "user", "content": "测试"}], json_mode=False)
+
+        self.assertEqual(content, "可用")
+        self.assertEqual(urlopen.call_count, 2)
+        followed = urlopen.call_args_list[1].args[0]
+        self.assertEqual(followed.full_url,
+                         "https://api.example.com/v2/chat/completions")
+        self.assertEqual(followed.get_header("Authorization"), "Bearer test-key")
+
+    def test_llm_checks_every_redirect_hop(self):
+        first = self._redirect(
+            "https://api.example.com/v1/chat/completions",
+            "https://api.example.com/v2/chat/completions", 307)
+        second = self._redirect(
+            "https://api.example.com/v2/chat/completions",
+            "https://evil.example.com/v2/chat/completions", 307)
+        with mock.patch.object(llm_summary, "_resolve_config",
+                               return_value=("https://api.example.com/v1",
+                                             "test-key", "test-model", "openai")), \
+                mock.patch.object(llm_summary.urllib.request, "urlopen",
+                                  side_effect=[first, second]) as urlopen:
+            with self.assertRaises(llm_summary.SummarizeError) as caught:
+                llm_summary._call_llm([{"role": "user", "content": "测试"}],
+                                      json_mode=False)
+
+        self.assertIn("重定向", str(caught.exception))
+        self.assertEqual(urlopen.call_count, 2)
+
+    def test_llm_redirect_to_get_drops_stale_body_headers_and_host(self):
+        request = llm_summary.urllib.request.Request(
+            "http://127.0.0.1:9/v1/chat/completions",
+            data=b'{"model":"m"}',
+            headers={"Content-Type": "application/json",
+                     "Content-Length": "13",
+                     "Accept": "application/json"},
+            method="POST",
+        )
+        # urlopen 发送前会把这两个头塞进 unredirected_hdrs，重定向重建时必须过滤；
+        # 普通 headers 里的同名字段同样要按新 body 清掉。
+        request.add_unredirected_header("Content-Type", "application/json")
+        request.add_unredirected_header("Content-Length", "13")
+        request.add_unredirected_header("Host", "127.0.0.1:9")
+        request.add_unredirected_header("Authorization", "Bearer test-key")
+
+        follow = llm_summary._llm_next_request(
+            request, "http://127.0.0.1:9/v2/chat/completions", 302)
+
+        self.assertEqual(follow.get_method(), "GET")
+        self.assertIsNone(follow.data)
+        merged = {key.lower(): value for key, value in
+                  {**follow.headers, **follow.unredirected_hdrs}.items()}
+        self.assertNotIn("content-length", merged)
+        self.assertNotIn("content-type", merged)
+        self.assertNotIn("host", merged)
+        self.assertEqual(merged.get("accept"), "application/json")
+        self.assertEqual(merged.get("authorization"), "Bearer test-key")
+
+    def test_llm_post_redirect_get_over_loopback_has_no_content_length(self):
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    self.rfile.read(length)
+                self.send_response(302)
+                self.send_header("Location", "/moved")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_GET(self):
+                seen.append({key.lower(): value for key, value in self.headers.items()})
+                if "content-length" in seen[-1]:
+                    body = b'{"error":"GET must not carry Content-Length"}'
+                    self.send_response(400)
+                else:
+                    body = json.dumps({
+                        "choices": [{"message": {"content": "loopback-ok"}}]
+                    }).encode("utf-8")
+                    self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        port = server.server_address[1]
+
+        with mock.patch.object(
+                llm_summary, "_resolve_config",
+                return_value=(f"http://127.0.0.1:{port}/v1", "test-key",
+                              "test-model", "openai")):
+            content, _, _ = llm_summary._call_llm(
+                [{"role": "user", "content": "测试"}], json_mode=False)
+
+        self.assertEqual(content, "loopback-ok")
+        self.assertEqual(len(seen), 1)
+        self.assertNotIn("content-length", seen[0])
+        self.assertEqual(seen[0].get("authorization"), "Bearer test-key")
+
+    def test_llm_cross_port_redirect_never_reaches_second_server(self):
+        hits = []
+
+        class SecondHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                hits.append(self.path)
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        second = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SecondHandler)
+        second_thread = threading.Thread(target=second.serve_forever, daemon=True)
+        second_thread.start()
+        self.addCleanup(second.server_close)
+        self.addCleanup(second.shutdown)
+        second_port = second.server_address[1]
+
+        class FirstHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    self.rfile.read(length)
+                self.send_response(302)
+                self.send_header(
+                    "Location",
+                    f"http://127.0.0.1:{second_port}/moved")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        first = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FirstHandler)
+        first_thread = threading.Thread(target=first.serve_forever, daemon=True)
+        first_thread.start()
+        self.addCleanup(first.server_close)
+        self.addCleanup(first.shutdown)
+        first_port = first.server_address[1]
+
+        with mock.patch.object(
+                llm_summary, "_resolve_config",
+                return_value=(f"http://127.0.0.1:{first_port}/v1", "test-key",
+                              "test-model", "openai")):
+            with self.assertRaises(llm_summary.SummarizeError) as caught:
+                llm_summary._call_llm(
+                    [{"role": "user", "content": "测试"}], json_mode=False)
+
+        self.assertIn("重定向", str(caught.exception))
+        self.assertEqual(hits, [])
 
     def test_valid_cache_avoids_llm_call(self):
         self._segments(2)
@@ -375,28 +592,32 @@ class SummaryTest(unittest.TestCase):
                                return_value=(payload, "mock", "test")):
             result = llm_summary.summarize(self.vid)
 
-        by_name = {e["name"]: e for e in result["entities"]}
-        self.assertEqual(sorted(by_name), ["FunASR", "Python", "Whisper"])
-        self.assertEqual(by_name["Whisper"]["type"], "tool",
-                         "被 tools 命中的旧分类应归为工具，而不是 AI")
-        self.assertEqual(by_name["FunASR"]["type"], "tool")
-        self.assertEqual(by_name["Whisper"]["url"], "https://github.com/openai/whisper")
+        by_role = {(e["type"], e["name"]): e for e in result["entities"]}
+        self.assertEqual(set(by_role), {("ai", "Whisper"), ("tool", "Whisper"),
+                                        ("tool", "Python"), ("tool", "FunASR")},
+                         "旧 tools 应补充 tool 角色，不得把 ai 角色改写丢失")
+        self.assertEqual(by_role[("ai", "Whisper")]["url"],
+                         "https://github.com/openai/whisper")
+        self.assertEqual(by_role[("tool", "Whisper")]["url"],
+                         "https://github.com/openai/whisper",
+                         "补充的 tool 角色应继承同名实体的证据/时间/链接")
+        self.assertEqual(by_role[("tool", "Whisper")]["score"], 80)
         # tools 只是 type=tool 实体的派生视图，不是第二套数据。
         self.assertEqual(result["tools"], ["Whisper", "Python", "FunASR"])
 
-    def test_same_name_is_deduplicated_and_keeps_best_fields(self):
+    def test_same_name_same_type_is_deduplicated_and_keeps_best_fields(self):
         db.append_segment(self.vid, {
             "start": 0.0, "end": 1.0, "text": "Whisper 是语音识别项目",
         }, 0)
         payload = json.dumps({
-            "overview": "同名合并", "highlights": [], "chapters": [],
+            "overview": "同类型去重", "highlights": [], "chapters": [],
             "entities": [
                 {"type": "ai", "name": "Whisper", "evidence": "Whisper",
                  "t": 0, "score": 88, "url": "https://github.com/openai/whisper"},
-                {"type": "term", "name": "whisper", "evidence": "Whisper",
-                 "t": 3, "score": 60, "url": ""},
-                {"type": "tool", "name": "WHISPER", "evidence": "Whisper",
+                {"type": "ai", "name": "WHISPER", "evidence": "Whisper",
                  "t": 1, "score": 70, "url": ""},
+                {"type": "tool", "name": "Whisper", "evidence": "Whisper",
+                 "t": 3, "score": 60, "url": ""},
             ],
             "tools": [], "takeaways": [],
         }, ensure_ascii=False)
@@ -404,12 +625,118 @@ class SummaryTest(unittest.TestCase):
                                return_value=(payload, "mock", "test")):
             result = llm_summary.summarize(self.vid)
 
-        self.assertEqual(len(result["entities"]), 1)
-        entity = result["entities"][0]
-        self.assertEqual(entity["type"], "ai")
-        self.assertEqual(entity["score"], 88)
-        self.assertEqual(entity["t"], 0.0)
-        self.assertEqual(entity["url"], "https://github.com/openai/whisper")
+        by_type = {e["type"]: e for e in result["entities"]}
+        self.assertEqual(sorted(by_type), ["ai", "tool"],
+                         "同名同类型合并；不同角色按 (type, canonical_name) 各保留一次")
+        self.assertEqual(by_type["ai"]["score"], 88)
+        self.assertEqual(by_type["ai"]["t"], 0.0)
+        self.assertEqual(by_type["ai"]["url"], "https://github.com/openai/whisper")
+        self.assertEqual(by_type["tool"]["score"], 60)
+
+    def test_same_name_different_roles_are_preserved(self):
+        db.append_segment(self.vid, {
+            "start": 0.0, "end": 1.0,
+            "text": "DeepSeek 是公司，视频也介绍了 DeepSeek 模型",
+        }, 0)
+        payload = json.dumps({
+            "overview": "同名多角色", "highlights": [], "chapters": [],
+            "entities": [
+                {"type": "company", "name": "DeepSeek", "evidence": "DeepSeek 是公司",
+                 "t": 0, "score": 90, "url": ""},
+                {"type": "ai", "name": "deepseek", "evidence": "DeepSeek 模型",
+                 "t": 5, "score": 85, "url": ""},
+            ],
+            "tools": [], "takeaways": [],
+        }, ensure_ascii=False)
+        with mock.patch.object(llm_summary, "_call_llm",
+                               return_value=(payload, "mock", "test")):
+            result = llm_summary.summarize(self.vid)
+
+        by_type = {e["type"]: e["name"] for e in result["entities"]}
+        self.assertEqual(by_type, {"company": "DeepSeek", "ai": "deepseek"},
+                         "同名不同角色不得按类型优先级归并成一种")
+        self.assertEqual(result["tools"], [], "company/ai 角色不得派生为工具")
+
+    def test_tool_role_survives_a_higher_scored_ai_role(self):
+        db.append_segment(self.vid, {
+            "start": 0.0, "end": 2.0,
+            "text": "视频用 Whisper 和 FunASR 做字幕转写",
+        }, 0)
+        payload = json.dumps({
+            "overview": "工具角色保留", "highlights": [], "chapters": [],
+            "entities": [
+                {"type": "ai", "name": "Whisper", "evidence": "Whisper",
+                 "t": 0, "score": 92, "url": ""},
+                {"type": "tool", "name": "Whisper", "evidence": "Whisper",
+                 "t": 1, "score": 70, "url": ""},
+                {"type": "tool", "name": "FunASR", "evidence": "FunASR",
+                 "t": 2, "score": 60, "url": ""},
+            ],
+            "tools": [], "takeaways": [],
+        }, ensure_ascii=False)
+        with mock.patch.object(llm_summary, "_call_llm",
+                               return_value=(payload, "mock", "test")):
+            result = llm_summary.summarize(self.vid)
+
+        roles = {(e["type"], e["name"]) for e in result["entities"]}
+        self.assertIn(("ai", "Whisper"), roles)
+        self.assertIn(("tool", "Whisper"), roles, "高分 ai 不得吞掉同名 tool 角色")
+        self.assertIn(("tool", "FunASR"), roles)
+        self.assertEqual(result["tools"], ["Whisper", "FunASR"])
+
+        # 新数据的 tools 是 type=tool 的派生视图，读回时不得再把同名 ai 改写成 tool。
+        saved = {(e["type"], e["name"]) for e in db.get_summary(self.vid)["entities"]}
+        self.assertEqual(saved, roles, "持久化后同名多角色仍须完整保留")
+        timeline = {(e["type"], e["name"])
+                    for e in db.get_timeline(self.vid)["llm_entities"]}
+        self.assertEqual(timeline, roles, "时间线读取也不得吞掉同名多角色")
+
+    def test_legacy_tools_add_tool_role_without_rewriting_ai_or_term(self):
+        db.append_segment(self.vid, {
+            "start": 0.0, "end": 2.0,
+            "text": "视频用 Whisper 做语音识别，也解释了 RAG 的检索方法",
+        }, 0)
+        payload = json.dumps({
+            "overview": "旧 tools 不吞角色", "highlights": [], "chapters": [],
+            "entities": [
+                {"type": "ai", "name": "Whisper", "evidence": "Whisper",
+                 "t": 0, "score": 88, "url": ""},
+                {"type": "term", "name": "RAG", "evidence": "RAG",
+                 "t": 5, "score": 80, "url": ""},
+            ],
+            "tools": ["Whisper", "RAG"], "takeaways": [],
+        }, ensure_ascii=False)
+        with mock.patch.object(llm_summary, "_call_llm",
+                               return_value=(payload, "mock", "test")):
+            result = llm_summary.summarize(self.vid)
+
+        roles = {(e["type"], e["name"]) for e in result["entities"]}
+        self.assertIn(("ai", "Whisper"), roles,
+                      "模型仍输出旧 tools 时不得把 ai 角色改写成 tool")
+        self.assertIn(("term", "RAG"), roles,
+                      "模型仍输出旧 tools 时不得把 term 角色改写成 tool")
+        self.assertIn(("tool", "Whisper"), roles,
+                      "旧 tools 应按角色补充 tool，而不是改写原角色")
+        self.assertIn(("tool", "RAG"), roles,
+                      "旧 tools 应按角色补充 tool，而不是改写原角色")
+        self.assertEqual(result["tools"], ["Whisper", "RAG"])
+
+    def test_scoring_rule_describes_role_preserving_merge(self):
+        self._segments(1)
+        with mock.patch.object(llm_summary, "_call_llm",
+                               return_value=(self._final_payload(), "mock", "test")):
+            result = llm_summary.summarize(self.vid, save=False)
+        self.assertIn("多角色", result["scoring"]["rule"],
+                      "实体身份语义已变为按角色保留，scoring.rule 必须同步说明")
+
+    def test_prompts_require_dedupe_by_type_not_by_name(self):
+        for prompt in (llm_summary.SYSTEM_PROMPT, llm_summary.CHUNK_SYSTEM_PROMPT):
+            self.assertNotIn("同一个名字只输出一次", prompt,
+                             "提示词不得再要求同名只能出现一次")
+            self.assertIn("同一名称在同一类型下只输出一次", prompt,
+                          "提示词应要求同类型内去重")
+            self.assertIn("不同角色", prompt,
+                          "提示词应说明同名可以承担不同角色")
 
     def test_weak_generic_terms_are_dropped_but_explained_terms_are_kept(self):
         db.append_segment(self.vid, {
@@ -460,12 +787,169 @@ class SummaryTest(unittest.TestCase):
         self.assertEqual(len(found["items"]), 1)
         self.assertEqual(found["items"][0]["type"], "tool")
 
+    def test_legacy_tools_summary_entities_backfill_real_time_and_evidence(self):
+        """右侧总结读取旧 tools 时，补齐实体必须和时间线一样落到真实位置。"""
+        db.append_segment(self.vid, {
+            "start": 0.0, "end": 1.0, "text": "开场先聊两句",
+        }, 0)
+        db.append_segment(self.vid, {
+            "start": 42.5, "end": 44.0, "text": "这里用 FunASR 做字幕转写",
+        }, 1)
+        db.save_summary(self.vid, {
+            "status": "done", "model": "old", "provider": "test", "overview": "旧总结",
+            "highlights": [], "chapters": [], "takeaways": [], "sources": [], "scoring": {},
+            "entities": [{"type": "ai", "name": "Whisper", "context": "转写",
+                          "evidence": "Whisper", "t": 1, "score": 82, "url": ""}],
+            "tools": ["Whisper", "FunASR"],
+        })
+
+        summary = db.get_summary(self.vid)
+        timeline = db.get_timeline(self.vid)
+        summary_by_name = {e["name"]: e for e in summary["entities"]}
+        timeline_by_name = {e["name"]: e for e in timeline["llm_entities"]}
+        self.assertIn("FunASR", summary_by_name)
+        self.assertEqual(summary_by_name["FunASR"]["t"], 42.5,
+                         "旧 tools 补出的实体不能停在 0 秒，否则右侧播放会跳回开头")
+        self.assertEqual(summary_by_name["FunASR"]["evidence"],
+                         "这里用 FunASR 做字幕转写")
+        self.assertEqual(summary_by_name["FunASR"],
+                         timeline_by_name["FunASR"],
+                         "总结与时间线必须复用同一套旧 tools 补齐结果")
+
+    def test_legacy_tool_lookup_picks_earliest_start_across_all_sources(self):
+        """旧 tools 定位要跨字幕/画面文字/画面语义取真正最早的时间点。"""
+        db.append_segment(self.vid, {
+            "start": 50.0, "end": 51.0, "text": "字幕里提到 FunASR",
+        }, 0)
+        self._replace_ocr([{
+            "start": 30.0, "end": 31.0, "text": "画面文字提到 FunASR", "score": 0.9,
+        }])
+        self._replace_visual([{
+            "start": 10.0, "end": 11.0, "text": "画面语义提到 FunASR",
+            "verbatim": "FunASR", "frame": "f1.jpg", "model": "test",
+        }])
+        db.save_summary(self.vid, {
+            "status": "done", "model": "old", "provider": "test", "overview": "旧总结",
+            "highlights": [], "chapters": [], "takeaways": [], "sources": [], "scoring": {},
+            "entities": [], "tools": ["FunASR"],
+        })
+
+        summary = db.get_summary(self.vid)
+        entity = next(e for e in summary["entities"] if e["name"] == "FunASR")
+        self.assertEqual(entity["t"], 10.0,
+                         "不能按通道顺序取第一个命中，必须取三个通道里最早的 start")
+        self.assertEqual(entity["evidence"], "画面语义提到 FunASR")
+
+    def test_legacy_tool_lookup_requires_ascii_token_boundary(self):
+        """短 ASCII 名字必须独立成词，said/OpenAI 里的 ai 不能算证据。"""
+        db.append_segment(self.vid, {
+            "start": 0.0, "end": 1.0, "text": "OpenAI 很好用",
+        }, 0)
+        db.append_segment(self.vid, {
+            "start": 5.0, "end": 6.0, "text": "said hello",
+        }, 1)
+        db.append_segment(self.vid, {
+            "start": 12.0, "end": 13.0, "text": "这里讨论 AI 的应用",
+        }, 2)
+        db.save_summary(self.vid, {
+            "status": "done", "model": "old", "provider": "test", "overview": "旧总结",
+            "highlights": [], "chapters": [], "takeaways": [], "sources": [], "scoring": {},
+            "entities": [], "tools": ["AI"],
+        })
+
+        summary = db.get_summary(self.vid)
+        entity = next(e for e in summary["entities"] if e["name"] == "AI")
+        self.assertEqual(entity["t"], 12.0,
+                         "「OpenAI」「said hello」里的 ai 不是 AI 的独立 token")
+        self.assertEqual(entity["evidence"], "这里讨论 AI 的应用")
+
+    def test_tool_supplement_uses_type_and_canonical_name_index_key(self):
+        """补充工具的索引键必须与实体一致：("tool", 规范名)。"""
+        self.assertEqual(entity_merge._tool_key(" FunASR "), ("tool", "funasr"))
+        self.assertEqual(entity_merge._tool_key("AI"), ("tool", "ai"))
+
+    def test_create_rejects_bilibili_search_page_before_creating_task(self):
+        """插件与 Python 都认不出搜索页视频身份，create 必须明确 400 且不落库。"""
+        from fastapi import HTTPException
+
+        search = "https://search.bilibili.com/all?keyword=BV1xx411c7mD&page=2"
+        with mock.patch.object(main.metadata, "parse",
+                               return_value={"source": search, "platform": "bilibili"}), \
+                mock.patch.object(main.worker, "submit"):
+            with self.assertRaises(HTTPException) as caught:
+                main.create(main.CreateReq(url=search))
+        self.assertEqual(caught.exception.status_code, 400)
+        with db.conn() as c:
+            count = c.execute("SELECT COUNT(*) FROM videos WHERE source=?",
+                              (search,)).fetchone()[0]
+        self.assertEqual(count, 0, "搜索页被拒绝时不能留下 pending 任务")
+
     def test_short_ascii_entity_needs_a_real_evidence_token(self):
-        blob = llm_summary._norm("今天用 Cursor 写代码，顺便聊聊大模型")
-        self.assertFalse(llm_summary._in_source("AI", "said", blob),
-                         "2 个字母的名字不能靠中文长文里的子串通过")
+        blob = llm_summary._norm("今天用 Cursor 写代码，也讲讲 AI 和大模型")
+        self.assertFalse(llm_summary._in_source("API", "said", blob),
+                         "2-3 个字母的名字不能靠中文长文里的子串通过")
         self.assertTrue(llm_summary._in_source("AI", "这里讲 AI 和 API", blob),
                         "独立词证据应允许 2 个字母的名字")
+
+    def test_short_ascii_evidence_equal_to_name_still_needs_a_source_token(self):
+        without = llm_summary._norm("今天聊聊大模型和提示词工程")
+        self.assertFalse(llm_summary._in_source("AI", "AI", without),
+                         "evidence 与 name 相同时也不能跳过原文独立 token 校验")
+        with_ai = llm_summary._norm("今天聊 AI 和大模型")
+        self.assertTrue(llm_summary._in_source("AI", "AI", with_ai))
+        self.assertFalse(llm_summary._in_source("GPT", "GPT", llm_summary._norm("ChatGPT 很好用")),
+                         "子串 ChatGPT 不是 GPT 的独立 token")
+
+    def test_short_ascii_entity_with_evidence_equal_to_name_is_dropped_without_source(self):
+        db.append_segment(self.vid, {
+            "start": 0.0, "end": 1.0, "text": "今天聊聊大模型和提示词工程",
+        }, 0)
+        payload = json.dumps({
+            "overview": "短 ASCII 证据", "highlights": [], "chapters": [],
+            "entities": [
+                {"type": "ai", "name": "AI", "evidence": "AI", "t": 0, "score": 90},
+            ],
+            "tools": [], "takeaways": [],
+        }, ensure_ascii=False)
+        with mock.patch.object(llm_summary, "_call_llm",
+                               return_value=(payload, "mock", "test")):
+            result = llm_summary.summarize(self.vid)
+        self.assertEqual(result["entities"], [],
+                         "原文没有独立 AI 词时，evidence==name 也不得通过")
+        self.assertEqual(result["scoring"]["dropped"], 1)
+
+    def test_short_ascii_token_check_keeps_raw_word_boundaries(self):
+        raw = "视频介绍 AI Agent、GPT-4 与 API 调用"
+        normalized = llm_summary._norm(raw)
+        self.assertFalse(llm_summary._in_source("AI", "AI", normalized),
+                         "归一化去空白后 AI Agent 会粘成 aiagent，仅能作为反例")
+        for name in ("AI", "GPT", "API"):
+            with self.subTest(name=name):
+                self.assertTrue(
+                    llm_summary._in_source(name, name, normalized, raw),
+                    "原文 token 校验必须保留空格/连字符词边界，覆盖中英混合")
+
+    def test_short_ascii_entities_survive_mixed_english_source(self):
+        db.append_segment(self.vid, {
+            "start": 0.0, "end": 1.0,
+            "text": "视频介绍 AI Agent、GPT-4 与 API 调用，也展示英文 mixed 文本",
+        }, 0)
+        payload = json.dumps({
+            "overview": "短 ASCII 中英混合", "highlights": [], "chapters": [],
+            "entities": [
+                {"type": "ai", "name": "AI", "evidence": "AI", "t": 0, "score": 90},
+                {"type": "ai", "name": "GPT", "evidence": "GPT", "t": 1, "score": 80},
+                {"type": "tool", "name": "API", "evidence": "API", "t": 2, "score": 70},
+            ],
+            "tools": [], "takeaways": [],
+        }, ensure_ascii=False)
+        with mock.patch.object(llm_summary, "_call_llm",
+                               return_value=(payload, "mock", "test")):
+            result = llm_summary.summarize(self.vid)
+        self.assertEqual({e["name"] for e in result["entities"]},
+                         {"AI", "GPT", "API"},
+                         "AI Agent/GPT-4 等中英混合原文不得因去空白而误删短实体")
+        self.assertEqual(result["scoring"]["dropped"], 0)
 
     def test_schema_version_change_invalidates_cached_input_digest(self):
         self._segments(2)
@@ -473,7 +957,8 @@ class SummaryTest(unittest.TestCase):
         current_digest = llm_summary.input_digest(tl)
         self.assertEqual(current_digest, llm_summary.input_digest(tl),
                          "同一输入指纹应稳定")
-        self.assertEqual(llm_summary.SUMMARY_SCHEMA_VERSION, "entity-unified-v3")
+        self.assertEqual(llm_summary.SUMMARY_SCHEMA_VERSION, "entity-unified-v4",
+                         "实体身份改为同角色去重/多角色保留，缓存 schema 必须升到 v4")
 
         with mock.patch.object(llm_summary, "SUMMARY_SCHEMA_VERSION", "pre-entity-url"):
             legacy_digest = llm_summary.input_digest(tl)
@@ -633,6 +1118,23 @@ class SummaryTest(unittest.TestCase):
         self.assertEqual(caught.exception.status_code, 409)
         generate.assert_not_called()
 
+    def test_forget_lock_clears_idle_summary_lock(self):
+        lock = llm_summary.summary_lock(self.vid)
+        self.addCleanup(llm_summary.forget_lock, self.vid)
+
+        llm_summary.forget_lock(self.vid)
+
+        self.assertNotIn(self.vid, llm_summary._summary_locks)
+        self.assertIsNot(llm_summary.summary_lock(self.vid), lock)
+
+    def test_forget_lock_is_idempotent_without_lock(self):
+        self.addCleanup(llm_summary.forget_lock, self.vid)
+
+        llm_summary.forget_lock(self.vid)
+        llm_summary.forget_lock(self.vid)
+
+        self.assertNotIn(self.vid, llm_summary._summary_locks)
+
     def test_many_short_segments_within_budget_keep_full_text(self):
         self._segments(340)
         prompts = []
@@ -680,6 +1182,52 @@ class SummaryTest(unittest.TestCase):
         self.assertEqual([e["name"] for e in result["entities"]], ["真实实体"])
         self.assertEqual(result["scoring"]["dropped"], 1)
         self.assertEqual(len(final_prompts), 1)
+
+    def test_layered_search_queries_come_from_map_entities_with_chinese_and_budget(self):
+        self._segments(240, prefix="长文本" + "内容" * 55)
+        db.save_settings({"web_search": True})
+        captured = []
+
+        def fake_llm(messages, timeout=180, json_mode=True):
+            if messages[0]["content"] == llm_summary.CHUNK_SYSTEM_PROMPT:
+                return json.dumps({
+                    "highlights": [], "chapters": [], "tools": [],
+                    "entities": [
+                        {"type": "company", "name": "DeepSeek", "evidence": "DeepSeek",
+                         "t": 0, "score": 90},
+                        {"type": "company", "name": "深度求索", "evidence": "深度求索",
+                         "t": 10, "score": 80},
+                        {"type": "tool", "name": "剪映", "evidence": "剪映",
+                         "t": 20, "score": 70},
+                        {"type": "tool", "name": "Whisper", "evidence": "Whisper",
+                         "t": 30, "score": 60},
+                        {"type": "term", "name": "模型", "evidence": "模型",
+                         "t": 40, "score": 99},
+                    ],
+                    "digest": "本段摘要",
+                }, ensure_ascii=False), "mock", "test"
+            return self._final_payload(), "mock", "test"
+
+        def fake_search_many(queries, limit=3, max_total=8, budget_s=15.0):
+            captured.append({"queries": list(queries), "limit": limit,
+                             "max_total": max_total, "budget_s": budget_s})
+            return []
+
+        with mock.patch.object(llm_summary, "CHUNK_CHARS", 300), \
+                mock.patch.object(llm_summary, "_call_llm", side_effect=fake_llm), \
+                mock.patch.object(llm_summary.websearch, "search_many",
+                                  side_effect=fake_search_many):
+            result = llm_summary.summarize(self.vid, save=False)
+
+        self.assertTrue(result["scoring"]["layered"])
+        self.assertEqual(len(captured), 1)
+        call = captured[0]
+        self.assertEqual(call["limit"], 2, "单次查询条数保持原预算")
+        self.assertEqual(call["max_total"], 4, "全局结果预算保持原值")
+        self.assertEqual(len(call["queries"]), 3, "查询数不得超过 3 条")
+        self.assertEqual(call["queries"], ["DeepSeek", "深度求索", "剪映"],
+                         "中文实体必须进入检索，且按分数优先、term 不参与")
+        self.assertTrue(any(re.search(r"[\u4e00-\u9fff]", q) for q in call["queries"]))
 
     def test_failed_map_falls_back_to_uniform_sample_with_head_middle_tail(self):
         self._segments(200, prefix="长文本" + "内容" * 55)
@@ -806,6 +1354,110 @@ class SummaryTest(unittest.TestCase):
         self.assertIn("第000段", sampled)
         self.assertIn("第199段", sampled)
         self.assertIn("降级采样", sampled)
+
+
+class SharedRedirectLoopbackTest(unittest.TestCase):
+    """http_redirect 共享实现的本地回环行为：只连 127.0.0.1，不产生外网请求。"""
+
+    def _serve(self, handler):
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server.server_address[1]
+
+    def _post(self, url):
+        request = urllib.request.Request(
+            url,
+            data=b'{"model":"m"}',
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        request.add_unredirected_header("Authorization", "Bearer test-key")
+        return request
+
+    def test_same_origin_post_302_get_keeps_auth_and_drops_content_length(self):
+        posts, gets = [], []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                posts.append({key.lower(): value for key, value in self.headers.items()})
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    self.rfile.read(length)
+                self.send_response(302)
+                self.send_header("Location", "/moved")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_GET(self):
+                gets.append({key.lower(): value for key, value in self.headers.items()})
+                if "content-length" in gets[-1]:
+                    body, status = b'{"error":"GET must not carry Content-Length"}', 400
+                else:
+                    body, status = b'{"ok":true}', 200
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        port = self._serve(Handler)
+        response = http_redirect.open_same_origin(
+            self._post(f"http://127.0.0.1:{port}/v1/chat/completions"), 5)
+        try:
+            body = response.read()
+        finally:
+            response.close()
+
+        self.assertEqual(json.loads(body), {"ok": True})
+        self.assertEqual(len(posts), 1, "POST 只应发送一次")
+        self.assertEqual(len(gets), 1, "302 后只应跟一跳同源 GET")
+        self.assertEqual(posts[0].get("authorization"), "Bearer test-key")
+        self.assertNotIn("content-length", gets[0],
+                         "POST 转 GET 后不得继承旧请求的 Content-Length")
+        self.assertEqual(gets[0].get("authorization"), "Bearer test-key",
+                         "同源重定向必须保留 Authorization")
+
+    def test_cross_port_redirect_is_refused_before_second_hop(self):
+        hits = []
+
+        class SecondHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                hits.append(self.path)
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        second_port = self._serve(SecondHandler)
+
+        class FirstHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    self.rfile.read(length)
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{second_port}/moved")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        first_port = self._serve(FirstHandler)
+        with self.assertRaises(http_redirect.RedirectRefused) as caught:
+            http_redirect.open_same_origin(
+                self._post(f"http://127.0.0.1:{first_port}/v1/chat/completions"), 5)
+
+        self.assertEqual(caught.exception.target,
+                         f"http://127.0.0.1:{second_port}/moved")
+        self.assertEqual(hits, [], "跨端口目标不得收到任何请求")
 
 
 class SummaryRoundFenceTest(unittest.TestCase):

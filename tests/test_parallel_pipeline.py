@@ -7,6 +7,7 @@
 import contextlib
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -491,6 +492,182 @@ class ParallelPipelineTest(unittest.TestCase):
         self.assertEqual(row["status"], "paused")
         self.assertEqual(row["vision_status"], "cancelled")
         self.assertEqual(db.get_timeline(self.vid)["visual"], [])
+
+    def test_shared_frame_sampling_cancel_marks_modules_cancelled_not_failed(self):
+        """共享抽帧在暂停期间抛 _Cancelled：OCR/画面语义必须落 cancelled，不得误报 failed。"""
+        db.update(self.vid, asr_enabled=0, ocr_enabled=1,
+                  vision_enabled=1, diarization_enabled=0)
+        ocr_called = mock.Mock()
+
+        def frames(*args, **kwargs):
+            self.assertTrue(control.pause(self.vid))
+            raise pipeline.ocr_frames._Cancelled()
+
+        patches = self._without_frames(self._common()) + [
+            mock.patch.object(pipeline.ocr_frames, "sample_changed_frames", side_effect=frames),
+            mock.patch.object(pipeline.ocr_frames, "run_ocr", ocr_called),
+        ]
+        with self.assertRaises(pipeline._Paused):
+            self._run(patches)
+
+        row = db.get(self.vid)
+        self.assertEqual(row["status"], "paused")
+        self.assertEqual(row["ocr_status"], "cancelled")
+        self.assertEqual(row["vision_status"], "cancelled")
+        self.assertFalse(any(e.get("status") == "failed" for e in events.recent(self.vid)))
+        ocr_called.assert_not_called()
+
+    def test_quick_resume_after_frame_sampling_cancel_does_not_land_done(self):
+        """抽帧取消后即使暂停标志已被快速清掉，本轮也不得落 done。"""
+        db.update(self.vid, asr_enabled=0, ocr_enabled=1,
+                  vision_enabled=1, diarization_enabled=0)
+        calls = []
+
+        def frames(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                time.sleep(0.1)             # 让主线程先停在 frames_future.result()
+                self.assertTrue(control.pause(self.vid))
+                self.assertTrue(control.resume(self.vid))
+                raise pipeline.ocr_frames._Cancelled()
+            return self.frames, 5.0, 60.0
+
+        patches = self._without_frames(self._common()) + [
+            mock.patch.object(pipeline.ocr_frames, "sample_changed_frames", side_effect=frames),
+            mock.patch.object(pipeline.ocr_frames, "run_ocr", return_value={
+                "status": "ok", "blocks": [], "error": None}),
+            mock.patch.object(pipeline.vision_understanding, "run_vision", return_value={
+                "status": "ok", "blocks": [], "error": None}),
+        ]
+        try:
+            self._run(patches)              # 允许协作式让出或直接结束本轮
+        except pipeline._Paused:
+            pass
+
+        row = db.get(self.vid)
+        self.assertNotEqual(row["status"], "done", "取消的抽帧轮次不得落 done")
+        self.assertEqual(row["ocr_status"], "cancelled")
+        self.assertEqual(row["vision_status"], "cancelled")
+        self.assertFalse(any(e.get("status") == "failed" for e in events.recent(self.vid)))
+
+        # 恢复后重跑同一轮：应真正完成并写入结果
+        pipeline.process(self.vid)
+        row = db.get(self.vid)
+        self.assertEqual(row["status"], "done")
+        self.assertEqual(row["ocr_status"], "ok")
+        self.assertEqual(row["vision_status"], "ok")
+        self.assertEqual(calls, [1, 1])
+
+    def test_quick_resume_after_ocr_cancelled_does_not_land_done(self):
+        db.update(self.vid, asr_enabled=0, ocr_enabled=1,
+                  vision_enabled=0, diarization_enabled=0)
+        calls = []
+
+        def ocr(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                self.assertTrue(control.pause(self.vid))
+                self.assertTrue(control.resume(self.vid))
+                return {"status": "cancelled", "blocks": [], "error": None}
+            return {"status": "ok", "error": None, "blocks": [
+                {"start": 0.0, "end": 5.0, "text": "恢复后的画面文字",
+                 "lines": [{"text": "恢复后的画面文字", "score": 0.9}]}]}
+
+        patches = self._common() + [
+            mock.patch.object(pipeline.ocr_frames, "run_ocr", side_effect=ocr),
+        ]
+        try:
+            self._run(patches)              # 允许协作式让出或直接结束本轮
+        except pipeline._Paused:
+            pass
+
+        row = db.get(self.vid)
+        self.assertNotEqual(row["status"], "done", "OCR 已取消的空结果轮次不得落 done")
+        self.assertEqual(row["ocr_status"], "cancelled")
+        self.assertEqual(db.get_timeline(self.vid)["ocr"], [])
+
+        pipeline.process(self.vid)
+        row = db.get(self.vid)
+        self.assertEqual(row["status"], "done")
+        self.assertEqual(row["ocr_status"], "ok")
+        self.assertEqual([b["text"] for b in db.get_timeline(self.vid)["ocr"]],
+                         ["恢复后的画面文字"])
+        self.assertEqual(calls, [1, 1])
+
+    def test_quick_resume_after_vision_cancelled_does_not_land_done(self):
+        db.update(self.vid, asr_enabled=0, ocr_enabled=0,
+                  vision_enabled=1, diarization_enabled=0)
+        calls = []
+
+        def vision(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                self.assertTrue(control.pause(self.vid))
+                self.assertTrue(control.resume(self.vid))
+                return {"status": "cancelled", "blocks": [], "error": None}
+            return {"status": "ok", "error": None, "blocks": [
+                {"start": 0.0, "end": 5.0, "text": "恢复后的画面事实",
+                 "verbatim": "画面文字", "frame": "f_00001.jpg", "model": "test"}]}
+
+        patches = self._common() + [
+            mock.patch.object(pipeline.vision_understanding, "run_vision", side_effect=vision),
+        ]
+        try:
+            self._run(patches)              # 允许协作式让出或直接结束本轮
+        except pipeline._Paused:
+            pass
+
+        row = db.get(self.vid)
+        self.assertNotEqual(row["status"], "done", "画面语义已取消的空结果轮次不得落 done")
+        self.assertEqual(row["vision_status"], "cancelled")
+        self.assertEqual(db.get_timeline(self.vid)["visual"], [])
+
+        pipeline.process(self.vid)
+        row = db.get(self.vid)
+        self.assertEqual(row["status"], "done")
+        self.assertEqual(row["vision_status"], "ok")
+        self.assertEqual(db.get_timeline(self.vid)["visual"][0]["text"], "恢复后的画面事实")
+        self.assertEqual(calls, [1, 1])
+
+    def test_quick_resume_after_diarization_cancelled_does_not_land_done(self):
+        db.update(self.vid, asr_enabled=1, ocr_enabled=0,
+                  vision_enabled=0, diarization_enabled=1)
+        calls = []
+
+        def transcribe(*args, on_segment=None, **kwargs):
+            segment = {"start": 0.0, "end": 1.0, "text": "内容"}
+            if on_segment:
+                on_segment(dict(segment), 0)
+            return {"backend": "local", "segments": [segment]}
+
+        def diarize(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                self.assertTrue(control.pause(self.vid))
+                self.assertTrue(control.resume(self.vid))
+                raise pipeline.ASRCancelled("说话人分离已取消")
+            return [{"start": 0.0, "end": 1.0, "speaker": "0"}]
+
+        patches = self._common() + [
+            mock.patch.object(pipeline, "transcribe", side_effect=transcribe),
+            mock.patch.object(pipeline.Diarizer, "run", side_effect=diarize),
+            mock.patch.object(pipeline.speaker_names, "resolve_names", return_value={}),
+        ]
+        try:
+            self._run(patches)              # 允许协作式让出或直接结束本轮
+        except pipeline._Paused:
+            pass
+
+        row = db.get(self.vid)
+        self.assertNotEqual(row["status"], "done", "分离已取消的轮次不得落 done")
+        self.assertNotIn("说话人分离失败", row["error"] or "",
+                         "暂停取消不是分离失败，不得降级成错误提示")
+
+        pipeline.process(self.vid)
+        row = db.get(self.vid)
+        self.assertEqual(row["status"], "done")
+        self.assertEqual(db.get_timeline(self.vid)["segments"][0]["speaker"], "0")
+        self.assertEqual(calls, [1, 1])
 
     def test_pause_resume_reprocesses_and_returns_completed_timeline(self):
         db.update(self.vid, asr_enabled=0, ocr_enabled=1,
@@ -990,6 +1167,254 @@ class ParallelPipelineTest(unittest.TestCase):
         self.assertIn("vision", timings)
         self.assertNotIn("asr", timings)
         self.assertNotIn("extract_audio", timings)
+
+    # ---------------------------------------------------------------- 补测：暂停/恢复竞态
+    def test_pause_during_shared_frame_sampling_cancels_visual_statuses(self):
+        """共享抽帧被暂停打断：OCR/画面语义都不得停在 pending，且不得启动下游模块。"""
+        db.update(self.vid, asr_enabled=0, ocr_enabled=1,
+                  vision_enabled=1, diarization_enabled=0)
+        frames_started = threading.Event()
+        ocr_called = threading.Event()
+        vision_called = threading.Event()
+
+        def frames(video, out_dir, **kwargs):
+            should_stop = kwargs.get("should_stop")
+            frames_started.set()
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if should_stop and should_stop():
+                    raise pipeline.ocr_frames._Cancelled()
+                time.sleep(0.01)
+            raise AssertionError("共享抽帧未观察到暂停")
+
+        def ocr(*args, **kwargs):
+            ocr_called.set()
+            return {"status": "ok", "blocks": [], "error": None}
+
+        def vision(*args, **kwargs):
+            vision_called.set()
+            return {"status": "ok", "blocks": [], "error": None}
+
+        patches = self._without_frames(self._common()) + [
+            mock.patch.object(pipeline.ocr_frames, "sample_changed_frames", side_effect=frames),
+            mock.patch.object(pipeline.ocr_frames, "run_ocr", side_effect=ocr),
+            mock.patch.object(pipeline.vision_understanding, "run_vision", side_effect=vision),
+        ]
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            thread, box = self._start_process()
+            self.assertTrue(frames_started.wait(10), "共享抽帧未开始")
+            self.assertTrue(control.pause(self.vid))
+            error = self._join(thread, box)
+
+        self.assertIsInstance(error, pipeline._Paused)
+        row = db.get(self.vid)
+        self.assertEqual(row["status"], "paused")
+        self.assertEqual(row["ocr_status"], "cancelled",
+                         "共享抽帧被取消后 OCR 不得停在 pending")
+        self.assertEqual(row["vision_status"], "cancelled",
+                         "共享抽帧被取消后画面语义不得停在 pending")
+        self.assertFalse(ocr_called.is_set(), "没有共享帧时不得启动 OCR")
+        self.assertFalse(vision_called.is_set(), "没有共享帧时不得启动画面语义")
+        self.assertEqual(db.get_timeline(self.vid)["ocr"], [])
+
+    def test_pause_at_final_done_write_keeps_round_incomplete_and_resume_completes(self):
+        """暂停恰好落在最终 done 与检查点之间：第一轮不得落 done，恢复后只完成一次。"""
+        db.update(self.vid, asr_enabled=0, ocr_enabled=1,
+                  vision_enabled=0, diarization_enabled=0)
+        real_update = pipeline.db.update
+        state = {"paused_once": False}
+
+        def guarded_update(task_id, **fields):
+            if fields.get("status") == "done" and not state["paused_once"]:
+                state["paused_once"] = True
+                self.assertTrue(control.pause(task_id))
+            return real_update(task_id, **fields)
+
+        patches = self._common() + [
+            mock.patch.object(pipeline.ocr_frames, "run_ocr", return_value={
+                "status": "ok", "error": None,
+                "blocks": [{"start": 0.0, "end": 5.0, "text": "恢复后的画面文字",
+                            "lines": [{"text": "恢复后的画面文字", "score": 0.9}]}]}),
+            mock.patch.object(pipeline.db, "update", side_effect=guarded_update),
+        ]
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            with self.assertRaises(pipeline._Paused):
+                pipeline.process(self.vid)
+
+            row = db.get(self.vid)
+            self.assertEqual(row["status"], "paused")
+            self.assertEqual(int(row["result_complete"] or 0), 0,
+                             "被暂停挡下的 done 不得把本轮标记为完整")
+            self.assertIsNone(row["finished_at"])
+            self.assertEqual([event for event in events.recent(self.vid)
+                              if event.get("type") == "done"], [],
+                             "未真正落 done 时不得广播 done")
+
+            self.assertTrue(control.resume(self.vid))
+            pipeline.process(self.vid)
+
+        row = db.get(self.vid)
+        self.assertEqual(row["status"], "done")
+        self.assertIsNotNone(row["finished_at"])
+        self.assertEqual(int(row["result_complete"] or 0), 1)
+        self.assertEqual(len([event for event in events.recent(self.vid)
+                              if event.get("type") == "done"]), 1,
+                         "恢复后的完成只能广播一次 done")
+        self.assertEqual([block["text"] for block in db.get_timeline(self.vid)["ocr"]],
+                         ["恢复后的画面文字"])
+
+    def test_shared_frame_failure_skips_both_visual_modules_and_keeps_task_done(self):
+        """共享抽帧异常：OCR/画面语义都标 failed 且不启动，任务仍以其余结果完成。"""
+        db.update(self.vid, asr_enabled=0, ocr_enabled=1,
+                  vision_enabled=1, diarization_enabled=0)
+        patches = self._without_frames(self._common()) + [
+            mock.patch.object(pipeline.ocr_frames, "sample_changed_frames",
+                              side_effect=RuntimeError("ffmpeg down")),
+            mock.patch.object(pipeline.ocr_frames, "run_ocr"),
+            mock.patch.object(pipeline.vision_understanding, "run_vision"),
+        ]
+        mocks = self._run(patches)
+
+        mocks["run_ocr"].assert_not_called()
+        mocks["run_vision"].assert_not_called()
+        row = db.get(self.vid)
+        self.assertEqual(row["status"], "done")
+        self.assertEqual(row["ocr_status"], "failed")
+        self.assertEqual(row["vision_status"], "failed")
+        self.assertEqual(row["ocr_error"], "共享抽帧失败（已跳过）：ffmpeg down")
+        self.assertEqual(row["vision_error"], "共享抽帧失败（已降级）：ffmpeg down")
+        self.assertEqual(db.get_timeline(self.vid)["ocr"], [])
+        timings = json.loads(row["stage_timings"])
+        self.assertEqual((timings["ocr"], timings["vision"]), (0, 0))
+
+    def test_cloud_submit_4xx_falls_back_local_after_exactly_one_request(self):
+        """云端提交遇到永久 4xx：只请求一次，随后立即回退本地，不在云端重试。"""
+        db.update(self.vid, asr_enabled=1, ocr_enabled=0,
+                  vision_enabled=0, diarization_enabled=0)
+        audio_path = os.path.join(self.temp.name, "audio.wav")
+        with open(audio_path, "wb") as file:
+            file.write(b"RIFF" + b"\0" * 4096)
+        cloud_calls = []
+        local_calls = []
+
+        def cloud_fail(url, payload, headers, timeout=60):
+            cloud_calls.append(url)
+            raise asr_backends.ASRHTTPError(401, "HTTP 401: unauthorized")
+
+        def local(*args, **kwargs):
+            local_calls.append(1)
+            segment = {"start": 0.0, "end": 1.0, "text": "本地回退"}
+            if kwargs.get("on_segment"):
+                kwargs["on_segment"](dict(segment), 0)
+            return {"backend": "local", "segments": [segment]}
+
+        patches = self._common("doubao") + [
+            mock.patch.object(pipeline, "extract_audio", return_value=audio_path),
+            mock.patch.object(pipeline.asr_config, "resolve",
+                              return_value={"backend": "doubao",
+                                            "doubao": {"api_key": "test-key",
+                                                       "poll_interval": 1,
+                                                       "timeout_sec": 5}}),
+            mock.patch.object(asr_backends, "_post", side_effect=cloud_fail),
+            mock.patch.object(asr_backends, "transcribe_local", side_effect=local),
+        ]
+        self._run(patches)
+
+        self.assertEqual(cloud_calls, [asr_backends.SUBMIT_URL],
+                         "永久 4xx 提交失败不得在云端重试")
+        self.assertEqual(len(local_calls), 1)
+        row = db.get(self.vid)
+        self.assertEqual(row["status"], "done")
+        self.assertEqual(row["backend"], "local")
+        self.assertIn("已自动回退本地字幕转写", row["error"])
+
+    def test_manual_rename_during_run_wins_over_start_snapshot(self):
+        """运行开始时的名字快照不能覆盖用户中途的新改名。
+
+        只有当前别名仍与快照姓名/签名一致时才恢复；中途改过名的说话人保留新名字。
+        """
+        db.update(self.vid, asr_enabled=1, ocr_enabled=0,
+                  vision_enabled=0, diarization_enabled=1)
+        db.save_speaker_alias(self.vid, "0", "旧甲", None, "manual", "", True)
+        db.save_speaker_alias(self.vid, "1", "旧乙", None, "manual", "", True)
+        original_update_speakers = db.update_speakers
+
+        def transcribe(*args, on_segment=None, **kwargs):
+            rows = [
+                {"start": 0.0, "end": 2.0, "text": "甲"},
+                {"start": 2.0, "end": 4.0, "text": "乙"},
+            ]
+            for idx, row in enumerate(rows):
+                if on_segment:
+                    on_segment(dict(row), idx)
+            return {"backend": "local", "segments": rows}
+
+        def diarize(*args, **kwargs):
+            return [{"start": 0.0, "end": 2.0, "speaker": "0"},
+                    {"start": 2.0, "end": 4.0, "speaker": "1"}]
+
+        def update_speakers_then_rename_user(vid, rows):
+            original_update_speakers(vid, rows)
+            # 模拟用户在运行末尾恢复前通过 API 改名
+            timeline = db.get_timeline(vid)["segments"]
+            db.save_speaker_alias(vid, "1", "新乙", timeline[1].get("idx"), "manual",
+                                  db.speaker_signature(timeline, "1"), True)
+
+        patches = self._common() + [
+            mock.patch.object(pipeline, "transcribe", side_effect=transcribe),
+            mock.patch.object(pipeline.Diarizer, "run", side_effect=diarize),
+            mock.patch.object(pipeline.speaker_names, "resolve_names", return_value={}),
+            mock.patch.object(pipeline.db, "update_speakers",
+                              side_effect=update_speakers_then_rename_user),
+        ]
+        self._run(patches)
+
+        speakers = {row["id"]: row for row in db.get_speakers(self.vid)}
+        self.assertEqual(speakers["0"]["name"], "旧甲", "未改名的旧快照仍应恢复")
+        self.assertTrue(speakers["0"]["confirmed"])
+        self.assertEqual(speakers["1"]["name"], "新乙", "运行中改名不得被开始快照覆盖")
+        self.assertTrue(speakers["1"]["confirmed"])
+        self.assertEqual(db.get(self.vid)["status"], "done")
+
+    def test_pipeline_starts_without_douyin_grab_and_douyin_fails_clearly(self):
+        """缺少 douyin_grab.py 时其他平台服务仍可启动，只有抖音下载报明确错误。"""
+        code = r"""
+import importlib.abc
+import os
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.join(os.getcwd(), "app"))
+
+class BlockDouyin(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "douyin_grab" or fullname.startswith("douyin_grab."):
+            raise ImportError("douyin_grab is unavailable for this test")
+        return None
+
+sys.meta_path.insert(0, BlockDouyin())
+import main
+
+with tempfile.TemporaryDirectory(prefix="video-asr-no-douyin-") as base:
+    main.pipeline.BASE = base
+    try:
+        main.pipeline.download_douyin("https://www.douyin.com/video/741234567890",
+                                      base, {})
+    except RuntimeError as exc:
+        if "douyin_grab.py" not in str(exc):
+            raise
+        print("STARTED_AND_FAILED_CLEARLY")
+    else:
+        raise AssertionError("missing douyin_grab.py must fail the douyin path clearly")
+"""
+        proc = subprocess.run([sys.executable, "-c", code], cwd=ROOT,
+                              capture_output=True, text=True, timeout=120)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("STARTED_AND_FAILED_CLEARLY", proc.stdout)
 
     def test_no_audio_track_skips_asr_without_changing_preset(self):
         db.update(self.vid, asr_enabled=1, ocr_enabled=1,

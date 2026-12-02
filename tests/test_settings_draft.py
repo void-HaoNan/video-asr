@@ -52,6 +52,94 @@ class SettingsDraftTest(unittest.TestCase):
         self.assertEqual(probe.call_args.args[1]["api_key"], "draft-key")
         self.assertFalse(db.has_setting("asr_doubao_key"))
 
+    def test_asr_test_uses_environment_key_like_real_execution(self):
+        values = {"asr_backend": "doubao"}
+        with mock.patch.dict(os.environ, {"DOUBAO_API_KEY": "env-doubao-key"}), \
+                mock.patch.object(main.pipeline, "load_config", return_value={"asr": {}}), \
+                mock.patch.object(asr_backends, "doubao_submit_probe") as probe:
+            result = main.test_asr(main.SettingsReq(values=values))
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(probe.call_args.args[1]["api_key"], "env-doubao-key")
+        self.assertFalse(db.has_setting("asr_doubao_key"))
+
+    def test_asr_test_empty_or_masked_draft_uses_saved_key(self):
+        db.save_settings({"asr_doubao_key": "saved-doubao-key"})
+        for draft in ("", "saved-***-key"):
+            with self.subTest(draft=draft), \
+                    mock.patch.dict(os.environ, {"DOUBAO_API_KEY": ""}), \
+                    mock.patch.object(main.pipeline, "load_config", return_value={"asr": {}}), \
+                    mock.patch.object(asr_backends, "doubao_submit_probe") as probe:
+                result = main.test_asr(main.SettingsReq(values={"asr_doubao_key": draft}))
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(probe.call_args.args[1]["api_key"], "saved-doubao-key")
+
+    def test_asr_test_clear_draft_ignores_saved_key(self):
+        db.save_settings({"asr_doubao_key": "saved-doubao-key"})
+        with mock.patch.dict(os.environ, {"DOUBAO_API_KEY": ""}), \
+                mock.patch.object(main.pipeline, "load_config", return_value={"asr": {}}), \
+                mock.patch.object(asr_backends, "doubao_submit_probe") as probe:
+            result = main.test_asr(main.SettingsReq(values={"asr_doubao_key": "__CLEAR__"}))
+        self.assertFalse(result["ok"])
+        self.assertIn("未配置", result["error"])
+        probe.assert_not_called()
+        self.assertEqual(db.get_setting("asr_doubao_key"), "saved-doubao-key")
+
+    def test_asr_test_clear_draft_falls_back_to_environment_key(self):
+        db.save_settings({"asr_doubao_key": "saved-doubao-key"})
+        with mock.patch.dict(os.environ, {"DOUBAO_API_KEY": "env-doubao-key"}), \
+                mock.patch.object(main.pipeline, "load_config", return_value={"asr": {}}), \
+                mock.patch.object(asr_backends, "doubao_submit_probe") as probe:
+            result = main.test_asr(main.SettingsReq(values={"asr_doubao_key": "__CLEAR__"}))
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(probe.call_args.args[1]["api_key"], "env-doubao-key")
+
+    def test_summary_test_secret_draft_matches_save_semantics(self):
+        db.save_settings({"api_key": "saved-summary-key"})
+        resolved = []
+
+        def fake_call(messages, timeout=None, json_mode=True, config=None):
+            resolved.append(main.llm_summary._resolve_config(config)[1])
+            return "可用", "m", "p"
+
+        cases = (
+            ({"api_key": ""}, "saved-summary-key"),
+            ({"api_key": "saved-***-key"}, "saved-summary-key"),
+            ({"api_key": "__CLEAR__"}, ""),
+        )
+        with mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": ""}), \
+                mock.patch.object(main.llm_summary, "_call_llm", side_effect=fake_call):
+            for draft, expected in cases:
+                with self.subTest(draft=draft):
+                    result = main.test_settings(main.SettingsReq(values=draft))
+                    self.assertTrue(result["ok"], result)
+                    self.assertEqual(resolved[-1], expected)
+        self.assertEqual(db.get_setting("api_key"), "saved-summary-key")
+
+    def test_vision_test_secret_draft_matches_save_semantics(self):
+        db.save_settings({"vision_api_base": "https://vision.example.com/v1",
+                          "vision_api_key": "saved-vision-key"})
+        resolved = []
+
+        def fake_test(conf):
+            resolved.append(main.vision_understanding._api_key(conf))
+            return "OK", "vision-model"
+
+        cases = (
+            ({"vision_api_key": ""}, "", "saved-vision-key"),
+            ({"vision_api_key": "saved-***-key"}, "", "saved-vision-key"),
+            ({"vision_api_key": "__CLEAR__"}, "", ""),
+            ({"vision_api_key": "__CLEAR__"}, "env-vision-key", "env-vision-key"),
+        )
+        with mock.patch.object(main.vision_understanding, "test_connection",
+                               side_effect=fake_test):
+            for draft, env_key, expected in cases:
+                with self.subTest(draft=draft, env_key=env_key), \
+                        mock.patch.dict(os.environ, {"VISION_API_KEY": env_key}):
+                    result = main.test_vision(main.SettingsReq(values=draft))
+                    self.assertTrue(result["ok"], result)
+                    self.assertEqual(resolved[-1], expected)
+        self.assertEqual(db.get_setting("vision_api_key"), "saved-vision-key")
+
     def test_vision_test_uses_draft_without_persisting(self):
         values = {"vision_api_base": "https://vision.example.com/v1",
                   "vision_model": "vision-draft", "vision_api_key": "draft-key"}
@@ -186,6 +274,29 @@ class ModelsEndpointTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": "sk-env"}):
             result, urlopen = self._call(
                 {"api_base": "https://api.example.com/v1", "api_key": ""},
+                _FakeModelsResponse({"data": [{"id": "env-model"}]}))
+
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(urlopen.call_args.args[0].get_header("Authorization"),
+                         "Bearer sk-env")
+
+    def test_models_clear_draft_does_not_fall_back_to_saved_key(self):
+        db.save_settings({"api_base": "https://saved.example.com/v1",
+                          "api_key": "sk-saved-secret"})
+        with mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": ""}):
+            result, urlopen = self._call({"api_key": "__CLEAR__"})
+
+        self.assertFalse(result["ok"])
+        self.assertIn("未配置", result["error"])
+        urlopen.assert_not_called()
+        self.assertEqual(db.get_setting("api_key"), "sk-saved-secret")
+
+    def test_models_clear_draft_falls_back_to_environment_key(self):
+        db.save_settings({"api_base": "https://saved.example.com/v1",
+                          "api_key": "sk-saved-secret"})
+        with mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": "sk-env"}):
+            result, urlopen = self._call(
+                {"api_key": "__CLEAR__"},
                 _FakeModelsResponse({"data": [{"id": "env-model"}]}))
 
         self.assertTrue(result["ok"], result)

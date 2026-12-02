@@ -87,6 +87,31 @@ class VisualSearchTest(unittest.TestCase):
         self.assertEqual(self._items(q="优惠券", src="bogus"), [])
         self.assertEqual(self._items(q="   ", src="ocr"), [])
 
+    def test_like_wildcards_are_matched_literally(self):
+        """% / _ / 反斜杠必须按字面值匹配，不能当 LIKE 通配符。"""
+        db.append_segment(self.vid, {"start": 20.0, "end": 21.0, "text": "折扣 100% 命中"}, 1)
+        db.append_segment(self.vid, {"start": 21.0, "end": 22.0, "text": "1000 次播放"}, 2)
+        db.append_segment(self.vid, {"start": 30.0, "end": 31.0, "text": "snake_case 命名"}, 3)
+        db.append_segment(self.vid, {"start": 31.0, "end": 32.0, "text": "snakeXcase 命名"}, 4)
+        db.append_segment(self.vid, {"start": 40.0, "end": 41.0, "text": "反斜杠 \\ 路径"}, 5)
+
+        def starts(query):
+            return [it["start"] for it in self._items(q=query, vid=self.vid, src="asr")]
+
+        self.assertEqual(starts("100%"), [20.0])
+        self.assertEqual(starts("%"), [20.0])
+        self.assertEqual(starts("_"), [30.0])
+        self.assertEqual(starts("snake_case"), [30.0])
+        self.assertEqual(starts("\\"), [40.0])
+
+    def test_like_escaping_applies_to_ocr_visual_and_all_scopes(self):
+        db.save_ocr(self.vid, [{"start": 50.0, "end": 51.0, "text": "公式 a_b", "score": 0.7}])
+        db.save_visual(self.other, [{"start": 52.0, "end": 53.0, "text": "画面 50% 折扣"}])
+
+        self.assertEqual([it["text"] for it in self._items(q="a_b", src="ocr")], ["公式 a_b"])
+        self.assertEqual([it["start"] for it in self._items(q="%", src="visual")], [52.0])
+        self.assertEqual([it["start"] for it in self._items(q="%", src="all")], [52.0])
+
 
 if __name__ == "__main__":
     unittest.main()

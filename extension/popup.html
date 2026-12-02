@@ -14,7 +14,7 @@
   </header>
   <section class="card">
     <label class="field-label" for="preset">处理方式</label>
-    <select id="preset" title="处理方式会保存为全局设置；重新处理只对当前视频生效。"></select>
+    <select id="preset" title="处理方式会随本次保存为全局默认设置；重新处理只对当前视频生效。"></select>
     <div id="summary" class="summary" role="status"></div>
     <div id="custom" class="custom" hidden>
       <label><input type="checkbox" id="asr" checked><span>字幕转写</span></label>
@@ -26,7 +26,7 @@
       <p class="cloud-text">画面语义转写会上传抽帧，并产生云端费用。</p>
       <label class="consent" for="visionConsent">
         <input type="checkbox" id="visionConsent">
-        <span>我已知晓本次会上传抽帧并产生云端费用</span>
+        <span>我已知晓本次会上传抽帧并产生云端费用，本次处理方式将保存为全局默认设置</span>
       </label>
     </div>
   </section>
@@ -37,8 +37,9 @@
   </div>
   <div id="status" class="status" role="status"></div>
   <button id="openConsole" class="secondary" type="button">打开视频信息提取台</button>
-  <details class="pairing card">
+  <details id="pairing" class="pairing card">
     <summary>插件配对</summary>
+    <p id="pairStatus" class="pair-hint" role="alert" hidden></p>
     <p class="hint">配对码由视频信息提取台生成；已配对后无需重复输入。</p>
     <label class="field-label" for="pairToken">配对码</label>
     <input id="pairToken" type="password" autocomplete="off">

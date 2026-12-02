@@ -8,6 +8,7 @@ import sqlite3
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -494,6 +495,120 @@ class ThumbnailCoverDecouplingTest(_CreateTestBase):
         self.assertNotIsInstance(response, main.FileResponse)
         thumb.assert_not_called()
         self.assertFalse(db.get(result["id"])["thumbnail_url"])
+
+    def _cached_cover_rel(self, vid):
+        workdir = os.path.join(self.temp.name, "work", vid)
+        os.makedirs(workdir, exist_ok=True)
+        cover_file = os.path.join(workdir, "cover.jpg")
+        with open(cover_file, "wb") as file:
+            file.write(b"jpg")
+        return os.path.relpath(cover_file, main.BASE).replace("\\", "/")
+
+    def test_cover_failure_is_negatively_cached_and_not_retried_immediately(self):
+        """失败后 24h 内不再外呼：列表反复请求封面不能反复打远端。"""
+        result = self._create_remote()
+        with mock.patch.object(main.metadata, "download_thumbnail", return_value="") as thumb:
+            self.assertNotIsInstance(main.cover(result["id"]), main.FileResponse)
+        self.assertEqual(thumb.call_count, 1)
+
+        with mock.patch.object(main.metadata, "download_thumbnail",
+                               side_effect=AssertionError("24h 内不得重试封面")) as retry:
+            self.assertNotIsInstance(main.cover(result["id"]), main.FileResponse)
+        retry.assert_not_called()
+        self.assertTrue(db.get(result["id"])["cover_failed_at"])
+
+    def test_cover_negative_cache_expires_after_24h_and_success_clears_it(self):
+        result = self._create_remote()
+        stale = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - 25 * 3600))
+        db.update(result["id"], cover_failed_at=stale)
+        rel = self._cached_cover_rel(result["id"])
+
+        with mock.patch.object(main.metadata, "download_thumbnail", return_value=rel) as thumb:
+            response = main.cover(result["id"])
+
+        self.assertIsInstance(response, main.FileResponse)
+        thumb.assert_called_once()
+        row = db.get(result["id"])
+        self.assertEqual(row["cover_path"], rel)
+        self.assertFalse(row["cover_failed_at"])
+
+
+class LegacyBilibiliSourceTest(_CreateTestBase):
+    """旧版规范化落库的 B 站 source 带 bvid/avid/id/v/list 等参数，仍须精确复用。"""
+
+    BVID = "BV1xx411c7mD"
+    OTHER = "BV1xx411c7mE"
+    CLEAN = "https://www.bilibili.com/video/" + BVID + "?p=1"
+    LEGACY = ("https://www.bilibili.com/video/" + BVID +
+              "?bvid=" + BVID + "&avid=123&id=456&v=789&list=PL1&p=1&vd_source=abc")
+    RAW = ("https://www.bilibili.com/video/" + BVID +
+           "?bvid=" + BVID + "&spm_id_from=333.999&p=1")
+
+    def _bili_meta(self):
+        return {"source": self.CLEAN, "platform": "bilibili", "title": "解析标题",
+                "author": "", "tags": [], "thumbnail_url": "", "duration": 0.0}
+
+    def test_legacy_bilibili_source_is_reused_without_duplicate(self):
+        vid = self._seed(source=self.LEGACY, platform="bilibili")
+
+        with mock.patch.object(main.metadata, "parse",
+                               side_effect=AssertionError("历史 source 复用不得解析")) as parse, \
+                mock.patch.object(main.worker, "submit") as submit:
+            result = main.create(main.CreateReq(url=self.RAW))
+
+        self.assertTrue(result["reused"])
+        self.assertEqual(result["id"], vid)
+        self.assertEqual(result["platform"], "bilibili")
+        parse.assert_not_called()
+        submit.assert_not_called()
+        rows = db.list_videos()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["source"], self.LEGACY)  # 保留唯一索引与原行
+
+    def test_legacy_match_is_exact_identity_not_substring(self):
+        legacy_other = ("https://www.bilibili.com/video/" + self.OTHER +
+                        "?bvid=" + self.OTHER + "&list=" + self.BVID)
+        other_vid = self._seed(source=legacy_other, platform="bilibili")
+        submitted = []
+        with mock.patch.object(main.metadata, "parse",
+                               return_value=self._bili_meta()) as parse, \
+                mock.patch.object(main.metadata, "download_thumbnail", return_value=""), \
+                mock.patch.object(main.worker, "submit",
+                                  side_effect=self._submit_recorder(submitted)):
+            result = main.create(main.CreateReq(url=self.RAW))
+        self.vids.append(result["id"])
+
+        self.assertFalse(result.get("reused", False))
+        self.assertNotEqual(result["id"], other_vid)
+        parse.assert_called_once()
+        self.assertEqual(len(db.list_videos()), 2)
+
+    def test_legacy_different_part_is_not_reused(self):
+        vid = self._seed(source=self.LEGACY.replace("p=1", "p=2"), platform="bilibili")
+        with mock.patch.object(main.metadata, "parse",
+                               return_value=self._bili_meta()), \
+                mock.patch.object(main.metadata, "download_thumbnail", return_value=""), \
+                mock.patch.object(main.worker, "submit"):
+            result = main.create(main.CreateReq(url=self.RAW))
+        self.vids.append(result["id"])
+
+        self.assertFalse(result.get("reused", False))
+        self.assertNotEqual(result["id"], vid)
+
+    def test_force_rebuild_reuses_legacy_row(self):
+        vid = self._seed(source=self.LEGACY, platform="bilibili")
+        submitted = []
+        with mock.patch.object(main.metadata, "parse", return_value=self._bili_meta()), \
+                mock.patch.object(main.metadata, "download_thumbnail", return_value=""), \
+                mock.patch.object(main.worker, "submit",
+                                  side_effect=self._submit_recorder(submitted)):
+            result = main.create(main.CreateReq(url=self.RAW, force=True))
+
+        self.assertEqual(result["id"], vid)
+        self.assertFalse(result.get("reused", False))
+        self.assertEqual(db.get(vid)["status"], "pending")
+        self.assertEqual(submitted, [vid])
+        self.assertEqual(len(db.list_videos()), 1)
 
 
 class NormalizationHelperTest(unittest.TestCase):

@@ -61,13 +61,19 @@ async function request(path, method, body, authenticate = true, timeoutMs = TIME
     }
     const response = await fetch(SERVER + path, requestInit);
     const result = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(httpError(response.status, result.detail));
+    if (!response.ok) {
+      const error = new Error(httpError(response.status, result.detail));
+      error.status = response.status;
+      throw error;
+    }
     return result;
   } catch (error) {
     if (error && error.name === "AbortError") {
       throw new Error(timedOut ? ERROR_TEXT.timeout : ERROR_TEXT.canceled);
     }
-    throw new Error(mapError(error));
+    const mapped = new Error(mapError(error));
+    if (error && error.status) mapped.status = error.status;
+    throw mapped;
   } finally {
     clearTimeout(timer);
   }
@@ -130,7 +136,9 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage)
         sendResponse({ok: true, result});
       } catch (error) {
         setBadge("ERR");
-        sendResponse({ok: false, error: mapError(error)});
+        const reply = {ok: false, error: mapError(error)};
+        if (error && error.status) reply.status = error.status;
+        sendResponse(reply);
       }
     })();
     return true;

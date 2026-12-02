@@ -10,6 +10,7 @@ import queue
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -108,6 +109,20 @@ class DbUpdateTest(_ApiTestBase):
                                    source=f"local://pause-{self.id()}-{status}")
                 db.update(vid, status=status, stage="不应覆盖")
                 self.assertEqual(db.get(vid)["status"], "paused")
+
+    def test_pause_blocks_final_done_stage_progress_and_finished_at(self):
+        vid = self._create(status="processing")
+        db.update(vid, stage="整理结果中", progress=90)
+        db.update(vid, status="paused")
+
+        db.update(vid, status="done", stage="", progress=100,
+                  finished_at="2099-01-01 00:00:00")
+
+        v = db.get(vid)
+        self.assertEqual(v["status"], "paused")
+        self.assertEqual(v["stage"], "整理结果中")
+        self.assertEqual(v["progress"], 90)
+        self.assertIsNone(v["finished_at"])
 
     def test_update_force_status_bypasses_pause_protection(self):
         vid = self._create(status="paused")
@@ -542,6 +557,77 @@ class AutoSummaryEventTest(_ApiTestBase):
 
 
 class SummarySnapshotTest(_ApiTestBase):
+    def _snapshot_payloads(self, vid, **params):
+        request = mock.Mock()
+        request.is_disconnected = mock.AsyncMock(return_value=True)
+
+        async def collect():
+            response = await main.video_events(vid, request, **params)
+            return [chunk async for chunk in response.body_iterator]
+
+        chunks = asyncio.run(collect())
+        return [json.loads(line[6:]) for chunk in chunks
+                for line in chunk.splitlines() if line.startswith("data: ")]
+
+    def test_snapshot_stream_id_changes_after_restart_so_old_cursor_is_reset(self):
+        """服务重启后 seq 归零；进程级 stream_id 变化让网页代理重置旧游标。"""
+        vid = self._create(status="processing")
+        events.publish(vid, {"type": "stage", "stage": "旧进程事件"})
+        first = self._snapshot_payloads(vid)[0]
+        self.assertEqual(first["type"], "snapshot")
+        self.assertTrue(first["stream_id"])
+        self.assertEqual(first["stream_id"], events.STREAM_ID)
+        old_seq = first["seq"]
+
+        # 模拟服务重启：进程内缓存与序号都归零，新事件序号会小于旧游标
+        with events._lock:
+            events._recent.pop(vid, None)
+            events._seq.pop(vid, None)
+        events.publish(vid, {"type": "stage", "stage": "新进程事件"})
+        self.assertLessEqual(events.recent(vid)[-1]["seq"], old_seq)
+
+        with mock.patch.object(events, "STREAM_ID", "restarted-process"):
+            second = self._snapshot_payloads(vid, after=old_seq)[0]
+
+        self.assertEqual(second["stream_id"], "restarted-process")
+        self.assertNotEqual(second["stream_id"], first["stream_id"])
+        self.assertLessEqual(second["seq"], old_seq)
+
+    def test_reconnect_with_cursor_ahead_of_current_seq_replays_new_process_events(self):
+        """旧进程的 after 游标大于本进程 current_seq 时，必须按 0 补发本进程事件。"""
+        vid = self._create(status="processing")
+        events.publish(vid, {"type": "ready", "duration": 12, "title": "新进程标题"})
+        events.publish(vid, {"type": "extras", "progress": 96})
+
+        payloads = self._snapshot_payloads(
+            vid, after=events.current_seq(vid) + 50)
+        types = [payload["type"] for payload in payloads]
+        self.assertEqual(types[0], "snapshot")
+        self.assertIn("ready", types)
+        self.assertIn("extras", types)
+
+    def test_reconnect_with_foreign_stream_id_replays_from_zero(self):
+        """客户端带上旧进程 stream_id 时，即使 after 游标看似已到末尾也要重放。"""
+        vid = self._create(status="processing")
+        events.publish(vid, {"type": "ready", "duration": 12, "title": "新进程标题"})
+        events.publish(vid, {"type": "extras", "progress": 96})
+
+        payloads = self._snapshot_payloads(
+            vid, after=events.current_seq(vid), stream_id="previous-process")
+        types = [payload["type"] for payload in payloads]
+        self.assertEqual(types[0], "snapshot")
+        self.assertIn("ready", types)
+        self.assertIn("extras", types)
+
+    def test_reconnect_with_matching_stream_id_does_not_replay_old_events(self):
+        """兼容可选 stream_id：同一进程且游标已到末尾时不重复补发。"""
+        vid = self._create(status="processing")
+        events.publish(vid, {"type": "ready", "duration": 12, "title": "标题"})
+
+        payloads = self._snapshot_payloads(
+            vid, after=events.current_seq(vid), stream_id=events.STREAM_ID)
+        self.assertEqual([payload["type"] for payload in payloads], ["snapshot"])
+
     def test_sse_first_frame_contains_current_video_and_summary_state(self):
         vid = self._create(status="done")
         db.update(vid, stage="已完成", progress=100)
@@ -564,6 +650,153 @@ class SummarySnapshotTest(_ApiTestBase):
         self.assertEqual(payloads[0]["progress"], 100)
         self.assertEqual(payloads[0]["summary"]["status"], "done")
         self.assertEqual(payloads[0]["summary"]["started_at"], "2026-11-29 10:00:00")
+
+
+class AsyncSubscriptionTest(_ApiTestBase):
+    def test_async_queue_drops_oldest_keeps_newest_and_unsubscribes_cleanly(self):
+        vid = self._create(status="processing")
+
+        async def scenario():
+            q = events.subscribe_async(vid)
+            self.assertIsInstance(q, asyncio.Queue)
+            for i in range(events.MAX_QUEUE + 5):
+                events.publish(vid, {"type": "stage", "stage": str(i)})
+            await asyncio.sleep(0)
+
+            received = []
+            while not q.empty():
+                received.append(q.get_nowait())
+
+            events.unsubscribe(vid, q)
+            self.assertFalse(events._async_subs.get(vid))
+            events.publish(vid, {"type": "stage", "stage": "after-unsubscribe"})
+            await asyncio.sleep(0)
+            self.assertTrue(q.empty())
+            return received
+
+        received = asyncio.run(scenario())
+        stages = [item["stage"] for item in received]
+        self.assertEqual(len(stages), events.MAX_QUEUE)
+        self.assertEqual(stages[0], "5")
+        self.assertEqual(stages[-1], str(events.MAX_QUEUE + 4))
+        self.assertEqual(len(set(stages)), len(stages))
+
+    def test_sync_subscribe_still_receives_publish_and_unsubscribes(self):
+        vid = self._create(status="processing")
+        q = events.subscribe(vid)
+        try:
+            events.publish(vid, {"type": "stage", "stage": "同步订阅"})
+            self.assertEqual(q.get_nowait()["stage"], "同步订阅")
+        finally:
+            events.unsubscribe(vid, q)
+        self.assertFalse(events._subs.get(vid))
+
+
+class LiveEventStreamTest(_ApiTestBase):
+    @staticmethod
+    def _request(disconnected=False):
+        request = mock.Mock()
+        request.is_disconnected = mock.AsyncMock(return_value=disconnected)
+        return request
+
+    @staticmethod
+    def _payload(chunk):
+        return json.loads(chunk.split("data: ", 1)[1])
+
+    def test_live_event_arrives_from_worker_thread_without_to_thread(self):
+        vid = self._create(status="processing")
+        request = self._request()
+        worker = threading.Thread(
+            target=events.publish,
+            args=(vid, {"type": "stage", "stage": "实时事件"}),
+            daemon=True,
+        )
+
+        async def scenario():
+            response = await main.video_events(vid, request)
+            stream = response.body_iterator
+            try:
+                await stream.__anext__()        # snapshot
+                start = time.monotonic()
+                with mock.patch.object(
+                        asyncio, "to_thread",
+                        side_effect=AssertionError("SSE 不应再使用 asyncio.to_thread")):
+                    pending = asyncio.ensure_future(stream.__anext__())
+                    # 让生成器先进入实时等待，避免事件落进快照后的补发窗口。
+                    await asyncio.sleep(0.05)
+                    worker.start()
+                    chunk = await asyncio.wait_for(pending, 2)
+                return chunk, time.monotonic() - start
+            finally:
+                await stream.aclose()
+
+        chunk, elapsed = asyncio.run(scenario())
+        worker.join(5)
+        self.assertFalse(worker.is_alive())
+        payload = self._payload(chunk)
+        self.assertEqual((payload["type"], payload["stage"]), ("stage", "实时事件"))
+        self.assertLess(elapsed, 1.5)
+
+    def test_idle_stream_emits_ping_without_thread_offload(self):
+        vid = self._create(status="processing")
+        request = self._request()
+
+        async def scenario():
+            response = await main.video_events(vid, request)
+            stream = response.body_iterator
+            try:
+                await stream.__anext__()        # snapshot
+                start = time.monotonic()
+                with mock.patch.object(
+                        asyncio, "to_thread",
+                        side_effect=AssertionError("SSE 不应再使用 asyncio.to_thread")):
+                    chunk = await asyncio.wait_for(stream.__anext__(), 3)
+                return chunk, time.monotonic() - start
+            finally:
+                await stream.aclose()
+
+        chunk, elapsed = asyncio.run(scenario())
+        self.assertEqual(chunk, ": ping\n\n")
+        self.assertGreaterEqual(elapsed, 0.5)
+
+    def test_terminal_summary_frame_closes_stream(self):
+        vid = self._create(status="done")
+        request = self._request()
+
+        async def scenario():
+            response = await main.video_events(vid, request)
+            stream = response.body_iterator
+            try:
+                await stream.__anext__()        # snapshot
+                asyncio.get_running_loop().call_later(
+                    0.05, events.publish, vid,
+                    {"type": "summary", "id": vid, "status": "done", "error": ""})
+                chunk = await asyncio.wait_for(stream.__anext__(), 2)
+                with self.assertRaises(StopAsyncIteration):
+                    await asyncio.wait_for(stream.__anext__(), 2)
+                return chunk
+            finally:
+                await stream.aclose()
+
+        payload = self._payload(asyncio.run(scenario()))
+        self.assertEqual((payload["type"], payload["status"]), ("summary", "done"))
+
+    def test_stream_deadline_uses_monotonic_clock(self):
+        vid = self._create(status="processing")
+        request = self._request()
+
+        async def scenario():
+            with mock.patch.object(
+                    main.time, "time",
+                    side_effect=AssertionError("SSE deadline 不应使用墙钟")):
+                with mock.patch.object(main.time, "monotonic",
+                                       side_effect=[100.0, 500.0]):
+                    response = await main.video_events(vid, request)
+                    return [chunk async for chunk in response.body_iterator]
+
+        chunks = asyncio.run(scenario())
+        self.assertEqual(len(chunks), 1)
+        self.assertIn('"type":"snapshot"', chunks[0])
 
 
 class RemovedRouteTest(unittest.TestCase):

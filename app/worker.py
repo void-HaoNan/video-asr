@@ -102,12 +102,16 @@ def _fail(vid, exc):
 
     任务已让出为 paused 时直接返回：保留 paused 与 staging，等 resume 重跑，
     不在此处标 failed（普通状态写也不能覆盖 paused）。
+
+    pipeline 已落 done（或本轮结果已完整）后异常同样直接返回：完成结果不能被
+    改写成 failed，残留的完整轮次备份也不能在这里被消费。
     """
     try:
         v = db.get(vid)
     except Exception:
         v = None
-    if v and v["status"] == "paused":
+    if v and (v["status"] == "paused" or v["status"] == "done"
+              or int(v.get("result_complete") or 0)):
         return
     msg = f"{type(exc).__name__}: {exc}"
     try:

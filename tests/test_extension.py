@@ -91,7 +91,13 @@ class ExtensionContractTest(unittest.TestCase):
 const assert = require('node:assert/strict');
 const sites = require('./extension/sites.js');
 assert.equal(sites.canonicalize('https://www.bilibili.com/video/BV1xx411c7mD/?spm_id_from=333&p=2'), 'https://www.bilibili.com/video/BV1xx411c7mD?p=2');
+assert.equal(sites.canonicalize('https://www.bilibili.com/video/BV1xx411c7mD?bvid=BV1xx411c7mD&avid=170001&id=7&v=xyz&p=2&t=9'), 'https://www.bilibili.com/video/BV1xx411c7mD?p=2&t=9');
 assert.equal(sites.canonicalize('https://www.bilibili.com/video/av170001?p=3&share_source=copy'), 'https://www.bilibili.com/video/av170001?p=3');
+assert.equal(sites.canonicalize('https://www.bilibili.com/video/BV1xx411c7mD?p=&t=42&v='), 'https://www.bilibili.com/video/BV1xx411c7mD?t=42');
+assert.equal(sites.canonicalize('https://www.bilibili.com/list/watchlater?bvid=BV1xx411c7mD&p=3'), 'https://www.bilibili.com/video/BV1xx411c7mD?p=3');
+assert.equal(sites.canonicalize('https://search.bilibili.com/all?keyword=BV1xx411c7mD&page=2'), '');
+assert.equal(sites.canonicalize('https://www.bilibili.com/search?keyword=BV1xx411c7mD'), '');
+assert.equal(sites.canonicalize('https://www.bilibili.com/search?bvid=BV1xx411c7mD'), '');
 assert.equal(sites.canonicalize('https://v.douyin.com/iRNBho6/?utm_source=copy'), 'https://v.douyin.com/iRNBho6');
 assert.equal(sites.canonicalize('https://www.douyin.com/jingxuan?modal_id=7345678901234567890'), 'https://www.douyin.com/video/7345678901234567890');
 assert.equal(sites.canonicalize('https://www.youtube.com/shorts/abc123?feature=share'), 'https://www.youtube.com/watch?v=abc123');
@@ -198,6 +204,10 @@ class ExtensionNamingContractTest(unittest.TestCase):
         self.assertIn("画面语义转写会上传抽帧，并产生云端费用。", self.html)
         self.assertIn("画面语义转写会把视频抽帧上传到所配置的云端模型，并产生费用。", self.popup)
 
+    def test_vision_consent_names_this_run_and_the_saved_global_default(self):
+        self.assertIn("本次处理方式将保存为全局默认设置", self.html)
+        self.assertIn("本次处理方式将保存为全局默认设置", self.popup)
+
     def test_console_pairing_and_reprocess_wording_is_normalized(self):
         self.assertIn(">打开视频信息提取台</button>", self.html)
         self.assertIn("<summary>插件配对</summary>", self.html)
@@ -272,7 +282,7 @@ class BrandIconContractTest(unittest.TestCase):
                 top = img.getpixel((w // 2, 0))
                 self.assertGreater(top[3], 200, "徽章顶边应不透明")
                 self.assertGreater(top[2], top[0] + 40, "徽章底色应为蓝色")
-                pixels = list(img.getdata())
+                pixels = list(img.get_flattened_data())
                 white = sum(1 for r, g, b, a in pixels
                             if r > 240 and g > 240 and b > 240 and a > 200)
                 blue = sum(1 for r, g, b, a in pixels
@@ -405,7 +415,7 @@ class PopupVisualContractTest(unittest.TestCase):
     def test_markup_groups_content_into_cards_without_inline_styles(self):
         self.assertIn('class="card head"', self.html)
         self.assertIn('<section class="card">', self.html)
-        self.assertIn('<details class="pairing card">', self.html)
+        self.assertIn('<details id="pairing" class="pairing card">', self.html)
         self.assertIn('class="actions"', self.html)
         self.assertIn('class="pairing-actions"', self.html)
         self.assertIn('class="field-label" for="preset"', self.html)

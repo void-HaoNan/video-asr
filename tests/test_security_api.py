@@ -9,8 +9,11 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
+import urllib.request
+import http.server
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -19,6 +22,7 @@ for path in (ROOT, os.path.join(ROOT, "app")):
         sys.path.insert(0, path)
 
 import db
+import http_redirect
 import main
 import secretbox
 from starlette.datastructures import Headers
@@ -571,6 +575,43 @@ class SettingsValidationTest(_SecurityDbTest):
             self.assertTrue(result[key])
             self.assertTrue(db.get_setting(key))
 
+    def test_switch_save_rejects_all_modes_off_after_merge_and_saves_nothing(self):
+        db.save_settings({"api_key": "sk-keep"})
+        with self.assertRaises(main.HTTPException) as caught:
+            self._put({"model": "changed-model", "api_key": "__CLEAR__",
+                       "asr_enabled": False, "ocr_enabled": False,
+                       "vision_enabled": False})
+        self.assertEqual(caught.exception.status_code, 400)
+        self.assertIn("不能同时关闭", caught.exception.detail)
+        self.assertEqual(db.get_setting("model"), db.DEFAULT_SETTINGS["model"])
+        self.assertEqual(db.get_setting("api_key"), "sk-keep")
+        self.assertTrue(db.get_setting("asr_enabled"))
+        self.assertTrue(db.get_setting("ocr_enabled"))
+        self.assertFalse(db.get_setting("vision_enabled"))
+        self.assertEqual(db.get_setting("task_preset"), "asr_ocr")
+
+    def test_partial_switch_save_cannot_close_the_last_mode(self):
+        # 先保存一个只剩画面语义开启的合法组合，再用部分字段关掉最后一项。
+        self._put({"asr_enabled": False, "ocr_enabled": False,
+                   "vision_enabled": True, "diarization_enabled": False})
+        with self.assertRaises(main.HTTPException) as caught:
+            self._put({"vision_enabled": False})
+        self.assertEqual(caught.exception.status_code, 400)
+        self.assertTrue(db.get_setting("vision_enabled"))
+        self.assertFalse(db.get_setting("asr_enabled"))
+        self.assertFalse(db.get_setting("ocr_enabled"))
+
+    def test_switch_save_rejects_diarization_without_asr_after_merge(self):
+        with self.assertRaises(main.HTTPException) as caught:
+            self._put({"model": "changed-model", "asr_enabled": False,
+                       "diarization_enabled": True})
+        self.assertEqual(caught.exception.status_code, 400)
+        self.assertIn("不能启用说话人分离", caught.exception.detail)
+        self.assertEqual(db.get_setting("model"), db.DEFAULT_SETTINGS["model"])
+        self.assertTrue(db.get_setting("asr_enabled"))
+        self.assertFalse(db.get_setting("diarization_enabled"))
+        self.assertEqual(db.get_setting("task_preset"), "asr_ocr")
+
     def test_switch_save_derives_task_preset(self):
         self._put({"asr_enabled": False, "ocr_enabled": True,
                    "vision_enabled": True, "diarization_enabled": False})
@@ -603,6 +644,116 @@ class SettingsValidationTest(_SecurityDbTest):
         self.assertEqual(db.get_setting("asr_doubao_key"), "dk-original")
         self._put({"api_key": "__CLEAR__"})
         self.assertFalse(db.has_setting("api_key"))
+
+
+class SettingsAtomicityTest(_SecurityDbTest):
+    def _legacy_invalid_options(self):
+        """模拟历史库里的非法组合：四项全关，且与 task_preset=custom 同时存在。"""
+        db.save_settings({"asr_enabled": False, "ocr_enabled": False,
+                          "vision_enabled": False, "diarization_enabled": False,
+                          "task_preset": "custom", "api_key": "sk-legacy",
+                          "model": "legacy-model"})
+
+    def test_legacy_invalid_options_do_not_block_unrelated_save(self):
+        self._legacy_invalid_options()
+
+        result = self._put({"model": "new-model"})
+        self.assertEqual(result["model"], "new-model")
+
+        self._put({"api_key": "__CLEAR__"})
+        self.assertFalse(db.has_setting("api_key"))
+        self.assertEqual(db.get_setting("model"), "new-model")
+
+        # 但只要请求本身触及组合，仍然必须拦截，历史库不能被“放行”成新写入。
+        with self.assertRaises(main.HTTPException) as caught:
+            self._put({"ocr_enabled": False})
+        self.assertEqual(caught.exception.status_code, 400)
+        self.assertIn("不能同时关闭", caught.exception.detail)
+
+    def test_concurrent_partial_switch_saves_keep_task_preset_consistent(self):
+        entered, release = threading.Event(), threading.Event()
+        real_save = db.save_settings
+        results, errors = [], []
+
+        def slow_save(values):
+            if values.get("model") == "slow-branch":
+                entered.set()
+                release.wait(5)
+            return real_save(values)
+
+        def request(values):
+            try:
+                results.append(main.put_settings(main.SettingsReq(values=values)))
+            except Exception as exc:      # noqa: BLE001 - 测试需要收集 HTTPException
+                errors.append(exc)
+
+        slow = threading.Thread(target=request, args=(
+            {"ocr_enabled": False, "model": "slow-branch"},))
+        fast = threading.Thread(target=request, args=({"vision_enabled": True},))
+        fast_started = False
+        with mock.patch.object(db, "save_settings", side_effect=slow_save):
+            slow.start()
+            try:
+                self.assertTrue(entered.wait(5), "慢保存未进入")
+                fast.start()
+                fast_started = True
+                time.sleep(0.3)       # 无锁时 fast 会在 slow 落库前完成
+            finally:
+                release.set()
+            slow.join(10)
+            if fast_started:
+                fast.join(10)
+
+        self.assertFalse(slow.is_alive() or (fast_started and fast.is_alive()),
+                         "并发保存未在 10s 内结束")
+        self.assertEqual(errors, [])
+        switches = {key: db.get_setting(key) for key in db.OPTION_KEYS}
+        self.assertEqual(switches, {"asr_enabled": True, "ocr_enabled": False,
+                                    "vision_enabled": True, "diarization_enabled": False})
+        self.assertEqual(db.get_setting("task_preset"), db.preset_for_options(switches))
+
+    def test_concurrent_clear_and_key_save_are_serializable(self):
+        db.save_settings({"api_key": "sk-old", "model": "base-model"})
+        entered, release = threading.Event(), threading.Event()
+        real_clear = db.clear_setting
+        errors = []
+
+        def slow_clear(key):
+            real_clear(key)
+            if key == "api_key":
+                entered.set()
+                release.wait(5)
+
+        def request(values):
+            try:
+                main.put_settings(main.SettingsReq(values=values))
+            except Exception as exc:      # noqa: BLE001 - 测试需要收集 HTTPException
+                errors.append(exc)
+
+        clearing = threading.Thread(target=request, args=(
+            {"api_key": "__CLEAR__", "model": "clear-branch"},))
+        saving = threading.Thread(target=request, args=(
+            {"api_key": "sk-new", "model": "key-branch"},))
+        saving_started = False
+        with mock.patch.object(db, "clear_setting", side_effect=slow_clear):
+            clearing.start()
+            try:
+                self.assertTrue(entered.wait(5), "密钥清除未进入")
+                saving.start()
+                saving_started = True
+                time.sleep(0.3)       # 无锁时另一个请求会插进清除与落库之间
+            finally:
+                release.set()
+            clearing.join(10)
+            if saving_started:
+                saving.join(10)
+
+        self.assertFalse(clearing.is_alive() or (saving_started and saving.is_alive()),
+                         "并发保存未在 10s 内结束")
+        self.assertEqual(errors, [])
+        final = (db.get_setting("api_key"), db.get_setting("model"))
+        # 只能是某一个请求的完整结果，不允许“清密钥”和“慢分支模型”混搭。
+        self.assertIn(final, [("", "clear-branch"), ("sk-new", "key-branch")])
 
 
 class ProviderApiSecurityTest(_SecurityDbTest):
@@ -640,6 +791,209 @@ class ProviderApiSecurityTest(_SecurityDbTest):
         self.assertFalse(result["ok"])
         self.assertNotIn("sk-echoed-secret", json.dumps(result, ensure_ascii=False))
 
+    @staticmethod
+    def _redirect(url, location, code=302):
+        return urllib.error.HTTPError(
+            url, code, "Found", {"Location": location}, io.BytesIO(b""))
+
+    def test_models_refuses_cross_host_redirect_without_reusing_key(self):
+        error = self._redirect("https://api.example.com/v1/models",
+                               "https://evil.example.com/v1/models")
+        with mock.patch.object(main.urllib.request, "urlopen", side_effect=error) as urlopen:
+            result = main.list_models(main.SettingsReq(values={
+                "api_base": "https://api.example.com/v1",
+                "api_key": "sk-draft"}))
+
+        self.assertFalse(result["ok"])
+        self.assertIn("重定向", result["error"])
+        self.assertEqual(urlopen.call_count, 1)
+        request = urlopen.call_args.args[0]
+        self.assertEqual(request.get_header("Authorization"), "Bearer sk-draft")
+        # urllib 默认会把 Authorization 复制到重定向请求；redirect_dict 预置必须
+        # 让任何 3xx 在库内部直接失败，确保没有第二跳外发。
+        self.assertGreaterEqual(len(request.redirect_dict), 10)
+
+    def test_models_follows_same_origin_redirect_with_key(self):
+        error = self._redirect("https://api.example.com/v1/models",
+                               "https://api.example.com/v2/models")
+        response = mock.MagicMock()
+        response.read.return_value = b'{"data":[{"id":"m1"}]}'
+        with mock.patch.object(main.urllib.request, "urlopen",
+                               side_effect=[error, response]) as urlopen:
+            result = main.list_models(main.SettingsReq(values={
+                "api_base": "https://api.example.com/v1",
+                "api_key": "sk-draft"}))
+
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(urlopen.call_count, 2)
+        followed = urlopen.call_args_list[1].args[0]
+        self.assertEqual(followed.full_url, "https://api.example.com/v2/models")
+        self.assertEqual(followed.get_header("Authorization"), "Bearer sk-draft")
+
+    def test_models_uses_shared_same_origin_opener(self):
+        response = mock.MagicMock()
+        response.read.return_value = b'{"data":[{"id":"m1"}]}'
+        with mock.patch.object(http_redirect, "open_same_origin",
+                               return_value=response) as opener, \
+                mock.patch.object(main.urllib.request, "urlopen") as urlopen:
+            result = main.list_models(main.SettingsReq(values={
+                "api_base": "https://api.example.com/v1",
+                "api_key": "sk-draft"}))
+
+        self.assertTrue(result["ok"], result)
+        opener.assert_called_once()
+        self.assertEqual(opener.call_args.args[0].full_url,
+                         "https://api.example.com/v1/models")
+        urlopen.assert_not_called()
+
+    def test_models_checks_every_redirect_hop(self):
+        first = self._redirect("https://api.example.com/v1/models",
+                               "https://api.example.com/v2/models")
+        second = self._redirect("https://api.example.com/v2/models",
+                                "http://api.example.com/v3/models")
+        with mock.patch.object(main.urllib.request, "urlopen",
+                               side_effect=[first, second]) as urlopen:
+            result = main.list_models(main.SettingsReq(values={
+                "api_base": "https://api.example.com/v1",
+                "api_key": "sk-draft"}))
+
+        self.assertFalse(result["ok"])
+        self.assertIn("重定向", result["error"])
+        self.assertEqual(urlopen.call_count, 2)
+
+    def test_redirect_to_get_drops_stale_body_headers_and_host(self):
+        request = urllib.request.Request(
+            "http://127.0.0.1:9/v1/chat/completions",
+            data=b'{"model":"m"}',
+            headers={"Content-Type": "application/json",
+                     "Content-Length": "13",
+                     "Accept": "application/json"},
+            method="POST",
+        )
+        # urlopen 发送前会把这两个头塞进 unredirected_hdrs，重定向重建时必须过滤；
+        # 普通 headers 里的同名字段同样要按新 body 清掉。
+        request.add_unredirected_header("Content-Type", "application/json")
+        request.add_unredirected_header("Content-Length", "13")
+        request.add_unredirected_header("Host", "127.0.0.1:9")
+        request.add_unredirected_header("Authorization", "Bearer sk-draft")
+
+        follow = http_redirect.next_redirect_request(
+            request, "http://127.0.0.1:9/v2/chat/completions", 302)
+
+        self.assertEqual(follow.get_method(), "GET")
+        self.assertIsNone(follow.data)
+        merged = {key.lower(): value for key, value in
+                  {**follow.headers, **follow.unredirected_hdrs}.items()}
+        self.assertNotIn("content-length", merged)
+        self.assertNotIn("content-type", merged)
+        self.assertNotIn("host", merged)
+        self.assertEqual(merged.get("accept"), "application/json")
+        self.assertEqual(merged.get("authorization"), "Bearer sk-draft")
+
+    def test_same_origin_post_302_get_over_loopback_has_no_content_length(self):
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    self.rfile.read(length)
+                self.send_response(302)
+                self.send_header("Location", "/moved")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_GET(self):
+                seen.append({key.lower(): value for key, value in self.headers.items()})
+                if "content-length" in seen[-1]:
+                    body = b'{"error":"GET must not carry Content-Length"}'
+                    self.send_response(400)
+                else:
+                    body = b'{"ok":true}'
+                    self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        port = server.server_address[1]
+
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/chat/completions",
+            data=b'{"model":"m"}',
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        request.add_unredirected_header("Authorization", "Bearer sk-draft")
+        response = http_redirect.open_same_origin(request, 5)
+        try:
+            body = response.read()
+        finally:
+            response.close()
+
+        self.assertEqual(json.loads(body), {"ok": True})
+        self.assertEqual(len(seen), 1)
+        self.assertNotIn("content-length", seen[0])
+        self.assertEqual(seen[0].get("authorization"), "Bearer sk-draft")
+
+    def test_cross_port_redirect_never_reaches_second_server(self):
+        hits = []
+
+        class SecondHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                hits.append(self.path)
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        second = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SecondHandler)
+        threading.Thread(target=second.serve_forever, daemon=True).start()
+        self.addCleanup(second.server_close)
+        self.addCleanup(second.shutdown)
+        second_port = second.server_address[1]
+
+        class FirstHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    self.rfile.read(length)
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{second_port}/moved")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        first = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FirstHandler)
+        threading.Thread(target=first.serve_forever, daemon=True).start()
+        self.addCleanup(first.server_close)
+        self.addCleanup(first.shutdown)
+        first_port = first.server_address[1]
+
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{first_port}/v1/chat/completions",
+            data=b'{"model":"m"}',
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        request.add_unredirected_header("Authorization", "Bearer sk-draft")
+        with self.assertRaises(http_redirect.RedirectRefused):
+            http_redirect.open_same_origin(request, 5)
+
+        self.assertEqual(hits, [])
+
 
 class TaskRowOcrToggleTest(_SecurityDbTest):
     def _vid(self, **fields):
@@ -659,6 +1013,18 @@ class TaskRowOcrToggleTest(_SecurityDbTest):
         self.assertIsNone(row["ocr_enabled"])
         self.assertEqual(row["options_customized"], 0)
         self.assertEqual(db.get_setting("task_preset"), "asr")
+
+    def test_toggle_cannot_close_the_last_enabled_mode(self):
+        main.put_settings(main.SettingsReq(values={
+            "asr_enabled": False, "ocr_enabled": True,
+            "vision_enabled": False, "diarization_enabled": False}))
+        vid = self._vid()
+        with self.assertRaises(main.HTTPException) as caught:
+            main.set_ocr(vid, main.ControlReq(enabled=False))
+        self.assertEqual(caught.exception.status_code, 400)
+        self.assertIn("不能同时关闭", caught.exception.detail)
+        self.assertTrue(db.get_setting("ocr_enabled"))
+        self.assertEqual(db.get_setting("task_preset"), "custom")
 
     def test_toggle_on_customized_task_is_rejected_without_changing_global(self):
         vid = self._vid(ocr_enabled=1)
@@ -796,6 +1162,25 @@ class StreamCoverSecurityTest(_SecurityDbTest):
                         video_path=os.path.abspath(media))
         self.assertIsInstance(main.stream(vid), main.FileResponse)
 
+    def test_stream_mime_type_follows_real_extension(self):
+        """媒体响应必须使用真实扩展名对应的 MIME，不能一律 video/mp4。"""
+        cases = (
+            ("clip.mp4", "video/mp4"),
+            ("clip.mkv", "video/x-matroska"),
+            ("clip.webm", "video/webm"),
+            ("clip.mov", "video/quicktime"),
+            ("clip.ts", "video/mp2t"),
+            ("voice.mp3", "audio/mpeg"),
+            ("voice.m4a", "audio/mp4"),
+            ("voice.flac", "audio/flac"),
+        )
+        for name, expected in cases:
+            with self.subTest(name=name):
+                media = self._file("mime-" + name)
+                vid = self._vid(source=os.path.abspath(media), platform="local",
+                                video_path=os.path.abspath(media))
+                self.assertEqual(main.stream(vid).media_type, expected)
+
     def test_parse_link_rejects_malformed_url_with_400(self):
         with self.assertRaises(main.HTTPException) as caught:
             main.parse_link(main.CreateReq(url="http://[::1:bad/video"))
@@ -869,6 +1254,35 @@ class StreamCoverSecurityTest(_SecurityDbTest):
         vid = self._vid()
         resp = main.cover(vid)
         self.assertNotIsInstance(resp, main.FileResponse)
+
+    def test_cover_placeholder_escapes_platform_label(self):
+        """异常 platform 不能破坏占位 SVG（XML 解析 / 注入脚本）。"""
+        vid = self._vid(platform='<script>alert("x")</script>')
+        resp = main.cover(vid)
+        body = resp.body.decode("utf-8")
+        self.assertNotIn("<script>", body)
+        self.assertIn("&lt;script&gt;", body)
+
+
+class TaskRemovalCleanupTest(_SecurityDbTest):
+    """删除任务的磁盘清理与元数据锁释放：任何异常都不能阻断删除。"""
+
+    def _vid(self):
+        return db.create_video("local://remove-" + self.id(), "local")
+
+    def test_safe_remove_workdir_survives_commonpath_valueerror(self):
+        vid = self._vid()
+        with mock.patch("os.path.commonpath", side_effect=ValueError("different drives")):
+            removed, error = main._safe_remove_workdir(vid)
+        self.assertFalse(removed)
+        self.assertEqual(error, "路径校验未通过")
+
+    def test_remove_forgets_llm_summary_lock(self):
+        vid = self._vid()
+        with mock.patch.object(main.llm_summary, "forget_lock", create=True) as forget:
+            result = main.remove(vid)
+        self.assertTrue(result["ok"])
+        forget.assert_called_once_with(vid)
 
 
 if __name__ == "__main__":

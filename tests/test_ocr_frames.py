@@ -844,5 +844,128 @@ class InitFailureTest(_FrameContentMixin, unittest.TestCase):
         self.assertEqual(result["engines_initialized"], 1)
 
 
+class BlockContinuityTest(_FrameContentMixin, unittest.TestCase):
+    """E) 相邻同文合并只允许发生在相邻采样位置：空帧/识别失败帧必须打断块。"""
+
+    def _text_engine(self, texts):
+        def factory(**kwargs):
+            def engine(path):
+                index = int(os.path.basename(path)[6:11])
+                text = texts.get(index)
+                if text is None:
+                    return [], None
+                return [["", text, 0.9]], None
+            return engine
+        return factory
+
+    def test_empty_frame_breaks_continuity(self):
+        frames = [self._frame_file(i, f"empty{i}".encode()) for i in (1, 2, 3)]
+        texts = {1: "同一句画面文字", 2: None, 3: "同一句画面文字"}
+        result = self._run(frames, self._text_engine(texts))
+
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual([(b["start"], b["end"]) for b in result["blocks"]],
+                         [(0.0, 5.0), (10.0, 15.0)])
+        self.assertEqual([b["frames"] for b in result["blocks"]], [1, 1])
+
+    def test_failed_frame_breaks_continuity(self):
+        frames = [self._frame_file(i, f"failed{i}".encode()) for i in (1, 2, 3)]
+
+        def factory(**kwargs):
+            def engine(path):
+                if path.endswith("frame_00002.jpg"):
+                    raise RuntimeError("single frame failed")
+                return [["", "同一句画面文字", 0.9]], None
+            return engine
+
+        result = self._run(frames, factory)
+
+        self.assertEqual(result["status"], "partial")
+        self.assertIn("1 帧", result["error"])
+        self.assertEqual([(b["start"], b["end"]) for b in result["blocks"]],
+                         [(0.0, 5.0), (10.0, 15.0)])
+        self.assertEqual([b["frames"] for b in result["blocks"]], [1, 1])
+
+    def test_low_confidence_only_frame_breaks_continuity(self):
+        frames = [self._frame_file(i, f"low{i}".encode()) for i in (1, 2, 3)]
+
+        def factory(**kwargs):
+            def engine(path):
+                if path.endswith("frame_00002.jpg"):
+                    return [["", "同一句画面文字", 0.10]], None
+                return [["", "同一句画面文字", 0.9]], None
+            return engine
+
+        result = self._run(frames, factory)
+
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual([(b["start"], b["end"]) for b in result["blocks"]],
+                         [(0.0, 5.0), (10.0, 15.0)])
+
+    def test_adjacent_same_text_still_merges(self):
+        frames = [self._frame_file(i, f"merge{i}".encode()) for i in (1, 2, 3)]
+        texts = {i: "连续三帧同一文字" for i in (1, 2, 3)}
+        result = self._run(frames, self._text_engine(texts))
+
+        self.assertEqual(len(result["blocks"]), 1)
+        block = result["blocks"][0]
+        self.assertEqual((block["start"], block["end"], block["frames"]), (0.0, 15.0, 3))
+
+
+class CancelFramesDoneTest(_FrameContentMixin, unittest.TestCase):
+    """F) 取消时 frames_done 记录真实已完成位置数，而不是固定写 0。"""
+
+    def _run(self, frames, should_stop=None, on_progress=None, **overrides):
+        conf = dict(self.conf, **overrides)
+
+        def factory(**kwargs):
+            return lambda path: ([["", "画面文字", 0.9]], None)
+
+        with mock.patch.object(ocr_frames, "sample_frames",
+                               return_value=(frames, 5.0, 60.0)), \
+                mock.patch.dict(sys.modules,
+                                {"rapidocr_onnxruntime": _fake_ocr_module(factory)}):
+            return ocr_frames.run_ocr("video.mp4", self.frames_dir, conf,
+                                      should_stop=should_stop, on_progress=on_progress)
+
+    def test_cancel_records_real_completed_positions(self):
+        frames = [self._frame_file(i, f"done{i}".encode()) for i in range(1, 5)]
+        calls = {"n": 0}
+
+        def should_stop():
+            calls["n"] += 1
+            # 入口与第 1 个位置放行；第 2 个位置前命中取消。
+            return calls["n"] > 2
+
+        reports = []
+        result = self._run(frames, should_stop=should_stop, on_progress=reports.append)
+
+        self.assertEqual(result["status"], "cancelled")
+        self.assertEqual(result["frames_total"], 4)
+        self.assertEqual(result["frames_done"], 1)
+        self.assertEqual(result["blocks"], [])
+        self.assertEqual([r["frames_done"] for r in reports], [1])
+
+    def test_cancel_after_three_positions_reports_three(self):
+        frames = [self._frame_file(i, f"late{i}".encode()) for i in range(1, 5)]
+        calls = {"n": 0}
+
+        def should_stop():
+            calls["n"] += 1
+            return calls["n"] > 4
+
+        result = self._run(frames, should_stop=should_stop)
+
+        self.assertEqual(result["status"], "cancelled")
+        self.assertEqual(result["frames_done"], 3)
+
+    def test_cancel_before_first_position_keeps_zero(self):
+        frames = [self._frame_file(i, f"early{i}".encode()) for i in range(1, 3)]
+        result = self._run(frames, should_stop=lambda: True)
+
+        self.assertEqual(result["status"], "cancelled")
+        self.assertEqual(result["frames_done"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

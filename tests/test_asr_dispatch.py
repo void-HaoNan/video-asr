@@ -4,13 +4,17 @@
 全部离线：urlopen / _post / faster-whisper 均以 mock 替代，不访问网络、不加载模型。
 """
 import contextlib
+import http.server
+import io
 import json
 import os
 import sqlite3
 import sys
 import tempfile
+import threading
 import types
 import unittest
+import urllib.error
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -494,6 +498,131 @@ class CancellationTest(_DispatchTestBase):
         self.assertFalse(holder["model"].iterable.closed)
 
 
+class _FakeHTTPResponse:
+    def __init__(self, headers, body):
+        self.headers = headers
+        self._body = body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self):
+        return self._body.encode("utf-8")
+
+
+def _http_error(code, body=b'{"error":"denied"}'):
+    return urllib.error.HTTPError(asr_backends.QUERY_URL, code, "error", None, io.BytesIO(body))
+
+
+class CloudQueryRetryTest(_DispatchTestBase):
+    """查询轮次的错误分类：401/403/永久 4xx 立即失败并回退本地；瞬时错误才重试。"""
+
+    def _local_result(self):
+        return {"backend": "local", "segments": [{"start": 0.0, "end": 1.0, "text": "本地"}]}
+
+    def _permanent_urlopen(self, code):
+        calls = []
+
+        def fake_urlopen(req, timeout=None):
+            calls.append(req.full_url)
+            if len(calls) == 1:
+                return _FakeHTTPResponse({"X-Api-Status-Code": asr_backends.OK_CODE}, "{}")
+            if len(calls) == 2:
+                raise _http_error(code)
+            # 永久错误被重试时尽快结束测试，避免真的等到超时
+            raise KeyboardInterrupt("permanent HTTP error was retried")
+
+        return calls, fake_urlopen
+
+    def test_401_and_403_are_not_retried(self):
+        for code in (401, 403):
+            with self.subTest(code=code):
+                calls, fake = self._permanent_urlopen(code)
+                with mock.patch.object(asr_backends.urllib.request, "urlopen",
+                                       side_effect=fake), \
+                        mock.patch.object(asr_backends.time, "sleep"):
+                    with self.assertRaises(asr_backends.ASRRequestError) as caught:
+                        asr_backends.transcribe_doubao(self.audio, self._doubao_conf())
+
+                self.assertIn(str(code), str(caught.exception))
+                self.assertEqual(len(calls), 2, "认证/权限错误不得进入查询重试")
+
+    def test_401_and_403_fall_back_to_local_immediately(self):
+        for code in (401, 403):
+            with self.subTest(code=code):
+                calls, fake = self._permanent_urlopen(code)
+                with mock.patch.object(asr_backends.urllib.request, "urlopen",
+                                       side_effect=fake), \
+                        mock.patch.object(asr_backends, "transcribe_local",
+                                          return_value=self._local_result()) as local, \
+                        mock.patch.object(asr_backends.time, "sleep"):
+                    result = asr_backends.transcribe(
+                        self.audio, {"backend": "doubao", "doubao": self._doubao_conf()},
+                        "models")
+
+                self.assertEqual(result["backend"], "local")
+                self.assertEqual(result["fallback_from"], "doubao")
+                self.assertIn(str(code), result["fallback_reason"])
+                self.assertEqual(len(calls), 2)
+                local.assert_called_once()
+
+    def test_permanent_4xx_other_than_408_and_429_is_not_retried(self):
+        for code in (400, 404, 422):
+            with self.subTest(code=code):
+                calls, fake = self._permanent_urlopen(code)
+                with mock.patch.object(asr_backends.urllib.request, "urlopen",
+                                       side_effect=fake), \
+                        mock.patch.object(asr_backends.time, "sleep"):
+                    with self.assertRaises(asr_backends.ASRRequestError) as caught:
+                        asr_backends.transcribe_doubao(self.audio, self._doubao_conf())
+
+                self.assertIn(str(code), str(caught.exception))
+                self.assertEqual(len(calls), 2, f"HTTP {code} 属于永久错误，不得重试")
+
+    def _transient_urlopen(self, failure):
+        calls = []
+
+        def fake_urlopen(req, timeout=None):
+            calls.append(req.full_url)
+            if len(calls) == 1:
+                return _FakeHTTPResponse({"X-Api-Status-Code": asr_backends.OK_CODE}, "{}")
+            if len(calls) == 2:
+                raise failure()
+            return _FakeHTTPResponse(
+                {"X-Api-Status-Code": asr_backends.OK_CODE},
+                self._doubao_result_body([]))
+
+        return calls, fake_urlopen
+
+    def test_rate_limit_and_server_errors_are_retried(self):
+        for failure in (lambda: _http_error(429), lambda: _http_error(500),
+                        lambda: _http_error(503)):
+            with self.subTest(failure=failure):
+                calls, fake = self._transient_urlopen(failure)
+                with mock.patch.object(asr_backends.urllib.request, "urlopen",
+                                       side_effect=fake), \
+                        mock.patch.object(asr_backends.time, "sleep") as sleep:
+                    result = asr_backends.transcribe_doubao(self.audio, self._doubao_conf())
+
+                self.assertEqual(result["backend"], "doubao")
+                self.assertEqual(len(calls), 3, "瞬时错误必须重试一次后继续")
+                self.assertEqual(sleep.call_count, 2,
+                                 "失败后再次轮询前必须重新等待间隔")
+
+    def test_network_errors_are_retried(self):
+        calls, fake = self._transient_urlopen(
+            lambda: urllib.error.URLError("connection reset"))
+        with mock.patch.object(asr_backends.urllib.request, "urlopen", side_effect=fake), \
+                mock.patch.object(asr_backends.time, "sleep"):
+            result = asr_backends.transcribe_doubao(self.audio, self._doubao_conf())
+
+        self.assertEqual(result["backend"], "doubao")
+        self.assertEqual(len(calls), 3)
+
+
 class CloudSpeakerSettingTest(_DispatchTestBase):
     def test_enable_speaker_info_follows_configuration(self):
         for enabled in (False, True):
@@ -506,6 +635,103 @@ class CloudSpeakerSettingTest(_DispatchTestBase):
                         enable_speaker_info=enabled))
                 payload = post.call_args_list[0].args[1]
                 self.assertIs(payload["request"]["enable_speaker_info"], enabled)
+
+
+class CloudRedirectSafetyTest(_DispatchTestBase):
+    """云端 ASR 只允许同源重定向；跨主机/端口不得带走 X-Api-Key。"""
+
+    def _serve(self, handler):
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server.server_address[1], server
+
+    @staticmethod
+    def _read_body(handler):
+        length = int(handler.headers.get("Content-Length") or 0)
+        if length:
+            handler.rfile.read(length)
+
+    @staticmethod
+    def _reply(handler, body):
+        handler.send_response(200)
+        handler.send_header("Content-Type", "application/json")
+        handler.send_header("Content-Length", str(len(body)))
+        handler.end_headers()
+        handler.wfile.write(body)
+
+    def test_cross_origin_redirect_is_refused_without_leaking_api_key(self):
+        second_hits = []
+
+        class SecondHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                second_hits.append({key.lower(): value
+                                    for key, value in self.headers.items()})
+                self._reply(self, b"{}")
+
+        second_port, _ = self._serve(SecondHandler)
+        first_headers = []
+
+        class FirstHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                CloudRedirectSafetyTest._read_body(self)
+                first_headers.append({key.lower(): value
+                                      for key, value in self.headers.items()})
+                self.send_response(302)
+                self.send_header(
+                    "Location", f"http://127.0.0.1:{second_port}/moved")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        first_port, _ = self._serve(FirstHandler)
+
+        with self.assertRaises(asr_backends.ASRRequestError) as caught:
+            asr_backends._post(
+                f"http://127.0.0.1:{first_port}/submit", {},
+                {"Content-Type": "application/json", "X-Api-Key": "secret-key"},
+                timeout=5)
+
+        self.assertEqual(caught.exception.__class__.__name__, "ASRRequestError")
+        self.assertEqual(second_hits, [])
+        self.assertEqual(first_headers[0].get("x-api-key"), "secret-key")
+
+    def test_same_origin_redirect_succeeds_and_keeps_api_key(self):
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                CloudRedirectSafetyTest._read_body(self)
+                self.send_response(302)
+                self.send_header("Location", "/moved")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_GET(self):
+                seen.append({key.lower(): value
+                             for key, value in self.headers.items()})
+                CloudRedirectSafetyTest._reply(self, b"{}")
+
+        port, _ = self._serve(Handler)
+
+        headers, body = asr_backends._post(
+            f"http://127.0.0.1:{port}/submit", {},
+            {"Content-Type": "application/json", "X-Api-Key": "secret-key"},
+            timeout=5)
+
+        self.assertEqual(body, "{}")
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0].get("x-api-key"), "secret-key")
+        self.assertNotIn("content-length", seen[0])
 
 
 if __name__ == "__main__":

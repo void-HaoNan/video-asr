@@ -1,5 +1,5 @@
 const VideoSites = (() => {
-  const BILIBILI_KEEP = new Set(["p", "t", "list", "bvid", "avid", "modal_id", "video_id", "id", "v"]);
+  const BILIBILI_PLAY = new Set(["p", "t"]);
   const DOUYIN_KEEP = new Set(["t", "list", "bvid", "avid", "modal_id", "video_id", "id", "v"]);
 
   function hostMatches(host, suffix) {
@@ -9,7 +9,7 @@ const VideoSites = (() => {
   function queryString(url, keys) {
     const params = new URLSearchParams();
     for (const [key, value] of url.searchParams) {
-      if (keys.has(key)) params.append(key, value);
+      if (keys.has(key) && value !== "") params.append(key, value);
     }
     const text = params.toString();
     return text ? "?" + text : "";
@@ -30,15 +30,22 @@ const VideoSites = (() => {
   }
 
   function bilibiliId(url) {
-    const pathMatch = url.pathname.match(/^\/video\/(BV[0-9A-Za-z]+|av\d+)/i);
+    const host = url.hostname.toLowerCase();
+    const path = url.pathname.replace(/\/+$/, "");
+    if (host.startsWith("search.") || path === "/search" || path.startsWith("/search/")) return "";
+    const pathMatch = path.match(/^\/video\/(BV[0-9A-Za-z]{10}|av\d+)(?:\/|$)/i);
     let raw = pathMatch ? pathMatch[1] : "";
     if (!raw) {
-      const haystack = url.pathname + "?" + url.searchParams.toString();
-      const match = haystack.match(/(BV[0-9A-Za-z]{10}|av\d+)/i);
-      raw = match ? match[1] : "";
+      const bvid = (url.searchParams.get("bvid") || "").trim();
+      if (/^BV[0-9A-Za-z]{10}$/i.test(bvid)) {
+        raw = bvid;
+      } else {
+        const aid = (url.searchParams.get("avid") || url.searchParams.get("aid") || "").trim();
+        if (/^\d+$/.test(aid)) raw = "av" + aid;
+      }
     }
     if (!raw) return "";
-    return /^av\d+$/i.test(raw) ? "av" + raw.slice(2) : raw;
+    return /^av\d+$/i.test(raw) ? "av" + raw.slice(2) : "BV" + raw.slice(2);
   }
 
   function canonicalize(raw) {
@@ -50,7 +57,7 @@ const VideoSites = (() => {
     if (hostMatches(host, "bilibili.com")) {
       const id = bilibiliId(url);
       if (!id) return "";
-      return `https://www.bilibili.com/video/${id}${queryString(url, BILIBILI_KEEP)}`;
+      return `https://www.bilibili.com/video/${id}${queryString(url, BILIBILI_PLAY)}`;
     }
     if (hostMatches(host, "b23.tv") || hostMatches(host, "bili2233.cn")) {
       const path = trimPath(url.pathname);

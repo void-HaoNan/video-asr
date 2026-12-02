@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """核心可靠性回归：只使用临时数据库与临时 work 目录，不触碰生产数据。"""
+import copy
 import json
 import os
 import socket
@@ -203,6 +204,44 @@ class ReliabilityTest(unittest.TestCase):
         self.assertNotIn("重建前-转写-0",
                          [r["text"] for r in self._rows("segments", vid)])
         self.assertEqual(db.get_timeline(vid)["llm_entities"], [])
+
+    def test_rebuild_resets_vision_status_and_error(self):
+        vid = self._new_task(status="done")
+        db.update(vid, vision_status="failed", vision_error="上次画面语义失败",
+                  ocr_status="failed", ocr_error="上次画面文字失败")
+
+        self.assertEqual(db.rebuild_video(vid, "local"), vid)
+
+        v = db.get(vid)
+        self.assertEqual(v["ocr_status"], "pending")
+        self.assertIsNone(v["ocr_error"])
+        self.assertEqual(v["vision_status"], "pending")
+        self.assertIsNone(v["vision_error"])
+
+    def test_rollback_settles_restored_running_summary(self):
+        """重跑备份时总结仍在运行：回滚恢复后必须收口，不能永久停在生成中。"""
+        vid = self._new_task(status="interrupted")
+        self._seed_results(vid, "旧结果")
+        db.start_summary(vid)               # 自动总结进行中发生重跑备份
+        self.assertTrue(db.backup_results(vid))
+
+        self.assertTrue(db.rollback_staging(vid))
+
+        saved = db.get_summary(vid)
+        self.assertEqual(saved["status"], "done")   # 与 recover_running_summaries 一致：保留旧内容
+        self.assertEqual(saved["overview"], "旧结果-总结")
+        self.assertTrue(saved["error"])
+
+    def test_rollback_settles_restored_running_summary_without_content(self):
+        vid = self._new_task(status="processing")
+        self.assertTrue(db.start_summary(vid))
+        self.assertTrue(db.backup_results(vid))
+
+        self.assertTrue(db.rollback_staging(vid))
+
+        saved = db.get_summary(vid)
+        self.assertEqual(saved["status"], "failed")
+        self.assertTrue(saved["error"])
 
     def test_delete_removes_database_and_workdir(self):
         vid = self._new_task(status="done")
@@ -685,25 +724,145 @@ class ConfigLoadTest(unittest.TestCase):
         self.assertIn("配置", message)
 
 
+CONFIG_TEMPLATE_SHAPE = {
+    "asr": {"backend": str, "local": dict, "doubao": dict},
+    "download": {"format": str},
+    "ocr": {"enabled": bool},
+    "vision": {"enabled": bool},
+    "paths": {"models": str},
+    "diarization": {"segmentation_model": str, "embedding_model": str},
+}
+
+SECRET_FIELDS = (("vision", "api_key"), ("asr", "doubao", "api_key"))
+
+
+def _load_json(root, name):
+    with open(os.path.join(root, name), encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _matches_type(value, expected):
+    if expected is bool:
+        return isinstance(value, bool)
+    return isinstance(value, expected)
+
+
+def template_shape_violations(template):
+    """只用模板自身校验结构，不读取、不比较用户本地 config.json。"""
+    if not isinstance(template, dict):
+        return ["模板根节点必须是 JSON 对象"]
+    violations = []
+    for section, fields in CONFIG_TEMPLATE_SHAPE.items():
+        node = template.get(section)
+        if not isinstance(node, dict):
+            violations.append(f"模板缺少配置节 {section}")
+            continue
+        for key, expected in fields.items():
+            if key not in node:
+                violations.append(f"模板缺少 {section}.{key}")
+            elif not _matches_type(node[key], expected):
+                violations.append(f"模板 {section}.{key} 类型应为 {expected.__name__}")
+            elif expected is str and not node[key].strip():
+                violations.append(f"模板 {section}.{key} 不能为空")
+    return violations
+
+
+def secret_violations(cfg):
+    """列出带非空明文密钥的字段路径；空字符串视为未配置。"""
+    found = []
+    for path in SECRET_FIELDS:
+        node = cfg
+        for key in path:
+            node = node.get(key) if isinstance(node, dict) else None
+        if node:
+            found.append(".".join(path))
+    return found
+
+
+def template_secret_violations(template):
+    violations = list(secret_violations(template))
+    if isinstance(template.get("vision"), dict) and "api_key" in template["vision"]:
+        violations.append("模板不得出现 vision.api_key 字段")
+    return violations
+
+
+def shipped_config_violations(root):
+    """模板查结构与密钥；本地 config.json 只查明文密钥。
+
+    本地配置允许按需开启/调整 vision 等字段，不要求和模板逐字段相等。
+    """
+    template = _load_json(root, "config.example.json")
+    violations = template_shape_violations(template) + template_secret_violations(template)
+    local_path = os.path.join(root, "config.json")
+    if os.path.isfile(local_path):
+        local = _load_json(root, "config.json")
+        violations += [f"本地 config.json 含明文密钥：{path}"
+                       for path in secret_violations(local)]
+    return violations
+
+
 class ShippedConfigTest(unittest.TestCase):
-    """config.example.json 是唯一入库模板；本地 config.json 若存在则不得含密钥。"""
+    """config.example.json 是唯一入库模板；本地 config.json 只做明文密钥检查。"""
 
-    def _load(self, name):
-        with open(os.path.join(ROOT, name), encoding="utf-8") as f:
-            return json.load(f)
+    def _copy_template(self, temp):
+        template = _load_json(ROOT, "config.example.json")
+        self._write_json(os.path.join(temp, "config.example.json"), template)
+        return template
 
-    def test_example_config_is_template_and_local_config_has_no_secrets(self):
-        example = self._load("config.example.json")
-        self.assertIn("vision", example)
-        self.assertNotIn("api_key", example["vision"])
-        self.assertEqual(example["asr"]["doubao"].get("api_key"), "")
+    def _write_json(self, path, payload):
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+
+    def test_example_config_is_complete_template_without_secrets(self):
+        template = _load_json(ROOT, "config.example.json")
+        self.assertEqual(template_shape_violations(template), [])
+        self.assertEqual(template_secret_violations(template), [])
+        self.assertIn("vision", template)
+        self.assertNotIn("api_key", template["vision"])
+
+    def test_local_config_if_present_has_no_plaintext_secrets(self):
         local_path = os.path.join(ROOT, "config.json")
         if not os.path.isfile(local_path):
             self.skipTest("config.json 不入 Git；本机未创建时只校验 example")
-        cfg = self._load("config.json")
-        self.assertEqual(cfg["vision"], example["vision"])
-        self.assertNotIn("api_key", cfg["vision"])
-        self.assertEqual(cfg["asr"]["doubao"].get("api_key"), "")
+        self.assertEqual(secret_violations(_load_json(ROOT, "config.json")), [])
+
+    def test_custom_local_vision_config_is_not_compared_to_template(self):
+        """本机合法 vision 配置（开启、换模型/地址、加字段）不得让测试变红。"""
+        with tempfile.TemporaryDirectory(prefix="video-asr-shipped-") as temp:
+            template = self._copy_template(temp)
+            local = copy.deepcopy(template)
+            local["vision"].update({
+                "enabled": True,
+                "api_base": "https://vision.example.invalid/v1",
+                "model": "本机自定义视觉模型",
+                "max_frames": 8,
+                "prompt": "本机自定义提示词",
+            })
+            local["asr"]["local"].update({"device": "cpu", "model": "small"})
+            self._write_json(os.path.join(temp, "config.json"), local)
+
+            self.assertEqual(shipped_config_violations(temp), [])
+
+    def test_custom_local_config_with_plaintext_secret_is_still_rejected(self):
+        with tempfile.TemporaryDirectory(prefix="video-asr-shipped-") as temp:
+            template = self._copy_template(temp)
+            local = copy.deepcopy(template)
+            local["vision"].update({"enabled": True, "api_key": "sk-local-test"})
+            local["asr"]["doubao"]["api_key"] = "doubao-local-test"
+            self._write_json(os.path.join(temp, "config.json"), local)
+
+            violations = shipped_config_violations(temp)
+            self.assertTrue(any("vision.api_key" in v for v in violations), violations)
+            self.assertTrue(any("asr.doubao.api_key" in v for v in violations), violations)
+
+    def test_broken_example_template_is_reported(self):
+        with tempfile.TemporaryDirectory(prefix="video-asr-shipped-") as temp:
+            template = self._copy_template(temp)
+            del template["paths"]["models"]
+            self._write_json(os.path.join(temp, "config.example.json"), template)
+
+            violations = shipped_config_violations(temp)
+            self.assertTrue(any("paths.models" in v for v in violations), violations)
 
 
 class StartupScriptContractTest(unittest.TestCase):
@@ -743,6 +902,69 @@ class StartupScriptContractTest(unittest.TestCase):
         for command in ("ffmpeg", "ffprobe", "curl"):
             self.assertIn(f'where {command}', text,
                           f"启动脚本缺少 {command} 的 PATH 检查")
+
+
+def _normalize_dist(name):
+    return name.strip().lower().replace("_", "-").replace(".", "-")
+
+
+def uvicorn_binding(script_path):
+    """执行启动脚本并拦截 uvicorn.run，返回 (args, kwargs)；不会真正监听端口。"""
+    import runpy
+    import uvicorn
+
+    with mock.patch.object(uvicorn, "run") as run:
+        runpy.run_path(script_path, run_name="__main__")
+    run.assert_called_once()
+    return run.call_args
+
+
+def locked_distributions(path):
+    locked = {}
+    with open(path, encoding="utf-8") as f:
+        for raw in f:
+            line = raw.split("#", 1)[0].strip()
+            if not line:
+                continue
+            name, sep, version = line.partition("==")
+            if not sep or not version.strip():
+                raise ValueError(f"锁文件必须精确锁定版本：{line}")
+            locked[_normalize_dist(name)] = version.strip()
+    return locked
+
+
+class RuntimeLaunchContractTest(unittest.TestCase):
+    """启动入口只绑定本机回环地址，锁文件保留关键直接运行依赖（不联网安装）。"""
+
+    REQUIRED_LOCKS = {
+        "fastapi": "Web 服务",
+        "uvicorn": "Web 服务",
+        "starlette": "Web 中间件",
+        "pydantic": "请求模型",
+        "faster-whisper": "本地 ASR",
+        "yt-dlp": "下载与元数据",
+        "playwright": "浏览器抓取",
+        "numpy": "数值处理",
+        "pillow": "图像处理",
+        "rapidocr-onnxruntime": "画面文字",
+        "sherpa-onnx": "说话人分离",
+    }
+
+    def test_run_server_binds_loopback_8000_only(self):
+        args, kwargs = uvicorn_binding(os.path.join(ROOT, "run_server.py"))
+
+        self.assertEqual(args[0], "app.main:app")
+        self.assertEqual(kwargs.get("host"), "127.0.0.1")
+        self.assertEqual(kwargs.get("port"), 8000)
+
+    def test_lockfile_keeps_pinned_direct_runtime_dependencies(self):
+        path = os.path.join(ROOT, "requirements.lock.txt")
+        self.assertTrue(os.path.isfile(path), "requirements.lock.txt 必须随仓库提供")
+        locked = locked_distributions(path)
+        missing = {name for name in self.REQUIRED_LOCKS
+                   if _normalize_dist(name) not in locked}
+        self.assertEqual(missing, set(),
+                         f"requirements.lock.txt 缺少关键直接运行依赖：{sorted(missing)}")
 
 
 class OfflineGuardTest(unittest.TestCase):

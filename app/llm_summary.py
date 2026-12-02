@@ -19,6 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import db
 import entity_merge
+import http_redirect
 import websearch
 
 # 步骤7：总结并发锁——同一视频同时只允许一次总结（手动+自动共用），防重复扣费
@@ -34,6 +35,16 @@ def summary_lock(vid):
             _summary_locks[vid] = lock
         return lock
 
+
+def forget_lock(vid):
+    """任务删除/重处理后清空该视频的总结锁，避免锁表无限增长。
+
+    与 control.forget / events.forget 一致：删除后不再有该视频的新总结，
+    因此即使旧总结仍在途也直接移除登记，在途调用方继续持有原锁直到释放。
+    """
+    with _summary_locks_guard:
+        _summary_locks.pop(vid, None)
+
 MIN_ENTITY_SCORE = 50
 MIN_HIGHLIGHT_SCORE = 45
 
@@ -42,9 +53,10 @@ MIN_HIGHLIGHT_SCORE = 45
 ENTITY_TYPES = ("person", "company", "ai", "tool", "term",
                 "game", "music", "media", "resource")
 
-# 总结输入指纹的 schema 版本前缀：实体与工具合并为单一通道后递增，
-# 旧缓存因指纹变化在下一次 summarize 时重生成。
-SUMMARY_SCHEMA_VERSION = "entity-unified-v3"
+# 总结输入指纹的 schema 版本前缀：实体与工具合并为单一通道后递增。
+# v4 起实体身份按 (type, 规范化名称) 去重并保留同名多角色；旧缓存因指纹
+# 变化在下一次 summarize 时重算（只在用户/流水线实际发起总结时，不自动触发）。
+SUMMARY_SCHEMA_VERSION = "entity-unified-v4"
 
 # 实体链接只保留明确可渲染的 http(s) 地址；超长或伪协议一律存空字符串。
 ENTITY_URL_MAX_LEN = 500
@@ -67,7 +79,7 @@ CHUNK_SYSTEM_PROMPT = """你是视频内容分析助手。你会收到一段视�
   "entities": [{"type":"person|company|ai|tool|term|game|music|media|resource","name":"专名","context":"如何被介绍","evidence":"原文短句","t":秒数,"score":0-100,"url":""}],
   "digest": "本段150字以内的摘要"
 }
-要求：只依据本段字幕转写与画面内容，不要编造；evidence 必须是本段原文短句；type 只能取固定九类之一——person（人物）、company（公司/组织）、ai（模型/算法/AI 能力本身）、tool（可安装/运行/调用的软件、开源项目、框架、SDK、语言运行时、平台）、term（被定义或反复讨论的术语/概念/方法）、game（游戏）、music（音乐）、media（影视书籍）、resource（资料课程）；不得自造类型，无法归类时用 term。工具不再单独输出 tools：视频里实际演示或重点介绍的工具，作为 type=tool 的实体输出。同一个名字只输出一次；如果它既是模型又是项目，按视频里实际介绍的对象选一个类型，不要重复。url 仅在该名称对应明确官网、项目主页或资料页时填写完整的 http/https 链接，否则为空字符串；每段最多 6 条要点、6 个实体、3 个章节；分数 0-100。只输出 json，不要解释。"""
+要求：只依据本段字幕转写与画面内容，不要编造；evidence 必须是本段原文短句；type 只能取固定九类之一——person（人物）、company（公司/组织）、ai（模型/算法/AI 能力本身）、tool（可安装/运行/调用的软件、开源项目、框架、SDK、语言运行时、平台）、term（被定义或反复讨论的术语/概念/方法）、game（游戏）、music（音乐）、media（影视书籍）、resource（资料课程）；不得自造类型，无法归类时用 term。工具不再单独输出 tools：视频里实际演示或重点介绍的工具，作为 type=tool 的实体输出。同一名称在同一类型下只输出一次；同一名称承担不同角色时（例如 DeepSeek 作为公司是 company、作为模型是 ai）按角色分别输出，但同一类型内不要重复。url 仅在该名称对应明确官网、项目主页或资料页时填写完整的 http/https 链接，否则为空字符串；每段最多 6 条要点、6 个实体、3 个章节；分数 0-100。只输出 json，不要解释。"""
 
 
 class SummarizeError(Exception):
@@ -109,7 +121,7 @@ SYSTEM_PROMPT = """你是一位严谨的视频内容分析师。你会收到视�
      ai 只给模型、算法或 AI 能力本身（如 GPT-4、Claude、Whisper 模型能力、Transformer、RAG）；
      tool 给可安装/可运行/可调用的软件、开源项目、框架、SDK、语言运行时、平台、云服务（如 Python、VS Code、Whisper 仓库、FunASR、WorkBuddy、剪映、OBS）；
      term 只给视频里被定义、解释或反复讨论的术语/概念/方法/指标；「模型、函数、程序、工具、平台、数据」这类泛化名词单独出现时不要作为实体。
-   - 同一个名字只输出一次；如果它既是模型又是项目，按视频里实际介绍的对象选一个类型，不要同时写进两个类型，也不要另外输出 tools。工具是 type=tool 的实体，由实体列表统一承载。
+   - 同一名称在同一类型下只输出一次；同一名称如果确实承担不同角色（例如 DeepSeek 作为公司是 company、作为模型是 ai），应按角色分别输出，不要按固定优先级只留一个类型，也不要另外输出 tools。工具是 type=tool 的实体，由实体列表统一承载。
    - 每类去重，总数不超过 12；其中 term 最多 4 条。
 3. 每个实体、要点、章节都要给 score（整数 0-100）：90-100=核心且反复讲解；70-89=重点介绍；50-69=有提及；低于 50 不要输出。用分数突出重要信息、忽略次要信息；泛化名词的分数不得高于同视频的具体专名。
 4. highlights 为 3-8 条要点，每条 {text, t, score}，t 为对应秒数。
@@ -146,6 +158,20 @@ def _resolve_config(overrides=None):
     return base, api_key, model, provider
 
 
+_LLM_MAX_REDIRECTS = http_redirect.DEFAULT_MAX_REDIRECTS
+
+# 兼容旧内部名称：实际实现已统一收敛到 http_redirect。
+_LlmRedirectRefused = http_redirect.RedirectRefused
+_LlmTooManyRedirects = http_redirect.TooManyRedirects
+_llm_url_origin = http_redirect.url_origin
+_llm_next_request = http_redirect.next_redirect_request
+
+
+def _llm_open_same_origin(request, timeout, max_redirects=_LLM_MAX_REDIRECTS):
+    """手动跟随同源重定向，跨主机/协议降级立即拒绝，避免 Authorization 泄漏。"""
+    return http_redirect.open_same_origin(request, timeout, max_redirects)
+
+
 def _call_llm(messages, timeout=180, json_mode=True, config=None):
     base, api_key, model, provider = _resolve_config(config)
     if not api_key:
@@ -164,12 +190,19 @@ def _call_llm(messages, timeout=180, json_mode=True, config=None):
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        headers={"Content-Type": "application/json"},
         method="POST",
     )
+    # API Key 只随第一跳发送，绝不进入 urllib 会自动复制的普通头。
+    req.add_unredirected_header("Authorization", f"Bearer {api_key}")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with http_redirect.open_same_origin(req, timeout) as r:
             data = json.load(r)
+    except _LlmRedirectRefused:
+        raise SummarizeError("大模型接口要求重定向到其他主机或降级协议，"
+                             "已拒绝发送 API Key；请直接填写最终 API 地址")
+    except _LlmTooManyRedirects:
+        raise SummarizeError("大模型接口重定向次数过多，请直接填写最终 API 地址")
     except Exception as e:
         detail = ""
         if hasattr(e, "read"):
@@ -247,6 +280,45 @@ def _entity_candidate_line(e):
             f"{str(e.get('evidence',''))[:80]}@{int(_safe_t(e.get('t')))}s")
     url = normalize_entity_url(e.get("url"))
     return f"{line}|url={url}" if url else line
+
+
+SEARCH_ENTITY_TYPES = ("company", "ai", "tool")
+SEARCH_QUERY_LIMIT = 3
+
+
+def _search_queries(entities, asr_text="", limit=SEARCH_QUERY_LIMIT):
+    """把实体转成联网检索查询：公司/模型/工具优先，中英文一视同仁。
+
+    规则抽取的实体只有 link/term/method，永远进不了检索；分层总结的 Map
+    实体与 LLM 实体才是真实可检索的专名。按分数优先并去重，英语单词兜底。
+    """
+    seen, candidates = set(), []
+    for entity in entities or []:
+        if not isinstance(entity, dict):
+            continue
+        if str(entity.get("type") or "").lower() not in SEARCH_ENTITY_TYPES:
+            continue
+        name = str(entity.get("name") or entity.get("value") or "").strip()
+        if not (2 <= len(name) <= 30):
+            continue
+        key = entity_merge.canonical_name(name)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        candidates.append((_score(entity.get("score"), 60), name))
+    candidates.sort(key=lambda item: -item[0])
+    queries = [name for _, name in candidates[:limit]]
+    if queries:
+        return queries
+    for word in re.findall(r"[A-Z][A-Za-z0-9\-]{2,15}", (asr_text or "")[:3000]):
+        key = entity_merge.canonical_name(word)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        queries.append(word)
+        if len(queries) >= limit:
+            break
+    return queries
 
 
 def input_digest(timeline):
@@ -491,7 +563,7 @@ def _map_chunks(chunks):
 
 
 def _build_prompt(vid, asr_override=None, ocr_override=None, visual_override=None,
-                  hint=None, timings=None):
+                  hint=None, timings=None, map_entities=None):
     tl = db.get_timeline(vid)
     segs = tl["segments"]
     ocrs = tl["ocr"]
@@ -532,16 +604,8 @@ def _build_prompt(vid, asr_override=None, ocr_override=None, visual_override=Non
     search_on = db.get_setting("web_search", True)
     sources = []
     if search_on:
-        queries = []
-        for e in ents:
-            val = e["value"]
-            if e["type"] in ("company", "ai", "tool") and 2 <= len(val) <= 30 and re.search(r"[A-Za-z]", val):
-                queries.append(val)
-            if len(queries) >= 3:
-                break
-        if not queries:
-            for w in re.findall(r"[A-Z][A-Za-z0-9\-]{2,15}", asr_text[:3000])[:3]:
-                queries.append(w)
+        # 分层时用 Map 的实体候选：规则实体只有 link/term/method，永远不可检索。
+        queries = _search_queries(map_entities if map_entities else ents, asr_text)
         if queries:
             started = time.monotonic()
             sources = websearch.search_many(queries, limit=2, max_total=4)
@@ -639,22 +703,29 @@ def _score(value, default=60):
         return default
 
 
-def _in_source(name, context, source_blob):
+def _in_source(name, context, source_blob, source_raw=None):
     """self-verification：实体名或原文证据必须真的出现在字幕转写/画面文字里。
 
-    2–3 个字母的 ASCII 名字（AI/API/GPT）在中文长文里极易碰巧命中，
-    因此额外要求 evidence 中出现独立词，避免纯靠子串通过。
+    source_blob 是用于中文子串比对的归一化文本；source_raw 是保留空格/标点的
+    原文。2–3 个字母的 ASCII 名字（AI/API/GPT）必须在原文里以独立 token 出现：
+    去空白归一化会把「AI Agent」粘成「aiagent」、「GPT-4」粘成「gpt4」，
+    因此 token 校验只能用原文，不能复用 source_blob。evidence 与 name 相同时
+    也不能跳过原文校验，否则「evidence: AI」可以凭空通过。
     """
     raw = str(name or "").strip()
+    if not raw:
+        return False
     if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+#._-]{1,2}", raw):
+        token = r"(?<![A-Za-z0-9])" + re.escape(raw) + r"(?![A-Za-z0-9])"
+        raw_text = source_blob if source_raw is None else source_raw
+        if not re.search(token, str(raw_text or ""), re.I):
+            return False
         evidence = str(context or "").strip()
-        if evidence.lower() == raw.lower():
-            return True
-        if len(evidence) < 6:
-            return False
-        if not re.search(r"(?<![A-Za-z0-9])" + re.escape(raw) + r"(?![A-Za-z0-9])",
-                         evidence, re.I):
-            return False
+        if evidence and evidence.lower() != raw.lower():
+            if len(evidence) < 6:
+                return False
+            if not re.search(token, evidence, re.I):
+                return False
         return True
     name_n = _norm(name)
     if len(name_n) >= 2 and name_n in source_blob:
@@ -689,6 +760,7 @@ def summarize(vid, save=True):
     input_version = input_digest(tl)
     layered = total_items > LAYER_SEG_THRESHOLD or total_chars > LAYER_CHAR_THRESHOLD
     asr_override = None
+    map_entities = []
     map_ok = 0
     degraded = False
     chunks = []
@@ -696,14 +768,18 @@ def summarize(vid, save=True):
         chunks = _split_chunks(segs, ocrs, visual)
         if chunks:
             map_started = time.monotonic()
-            asr_override, _, map_ok = _map_chunks(chunks)
+            asr_override, map_merged, map_ok = _map_chunks(chunks)
+            if isinstance(map_merged, dict):
+                map_entities = [e for e in (map_merged.get("entities") or [])
+                                if isinstance(e, dict)]
             timings["map_ms"] = round((time.monotonic() - map_started) * 1000)
             # 降级保护：成功片不足一半时，分层结果不可信，改用三通道合并均匀采样
             # （仍覆盖开头/中间/结尾，优于原 segs[:600] 的纯头部截断）
             if map_ok * 2 < len(chunks):
                 asr_override = _uniform_sample_input(segs, ocrs, visual)
                 degraded = True
-    prompt, sources = _build_prompt(vid, asr_override=asr_override, timings=timings)
+    prompt, sources = _build_prompt(vid, asr_override=asr_override,
+                                    timings=timings, map_entities=map_entities)
     reduce_started = time.monotonic()
     parse_retries = 0
     content, model, provider = _call_llm([
@@ -727,12 +803,13 @@ def summarize(vid, save=True):
         return [x for x in v if isinstance(x, dict)] if isinstance(v, list) else []
 
     tl = db.get_timeline(vid)
-    source_blob = _norm(" ".join(
+    source_raw = " ".join(
         [s.get("text", "") for s in tl["segments"]]
         + [b.get("text", "") for b in tl["ocr"]]
         + [b.get("text", "") + " " + b.get("verbatim", "") for b in tl.get("visual", [])]
         + [e.get("value", "") for e in tl["entities"]]
-    ))
+    )
+    source_blob = _norm(source_raw)
 
     # 实体：先打分并做原文证据校验；工具只从 entities 派生，不再单独生成。
     entities = []
@@ -749,7 +826,7 @@ def summarize(vid, save=True):
         if score < MIN_ENTITY_SCORE:
             dropped += 1
             continue
-        if not _in_source(name, e.get("evidence") or context, source_blob):
+        if not _in_source(name, e.get("evidence") or context, source_blob, source_raw):
             dropped += 1
             continue
         try:
@@ -759,14 +836,18 @@ def summarize(vid, save=True):
         entities.append({"type": etype, "name": name[:40], "context": context[:60],
                          "evidence": str(e.get("evidence") or "")[:80], "t": t,
                          "score": score, "url": normalize_entity_url(e.get("url"))})
-    # 旧模型仍可能带 tools：只把「实体里没有的名字」补成 type=tool，
-    # 同名项一律按规范化名称合并，工具不再是第二套数据。
+    # 旧模型仍可能带 tools：同名同类型按规范化名称合并；实体已给出 ai/term
+    # 角色时保留原角色，只在缺少 tool 角色时补一条 tool，工具不再是第二套数据。
     raw_tools = data.get("tools") or []
     if isinstance(raw_tools, str):
         raw_tools = [raw_tools]
     tool_names = [str(t).strip() for t in raw_tools
-                  if isinstance(t, str) and t.strip() and _in_source(t, "", source_blob)]
-    entities = entity_merge.merge_entities(entities, tool_names, legacy_tools=True)
+                  if isinstance(t, str) and t.strip()
+                  and _in_source(t, "", source_blob, source_raw)]
+    # 模型若仍输出旧 tools，保留它已经给出的 ai/term 角色，只按角色补 tool；
+    # 不改写原角色，避免同名多角色在生成阶段被吞掉。
+    entities = entity_merge.merge_entities(
+        entities, tool_names, legacy_tools=True, rewrite_legacy_roles=False)
     # 泛化名词且没有上下文/原文证据的 term 不占名额；term 最多 4 条。
     entities = [e for e in entities if not entity_merge.is_weak_term(e)]
     entities.sort(key=lambda x: (-x["score"], x["t"]))
@@ -819,7 +900,7 @@ def summarize(vid, save=True):
         "sources": [{"title": s["title"], "url": s["url"], "snippet": s.get("snippet", "")} for s in sources],
         "scoring": {"min_entity": MIN_ENTITY_SCORE, "min_highlight": MIN_HIGHLIGHT_SCORE,
                     "dropped": dropped,
-                    "rule": "证据校验 + 0-100 重要性评分 + 同名归一 + term 门槛",
+                    "rule": "证据校验 + 0-100 重要性评分 + 同名同角色归一 + 多角色保留 + term 门槛",
                     "layered": bool(layered), "degraded": degraded,
                     "segments_total": len(segs), "chars_total": total_chars,
                     "ocr_total": len(ocrs), "visual_total": len(visual),

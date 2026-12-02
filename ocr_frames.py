@@ -170,7 +170,8 @@ def run_ocr(video, frames_dir, conf, should_stop=None, sampled=None, on_progress
     指标口径（全部为真实测量，不估算）：
     - frames_total：时间轴位置总数，等于 frames。
     - frames_reused：命中同内容复用、未调用引擎的位置数。
-    - frames_done：已处理完成的时间轴位置数（正常结束时等于 frames_total）。
+    - frames_done：已处理完成的时间轴位置数（正常结束时等于 frames_total；
+      取消时等于取消前真正完成的位置数，不再固定为 0）。
     - engines_initialized：构造成功的 RapidOCR 实例数。
     - init_ms：所有实例构造耗时之和（累计墙钟；并行构造时会按实例累加，
       因此可能超过整体墙钟），不含识别调用。
@@ -214,9 +215,12 @@ def run_ocr(video, frames_dir, conf, should_stop=None, sampled=None, on_progress
         result["inference_ms"] = round(snapshot["inference_ms"], 3)
         return snapshot
 
+    frames_done = 0
+
     def cancelled():
         sync_metrics()
         result.update(status="cancelled", blocks=[], urls=[], error=None)
+        result["frames_done"] = frames_done
         return result
 
     if should_stop and should_stop():
@@ -315,7 +319,6 @@ def run_ocr(video, frames_dir, conf, should_stop=None, sampled=None, on_progress
 
     per_frame = []
     failed = 0
-    frames_done = 0
     resolved = {}
     init_failed = False
 
@@ -369,7 +372,7 @@ def run_ocr(video, frames_dir, conf, should_stop=None, sampled=None, on_progress
                     if len(text) >= min_len and score >= min_conf:
                         lines.append({"text": text, "score": round(score, 3)})
                 if lines:
-                    per_frame.append({"ts": ts, "lines": lines,
+                    per_frame.append({"pos": position, "ts": ts, "lines": lines,
                                       "text": " | ".join(l["text"] for l in lines)})
             emit_progress(frames_done)
     finally:
@@ -384,10 +387,12 @@ def run_ocr(video, frames_dir, conf, should_stop=None, sampled=None, on_progress
                       error=f"OCR 引擎初始化失败：{detail}")
         return result
 
-    # 相邻帧同文合并
+    # 相邻帧同文合并：只允许相邻采样位置（列表位置连续）合并，
+    # 空帧/识别失败/低置信过滤后无文字的位置不在 per_frame 中，因此自然打断块。
     blocks = []
+    last_position = None
     for fr in per_frame:
-        if blocks:
+        if blocks and fr["pos"] == last_position + 1:
             prev = blocks[-1]
             ratio = difflib.SequenceMatcher(None, _norm(prev["text"]), _norm(fr["text"])).ratio()
             if ratio >= sim:
@@ -396,6 +401,7 @@ def run_ocr(video, frames_dir, conf, should_stop=None, sampled=None, on_progress
                 # 保留置信度更高的版本
                 if sum(l["score"] for l in fr["lines"]) > sum(l["score"] for l in prev["lines"]):
                     prev["text"], prev["lines"] = fr["text"], fr["lines"]
+                last_position = fr["pos"]
                 continue
         blocks.append({
             "start": round(fr["ts"], 3),
@@ -405,6 +411,7 @@ def run_ocr(video, frames_dir, conf, should_stop=None, sampled=None, on_progress
             "frames": 1,
             "urls": [],
         })
+        last_position = fr["pos"]
 
     all_urls = []
     for b in blocks:

@@ -191,6 +191,27 @@ class SpeakerNameTest(unittest.TestCase):
         self.assertEqual(db.get_speakers(self.vid)[0]["name"], "张三")
 
     # ---------------------------------------------------------------- 签名失配与恢复
+    def test_empty_signature_alias_does_not_confirm_an_absent_speaker(self):
+        """说话人缺席时不能用空分组当已确认基线，真实分组回来必须还能确认。"""
+        db.clear_results(self.vid)
+        # 只剩另一位说话人，目标说话人 "0" 暂时缺席
+        db.append_segment(self.vid, self.segments[1], 1, "1")
+        db.save_speaker_alias(self.vid, "0", "张老师", 0, "manual", "", False)
+        db.restore_manual_speakers(self.vid, db.get_speaker_aliases(self.vid))
+
+        alias = db.get_speaker_aliases(self.vid)[0]
+        self.assertEqual(alias["signature"], "", "缺席时不得把空分组固化成签名")
+        self.assertFalse(alias["confirmed"], "缺席时不得建立已确认基线")
+        self.assertEqual(db.get_speakers(self.vid)[0]["name"], "")
+
+        # 真实分组回来后，空签名仍应能以当前分组为基线重新确认
+        db.append_segment(self.vid, self.segments[0], 0, "0")
+        db.restore_manual_speakers(self.vid, db.get_speaker_aliases(self.vid))
+        speaker = [s for s in db.get_speakers(self.vid) if s["id"] == "0"][0]
+        self.assertTrue(speaker["confirmed"])
+        self.assertEqual(speaker["name"], "张老师")
+        self.assertTrue(db.get_speaker_aliases(self.vid)[0]["signature"])
+
     def test_signature_mismatch_keeps_original_signature_for_later_recovery(self):
         self._rename_manual()
         original = db.get_speaker_aliases(self.vid)[0]["signature"]

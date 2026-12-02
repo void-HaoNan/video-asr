@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
+import http.server
 import json
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -73,6 +75,113 @@ class VisionUnderstandingTest(unittest.TestCase):
         self.assertEqual(result["status"], "cancelled")
         self.assertEqual(result["blocks"], [])
         post.assert_not_called()
+
+
+class VisionRedirectSafetyTest(unittest.TestCase):
+    """画面语义请求只允许同源重定向，绝不把 Authorization 带到其他主机/端口。"""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="video-asr-vision-redirect-")
+        self.addCleanup(self.temp.cleanup)
+        self.frame = os.path.join(self.temp.name, "f_00001.jpg")
+        with open(self.frame, "wb") as file:
+            file.write(b"jpeg")
+
+    def _serve(self, handler):
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server.server_address[1], server
+
+    @staticmethod
+    def _read_body(handler):
+        length = int(handler.headers.get("Content-Length") or 0)
+        if length:
+            handler.rfile.read(length)
+
+    @staticmethod
+    def _reply(handler, body):
+        handler.send_response(200)
+        handler.send_header("Content-Type", "application/json")
+        handler.send_header("Content-Length", str(len(body)))
+        handler.end_headers()
+        handler.wfile.write(body)
+
+    def test_cross_origin_redirect_is_refused_without_leaking_authorization(self):
+        second_hits = []
+
+        class SecondHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                second_hits.append({key.lower(): value
+                                    for key, value in self.headers.items()})
+                VisionRedirectSafetyTest._reply(self, json.dumps({
+                    "choices": [{"message": {"content": "{\"observations\": []}"}}]
+                }).encode("utf-8"))
+
+        second_port, _ = self._serve(SecondHandler)
+        first_headers = []
+
+        class FirstHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                VisionRedirectSafetyTest._read_body(self)
+                first_headers.append({key.lower(): value
+                                      for key, value in self.headers.items()})
+                self.send_response(302)
+                self.send_header(
+                    "Location", f"http://127.0.0.1:{second_port}/moved")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        first_port, _ = self._serve(FirstHandler)
+        conf = {"api_base": f"http://127.0.0.1:{first_port}/v1",
+                "api_key": "test-key", "model": "qwen3.8-omni-flash",
+                "timeout_sec": 5}
+
+        with self.assertRaises(Exception) as caught:
+            vision_understanding._post(conf, [(1, 0.0, self.frame)])
+
+        self.assertEqual(caught.exception.__class__.__name__, "RedirectRefused")
+        self.assertEqual(second_hits, [])
+        self.assertEqual(first_headers[0].get("authorization"), "Bearer test-key")
+
+    def test_same_origin_redirect_succeeds_and_keeps_authorization(self):
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                VisionRedirectSafetyTest._read_body(self)
+                self.send_response(302)
+                self.send_header("Location", "/moved")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_GET(self):
+                seen.append({key.lower(): value
+                             for key, value in self.headers.items()})
+                VisionRedirectSafetyTest._reply(self, json.dumps({
+                    "choices": [{"message": {"content": "{\"observations\": []}"}}]
+                }).encode("utf-8"))
+
+        port, _ = self._serve(Handler)
+        conf = {"api_base": f"http://127.0.0.1:{port}/v1",
+                "api_key": "test-key", "model": "qwen3.8-omni-flash",
+                "timeout_sec": 5}
+
+        content = vision_understanding._post(conf, [(1, 0.0, self.frame)])
+
+        self.assertEqual(json.loads(content), {"observations": []})
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0].get("authorization"), "Bearer test-key")
 
 
 class SharedFramesTest(unittest.TestCase):

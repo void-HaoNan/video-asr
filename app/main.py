@@ -1,13 +1,14 @@
 # -*- coding: utf-8 -*-
 """FastAPI 服务：任务接口 + 媒体流 + 单页面板"""
 import asyncio
+import html
 import json
 import os
-import queue
 import re
 import secrets
 import shutil
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -28,6 +29,7 @@ import control
 import db
 import entity_merge
 import events
+import http_redirect
 import pipeline
 import worker
 import llm_summary
@@ -54,6 +56,21 @@ AUDIO_EXTENSIONS = {
     ".mka", ".ac3", ".wv",
 }
 MEDIA_EXTENSIONS = VIDEO_EXTENSIONS | AUDIO_EXTENSIONS
+# 流媒体按真实扩展名返回 Content-Type：容器/编码不同，统一 video/mp4 会让
+# 浏览器用错解码器（例如 mkv/flac）。
+MEDIA_MIME_TYPES = {
+    ".mp4": "video/mp4", ".m4v": "video/mp4", ".mkv": "video/x-matroska",
+    ".mov": "video/quicktime", ".avi": "video/x-msvideo", ".webm": "video/webm",
+    ".flv": "video/x-flv", ".ts": "video/mp2t", ".m2ts": "video/mp2t",
+    ".mts": "video/mp2t", ".wmv": "video/x-ms-wmv", ".3gp": "video/3gpp",
+    ".mpg": "video/mpeg", ".mpeg": "video/mpeg", ".vob": "video/dvd",
+    ".rmvb": "application/vnd.rn-realmedia-vbr",
+    ".rm": "application/vnd.rn-realmedia",
+    ".mp3": "audio/mpeg", ".wav": "audio/wav", ".m4a": "audio/mp4",
+    ".aac": "audio/aac", ".flac": "audio/flac", ".ogg": "audio/ogg",
+    ".opus": "audio/opus", ".wma": "audio/x-ms-wma", ".amr": "audio/amr",
+    ".mka": "audio/x-matroska", ".ac3": "audio/ac3", ".wv": "audio/x-wavpack",
+}
 
 # 设置值长度上限（字符串键与密钥）。
 MAX_SETTING_STR_LEN = 512
@@ -72,6 +89,10 @@ BOOL_SETTING_KEYS = {"web_search", "asr_enabled", "ocr_enabled", "vision_enabled
 
 # 插件配对相关设置只能由专用端点维护：通用 PUT 直接改写等于绕过配对与一次性配对码。
 EXTENSION_CONTROL_SETTINGS = {"extension_token", "extension_origin", "extension_pair_code"}
+
+# 全局四项开关与 task_preset 的“读→合并→校验→写”必须串行，否则并发部分保存会
+# 让预设与开关互相错位，或让密钥清除与其它字段写入混搭成半个请求。
+_SETTINGS_LOCK = threading.RLock()
 
 # Origin / Sec-Fetch-Site 防护只作用于会改变状态的方法，GET/SSE 不受影响。
 STATE_CHANGING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
@@ -97,6 +118,14 @@ def _is_media_path(path) -> bool:
         return os.path.splitext(path)[1].lower() in MEDIA_EXTENSIONS
     except (TypeError, ValueError):
         return False
+
+
+def _media_type(path) -> str:
+    try:
+        ext = os.path.splitext(path)[1].lower()
+    except (TypeError, ValueError):
+        return "application/octet-stream"
+    return MEDIA_MIME_TYPES.get(ext, "application/octet-stream")
 
 
 def _realpath(path):
@@ -245,6 +274,14 @@ def _task_effective_options(video):
             for key in db.OPTION_KEYS}
 
 
+def _validate_option_combination(values):
+    """四项开关的业务约束：至少开一个字幕/画面通道，且说话人分离依赖字幕转写。"""
+    if not any(values.get(key) for key in ("asr_enabled", "ocr_enabled", "vision_enabled")):
+        raise HTTPException(400, "字幕转写、画面文字转写和画面语义转写不能同时关闭")
+    if values.get("diarization_enabled") and not values.get("asr_enabled"):
+        raise HTTPException(400, "关闭字幕转写时不能启用说话人分离")
+
+
 def _option_values(req, base=None):
     """解析并校验四项开关；base 为未显式传字段时的回退值。"""
     base = _global_options() if base is None else base
@@ -256,18 +293,17 @@ def _option_values(req, base=None):
         if value is None:
             value = db.get_setting(key)
         values[key] = bool(value)
-    if not any(values[key] for key in ("asr_enabled", "ocr_enabled", "vision_enabled")):
-        raise HTTPException(400, "字幕转写、画面文字转写和画面语义转写不能同时关闭")
-    if values["diarization_enabled"] and not values["asr_enabled"]:
-        raise HTTPException(400, "关闭字幕转写时不能启用说话人分离")
+    _validate_option_combination(values)
     return values
 
 
 def _save_global_options(values):
     """保存全局四项开关，并把 task_preset 同步为匹配的固定预设或 custom。"""
     payload = {key: bool(values[key]) for key in db.OPTION_KEYS}
-    payload["task_preset"] = db.preset_for_options(payload)
-    db.save_settings(payload)
+    with _SETTINGS_LOCK:
+        _validate_option_combination(payload)
+        payload["task_preset"] = db.preset_for_options(payload)
+        db.save_settings(payload)
 
 
 class SettingsReq(BaseModel):
@@ -428,6 +464,29 @@ def _rebuild_existing(existing, platform):
     return vid
 
 
+def _find_legacy_bilibili_source(source):
+    """旧版规范化落库的 B 站 source 仍可复用。
+
+    旧版会把 bvid/avid/id/v/list 等参数一并写进 source；新版只保留 p/t。
+    这里只在 platform='bilibili' 的行内解析并比较精确身份 (BV/av 号, 分P)，
+    不做 LIKE 全表模糊匹配，source 唯一索引与已有行都保持不变。
+    """
+    if metadata.detect_platform(source) != "bilibili":
+        return None
+    identity = metadata.bilibili_identity(source)
+    if not identity:
+        return None
+    with db.conn() as c:
+        rows = c.execute(
+            "SELECT * FROM videos WHERE platform='bilibili' ORDER BY created_at DESC"
+        ).fetchall()
+    for row in rows:
+        item = dict(row)
+        if metadata.bilibili_identity(item.get("source") or "") == identity:
+            return item
+    return None
+
+
 @app.post("/api/parse")
 def parse_link(req: CreateReq):
     """导入前预览：清洗分享文案，返回规范链接、标题、标签、封面。"""
@@ -465,7 +524,7 @@ def create(req: CreateReq):
     # 新任务执行时读取最新全局设置；只有重新处理会把当前选择固化到任务。
     _option_values(req)
     # force=true 时复用同一 vid 重建（清空旧结果重新排队），避免产生重复 source 行。
-    existing = db.find_by_source(source)
+    existing = db.find_by_source(source) or _find_legacy_bilibili_source(source)
     if existing and not req.force:
         return _reused_payload(existing["id"], platform, share_tags)
     created = False
@@ -673,9 +732,10 @@ def set_ocr(vid: str, req: ControlReq):
         raise HTTPException(
             409, "该任务已保存自定义处理项，任务行开关不会改全局；请用「重新处理」调整本任务")
     # 任务行开关只更新全局设置，不再为单个任务悄悄写入局部覆盖。
-    values = _global_options()
-    values["ocr_enabled"] = bool(req.enabled)
-    _save_global_options(values)
+    with _SETTINGS_LOCK:
+        values = _global_options()
+        values["ocr_enabled"] = bool(req.enabled)
+        _save_global_options(values)
     events.publish(vid, {"type": "ocr", "enabled": bool(req.enabled)})
     return {"ok": True, "ocr_enabled": bool(req.enabled), "scope": "global"}
 
@@ -689,7 +749,11 @@ def _safe_remove_workdir(vid):
         return False, "非法任务ID"
     work_root = os.path.realpath(os.path.join(BASE, "work"))
     target = os.path.realpath(os.path.join(work_root, vid))
-    if os.path.commonpath([work_root, target]) != work_root or target == work_root:
+    try:
+        inside = os.path.commonpath([work_root, target]) == work_root
+    except (ValueError, OSError):                # 跨盘符 junction/符号链接：commonpath 会抛错
+        return False, "路径校验未通过"
+    if not inside or target == work_root:
         return False, "路径校验未通过"
     if not os.path.isdir(target):
         return False, ""
@@ -715,6 +779,9 @@ def remove(vid: str):
     events.publish(vid, {"type": "deleted"})
     events.forget(vid)
     control.forget(vid)
+    forget_lock = getattr(llm_summary, "forget_lock", None)
+    if callable(forget_lock):
+        forget_lock(vid)
     return {"ok": True, "disk_removed": disk_removed, "disk_error": disk_error}
 
 
@@ -747,6 +814,7 @@ def _event_snapshot(vid, video=None):
     saved = db.get_summary(vid) or {}
     return {
         "type": "snapshot", "id": vid,
+        "stream_id": events.STREAM_ID,
         "status": current.get("status"), "stage": current.get("stage") or "",
         "progress": current.get("progress") or 0, "error": current.get("error") or "",
         "summary": {"status": saved.get("status") or "none",
@@ -756,17 +824,20 @@ def _event_snapshot(vid, video=None):
 
 
 @app.get("/api/videos/{vid}/events")
-async def video_events(vid: str, request: Request, since: int = 0, after: int = 0):
+async def video_events(vid: str, request: Request, since: int = 0, after: int = 0,
+                       stream_id: str = ""):
     """任务实时事件流（含字幕转写增量）。
 
     since: 客户端已有的最后一段 idx（断线补发用）
-    after: 客户端已收到的最后一条事件 seq
+    after: 客户端已收到的最后一条事件 seq；若游标来自旧进程（大于本进程 current_seq）
+           或显式 stream_id 不匹配，则按 0 重放本进程事件，避免丢失 ready/extras。
+    stream_id: 可选，客户端上次收到的进程级事件流标识；不传时保持旧客户端兼容。
     """
     if not db.get(vid):
         raise HTTPException(404, "任务不存在")
 
     async def gen():
-        q = events.subscribe(vid)
+        q = events.subscribe_async(vid)
         try:
             # 先订阅再取序号/快照，期间的新事件留在队列；快照不占 seq，不改变断线游标。
             seq = events.current_seq(vid)
@@ -774,6 +845,14 @@ async def video_events(vid: str, request: Request, since: int = 0, after: int = 
             snapshot = _event_snapshot(vid, cur)
             snapshot["seq"] = seq
             yield _sse(snapshot)
+
+            # 旧进程的 after 会大于本进程 current_seq；跨 stream_id 的游标同样不可信。
+            # 两种情况都从 0 重放，否则 ready/extras 这类一次性事件会永久丢失。
+            replay_after = after
+            if replay_after < 0 or replay_after > seq \
+                    or (stream_id and stream_id != events.STREAM_ID):
+                replay_after = 0
+
             # 1) 先建订阅，再补历史 —— 补发窗口内产生的新事件会留在队列里
             for seg in db.segments_since(vid, since):
                 payload = {
@@ -783,11 +862,11 @@ async def video_events(vid: str, request: Request, since: int = 0, after: int = 
                 }
                 yield _sse(payload, f"seg-{seg['idx']}")
 
-            for ev in events.recent(vid, after):
+            for ev in events.recent(vid, replay_after):
                 yield _sse(ev, f"evt-{ev['seq']}")
 
             # 已完成的任务：总结是独立后台线程，补发一个终态，避免前端永远等待
-            last = events.recent(vid, after)
+            last = events.recent(vid, replay_after)
             if cur and cur.get("status") == "done" \
                     and snapshot["summary"]["status"] not in ("done", "failed") and not any(
                     e.get("type") == "summary" for e in last):
@@ -798,13 +877,15 @@ async def video_events(vid: str, request: Request, since: int = 0, after: int = 
                     return
 
             # 2) 实时循环：done 后继续等自动总结的终态；超时自动释放连接
-            deadline = time.time() + 300
-            while time.time() < deadline:
+            # 事件由 publish 经 call_soon_threadsafe 投递到 asyncio.Queue，
+            # 这里只做异步等待，不再占用线程轮询阻塞队列。
+            deadline = time.monotonic() + 300
+            while time.monotonic() < deadline:
                 if await request.is_disconnected():
                     break
                 try:
-                    item = await asyncio.to_thread(q.get, True, 1.0)
-                except queue.Empty:
+                    item = await asyncio.wait_for(q.get(), 1.0)
+                except asyncio.TimeoutError:
                     yield ": ping\n\n"
                     continue
                 eid = (f"seg-{item['idx']}" if item.get("type") == "segment"
@@ -860,7 +941,22 @@ def stream(vid: str):
     path = _allowed_stream_path(vid, v, v.get("video_path") or "")
     if not path:
         raise HTTPException(404, "视频文件不存在")
-    return FileResponse(path, media_type="video/mp4")
+    return FileResponse(path, media_type=_media_type(path))
+
+
+COVER_RETRY_SECONDS = 24 * 3600
+
+
+def _cover_failed_recently(v) -> bool:
+    """封面下载是否处于 24h 负缓存期内：失败后短期不再外呼，避免列表反复请求。"""
+    raw = v.get("cover_failed_at")
+    if not raw:
+        return False
+    try:
+        failed_at = time.mktime(time.strptime(str(raw), "%Y-%m-%d %H:%M:%S"))
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return (time.time() - failed_at) < COVER_RETRY_SECONDS
 
 
 @app.get("/api/videos/{vid}/cover")
@@ -868,6 +964,7 @@ def cover(vid: str):
     """任务封面：优先本地缓存，其次按需抓取，最后返回平台占位图。
 
     缓存封面只允许来自 work/<vid> 目录，越界/非法路径直接 404，不泄露文件内容。
+    抓取失败记 cover_failed_at 做 24h 负缓存；成功落库时清空该标记。
     """
     v = db.get(vid)
     if not v:
@@ -879,13 +976,14 @@ def cover(vid: str):
         full = os.path.join(BASE, path)
         if os.path.isfile(full):
             return FileResponse(full)
-    if v.get("thumbnail_url"):
+    if v.get("thumbnail_url") and not _cover_failed_recently(v):
         workdir = os.path.join(BASE, "work", vid)
         saved = metadata.download_thumbnail(v["thumbnail_url"], workdir)
         if saved and _cover_in_workdir(vid, saved) and os.path.isfile(os.path.join(BASE, saved)):
-            db.update(vid, cover_path=saved)
+            db.update(vid, cover_path=saved, cover_failed_at=None)
             return FileResponse(os.path.join(BASE, saved))
-    label = (v.get("platform") or "video")[:12]
+        db.update(vid, cover_failed_at=db.now())
+    label = html.escape((v.get("platform") or "video")[:12])
     svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="160" height="90" viewBox="0 0 160 90">'
            f'<rect width="160" height="90" rx="10" fill="#e9edf5"/>'
            f'<text x="80" y="52" text-anchor="middle" font-family="sans-serif" '
@@ -942,14 +1040,18 @@ def search(q: str, vid: str | None = None, src: str = "all"):
         items.sort(key=lambda x: x["start"])
         return {"items": items[:50]}
 
-    like = f"%{q}%"
+    # LIKE 按字面值匹配：用户输入里的 % / _ / 反斜杠都是普通字符，
+    # 先转义再配 ESCAPE '\'，否则 q='%' 会命中全部行。
+    escaped = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    like = f"%{escaped}%"
 
     def visual_rows(c):
         # 画面语义按描述与画面原文（verbatim）双字段匹配；只在命中原文、描述里
         # 看不到查询词时把原文附上，结果行才看得到命中词（前端高亮依赖 text）。
         out = []
         for r in c.execute("SELECT video_id, start, text, verbatim FROM visual_blocks "
-                           "WHERE text LIKE ? OR verbatim LIKE ?", (like, like)):
+                           "WHERE text LIKE ? ESCAPE '\\' OR verbatim LIKE ? ESCAPE '\\'",
+                           (like, like)):
             text = r["text"] or ""
             verbatim = r["verbatim"] or ""
             if verbatim and needle not in text.lower():
@@ -961,18 +1063,22 @@ def search(q: str, vid: str | None = None, src: str = "all"):
     with db.conn() as c:
         if src == "asr":
             rows = [dict(r) for r in c.execute(
-                "SELECT video_id, start, text, 'asr' AS src FROM segments WHERE text LIKE ?",
+                "SELECT video_id, start, text, 'asr' AS src FROM segments "
+                "WHERE text LIKE ? ESCAPE '\\'",
                 (like,))]
         elif src == "visual":
             rows = visual_rows(c)
         elif src == "ocr":
             rows = [dict(r) for r in c.execute(
-                "SELECT video_id, start, text, 'ocr' AS src FROM ocr_blocks WHERE text LIKE ?",
+                "SELECT video_id, start, text, 'ocr' AS src FROM ocr_blocks "
+                "WHERE text LIKE ? ESCAPE '\\'",
                 (like,))] + visual_rows(c)
         else:  # all（兼容旧调用：字幕转写+画面文字+画面语义）
             rows = [dict(r) for r in c.execute(
-                "SELECT video_id, start, text, 'asr' AS src FROM segments WHERE text LIKE ?"
-                " UNION ALL SELECT video_id, start, text, 'ocr' FROM ocr_blocks WHERE text LIKE ?",
+                "SELECT video_id, start, text, 'asr' AS src FROM segments "
+                "WHERE text LIKE ? ESCAPE '\\'"
+                " UNION ALL SELECT video_id, start, text, 'ocr' FROM ocr_blocks "
+                "WHERE text LIKE ? ESCAPE '\\'",
                 (like, like))] + visual_rows(c)
     if vid:
         rows = [r for r in rows if r["video_id"] == vid]
@@ -1064,7 +1170,10 @@ def _models_config(values: dict):
     if not isinstance(api_key, str):
         raise HTTPException(400, "api_key 格式无效")
     api_key = api_key.strip()
-    if not api_key or "***" in api_key:
+    if api_key == "__CLEAR__":
+        # 与 /settings/test* 的三态一致：已清除时不得回退已保存密钥，只允许环境变量兜底。
+        api_key = os.environ.get("DEEPSEEK_API_KEY", "")
+    elif not api_key or "***" in api_key:
         api_key = db.get_setting("api_key", "") or os.environ.get("DEEPSEEK_API_KEY", "")
     return api_base, api_key
 
@@ -1091,6 +1200,16 @@ def _models_network_error(error):
     if isinstance(reason, TimeoutError) or "timed out" in text or "timeout" in text:
         return _models_timeout_error()
     return "无法连接 API 地址，请检查网络与地址是否正确"
+
+
+# 同源重定向实现统一收敛到 http_redirect；保留旧内部名称兼容既有调用与测试。
+API_MAX_REDIRECTS = http_redirect.DEFAULT_MAX_REDIRECTS
+_REDIRECT_CODES = http_redirect.REDIRECT_CODES
+_RedirectRefused = http_redirect.RedirectRefused
+_TooManyRedirects = http_redirect.TooManyRedirects
+_url_origin = http_redirect.url_origin
+_next_redirect_request = http_redirect.next_redirect_request
+_open_same_origin = http_redirect.open_same_origin
 
 
 def _read_models_payload(response):
@@ -1121,11 +1240,14 @@ def list_models(req: SettingsReq | None = None):
 
     request = urllib.request.Request(
         _models_url(api_base),
-        headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
+        headers={"Accept": "application/json"},
         method="GET",
     )
+    # Authorization 只随第一跳发送：即使重定向处理出现异常，urllib 也不会把它
+    # 复制到新请求；正常同源跳转由 http_redirect.open_same_origin 逐跳显式补回。
+    request.add_unredirected_header("Authorization", f"Bearer {api_key}")
     try:
-        response = urllib.request.urlopen(request, timeout=MODELS_TIMEOUT)
+        response = http_redirect.open_same_origin(request, MODELS_TIMEOUT)
         try:
             body = _read_models_payload(response)
         finally:
@@ -1135,6 +1257,12 @@ def list_models(req: SettingsReq | None = None):
                     close()
                 except Exception:
                     pass
+    except http_redirect.RedirectRefused:
+        return {"ok": False, "error": "API 地址要求重定向到其他主机或降级协议，"
+                                      "已拒绝发送 API Key；请直接填写最终 API 地址"}
+    except http_redirect.TooManyRedirects:
+        return {"ok": False, "error": f"API 地址重定向次数过多（超过 {API_MAX_REDIRECTS} 次），"
+                                      "请直接填写最终 API 地址"}
     except urllib.error.HTTPError as exc:
         try:
             exc.read()
@@ -1197,11 +1325,37 @@ def _validate_settings(vals: dict):
         raise HTTPException(400, "task_preset 只能是固定预设或 custom")
 
 
+def _draft_secret_values(values, keys):
+    """按保存/模型列表的语义清理测试请求里的凭据草稿。
+
+    空串与掩码表示“沿用已保存的凭据”，从草稿中移除后由解析层回退数据库；
+    __CLEAR__ 表示“已清除”，单独返回，调用方不得再回退到已保存值。
+    """
+    cleaned = dict(values)
+    cleared = set()
+    for key in keys:
+        if key not in cleaned or not isinstance(cleaned[key], str):
+            continue
+        value = cleaned[key]
+        if value == "__CLEAR__":
+            cleaned.pop(key)
+            cleared.add(key)
+        elif value.strip() == "" or "***" in value:
+            cleaned.pop(key)
+    return cleaned, cleared
+
+
+def _merged_global_options(vals):
+    """把请求里的四项字段合并到当前全局设置，得到最终会生效的组合。"""
+    merged = _global_options()
+    merged.update({key: bool(vals[key]) for key in db.OPTION_KEYS if key in vals})
+    return merged
+
+
 def _normalize_task_preset(vals):
     """保持 task_preset 与四项全局开关一致：预设展开为开关，开关反推预设。"""
+    merged = _merged_global_options(vals)
     if any(key in vals for key in db.OPTION_KEYS):
-        merged = _global_options()
-        merged.update({key: bool(vals[key]) for key in db.OPTION_KEYS if key in vals})
         vals["task_preset"] = db.preset_for_options(merged)
     elif vals.get("task_preset") and vals["task_preset"] != "custom":
         vals.update(db.options_for_preset(vals["task_preset"]))
@@ -1212,17 +1366,24 @@ def put_settings(req: SettingsReq):
     """保存设置。逐键校验后写入；两个密钥支持 __CLEAR__ 清除、掩码回传不覆盖、空串不覆盖。"""
     vals = dict(req.values or {})
     _validate_settings(vals)
-    _normalize_task_preset(vals)
-    for key in db.SECRET_SETTINGS:
-        k = vals.get(key)
-        if k == "__CLEAR__":
-            db.clear_setting(key)
-            vals.pop(key, None)
-        elif isinstance(k, str) and ("***" in k or k.strip() == ""):
-            # 掩码或空串都表示"不修改"，避免覆盖真实密钥
-            vals.pop(key, None)
-    db.save_settings(vals)
-    return db.get_settings()
+    touches_options = any(key in vals for key in db.OPTION_KEYS) or "task_preset" in vals
+    # 只有本次请求真的触及四项开关/预设时才做组合校验：历史库里的非法组合
+    # 仍应允许用户清除密钥或修改模型，而不是被永久锁死。
+    with _SETTINGS_LOCK:
+        if touches_options:
+            _normalize_task_preset(vals)
+            # 合并后的最终四项先校验再落库，非法组合不得产生任何部分写入。
+            _validate_option_combination(_merged_global_options(vals))
+        for key in db.SECRET_SETTINGS:
+            k = vals.get(key)
+            if k == "__CLEAR__":
+                db.clear_setting(key)
+                vals.pop(key, None)
+            elif isinstance(k, str) and ("***" in k or k.strip() == ""):
+                # 掩码或空串都表示"不修改"，避免覆盖真实密钥
+                vals.pop(key, None)
+        db.save_settings(vals)
+        return db.get_settings()
 
 
 @app.post("/api/settings/test")
@@ -1231,6 +1392,9 @@ def test_settings(req: SettingsReq | None = None):
         values = req.values if req else None
         if values is not None:
             _validate_settings(values)
+            values, cleared = _draft_secret_values(values, ("api_key",))
+            for key in cleared:
+                values[key] = ""
         content, model, provider = llm_summary._call_llm([
             {"role": "user", "content": "只回复两个字：可用"}
         ], timeout=30, json_mode=False, config=values)
@@ -1240,17 +1404,27 @@ def test_settings(req: SettingsReq | None = None):
 
 
 def _asr_conf_from_settings(overrides=None):
-    """读取当前生效的 ASR 配置；测试时可使用未保存的草稿。"""
+    """读取当前生效的 ASR 配置；测试时可使用未保存的草稿。
+
+    环境变量 DOUBAO_API_KEY 的注入与真实执行共用 asr_backends 的同一实现，
+    保证「测试通过」与「实际能跑」使用的是同一份凭据。
+    """
     cfg = pipeline.load_config()
-    return asr_config.resolve(cfg, overrides=overrides)
+    conf = asr_config.resolve(cfg, overrides=overrides)
+    import asr_backends
+    return asr_backends._inject_cloud_key(conf)
 
 
 @app.post("/api/settings/test-asr")
 def test_asr(req: SettingsReq | None = None):
     """测试云端字幕转写配置是否可用：仅做鉴权与提交探测，不等待完整字幕转写。"""
-    if req is not None:
-        _validate_settings(req.values)
-    conf = _asr_conf_from_settings(req.values if req else None)
+    values = req.values if req else None
+    if values is not None:
+        _validate_settings(values)
+        values, cleared = _draft_secret_values(values, ("asr_doubao_key",))
+        for key in cleared:
+            values[key] = ""
+    conf = _asr_conf_from_settings(values)
     doubao = conf.get("doubao") or {}
     key = (doubao.get("api_key") or "").strip()
     if not key:
@@ -1280,8 +1454,11 @@ def test_asr(req: SettingsReq | None = None):
 def test_vision(req: SettingsReq):
     values = req.values or {}
     _validate_settings(values)
+    values, cleared = _draft_secret_values(values, ("vision_api_key",))
     key = values.get("vision_api_key") or ""
-    if not key or "***" in key:
+    if "vision_api_key" in cleared:
+        key = ""                       # 已清除：不得回退已保存密钥，交给环境变量兜底
+    elif not key:
         key = db.get_setting("vision_api_key", "")
     conf = {
         "api_base": values.get("vision_api_base") or db.get_setting("vision_api_base", ""),

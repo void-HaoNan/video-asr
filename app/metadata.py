@@ -35,6 +35,10 @@ DROP_KEYS = {
     "X-Bogus", "verifyFp", "s_v_web_id", "a_bogus", "webid", "wid",
 }
 KEEP_KEYS = {"v", "t", "list", "bvid", "avid", "modal_id", "video_id", "id"}
+# B站视频路径已含 BV/av 时，查询串里的身份参数会制造同一视频的第二个 source。
+BILIBILI_PLAY_KEYS = ("p", "t")
+BILIBILI_VIDEO_PATH_RE = re.compile(r"^/video/(BV[0-9A-Za-z]{10}|av\d+)(?:/|$)", re.I)
+BILIBILI_BV_RE = re.compile(r"^BV[0-9A-Za-z]{10}$", re.I)
 PLATFORM_RULES = (
     ("douyin", ("douyin.com", "iesdouyin.com")),
     ("bilibili", ("bilibili.com", "b23.tv", "bili2233.cn")),
@@ -169,6 +173,63 @@ def _filtered_query(url: str, extra_keep=()) -> list:
     return out
 
 
+def _bilibili_search_page(parts, host: str) -> bool:
+    """B站搜索页不是视频，Python 侧与插件一致返回空。"""
+    path = parts.path or ""
+    return host.startswith("search.") or path == "/search" or path.startswith("/search/")
+
+
+def _bilibili_video_id(parts, host: str) -> str:
+    """只从视频路径或结构化 bvid/aid 参数取身份，避免搜索页里的 BV 字样被当成视频。"""
+    path = parts.path or ""
+    if _bilibili_search_page(parts, host):
+        return ""
+    match = BILIBILI_VIDEO_PATH_RE.match(path)
+    if match:
+        raw = match.group(1)
+        return ("BV" if raw[:2].lower() == "bv" else "av") + raw[2:]
+    query = urllib.parse.parse_qs(parts.query, keep_blank_values=False)
+    bvid = (query.get("bvid") or [""])[0].strip()
+    if BILIBILI_BV_RE.match(bvid):
+        return "BV" + bvid[2:]
+    for key in ("avid", "aid"):
+        value = (query.get(key) or [""])[0].strip()
+        if value.isdigit():
+            return "av" + value
+    return ""
+
+
+def _bilibili_play_query(url: str) -> str:
+    query = urllib.parse.parse_qsl(
+        urllib.parse.urlsplit(url).query, keep_blank_values=False)
+    return urllib.parse.urlencode(
+        [(key, value) for key, value in query if key in BILIBILI_PLAY_KEYS])
+
+
+def bilibili_identity(url: str):
+    """B 站视频的精确身份 (BV/av 号, 分P)；非 B 站或无法识别时返回 None。
+
+    只认视频路径或 bvid/avid/aid 参数，旧版 source 里的 id/v/list/avid 等
+    附属参数不会改变身份，也不会把搜索页里的 BV 字样当成视频。
+    """
+    try:
+        parts = urllib.parse.urlsplit((url or "").strip())
+    except ValueError:
+        return None
+    if detect_platform(url) != "bilibili":
+        return None
+    video_id = _bilibili_video_id(parts, _hostname(url))
+    if not video_id:
+        return None
+    query = urllib.parse.parse_qs(parts.query, keep_blank_values=False)
+    part = (query.get("p") or [""])[0].strip()
+    if not part.isdigit() or int(part) < 1:
+        part = "1"
+    else:
+        part = str(int(part))       # p=01 与 p=1 是同一分P
+    return video_id, part
+
+
 def normalize_url(raw: str) -> str:
     """去掉追踪参数，按平台重建规范链接；不改动能定位视频的核心参数。"""
     url = (raw or "").strip()
@@ -196,14 +257,12 @@ def normalize_url(raw: str) -> str:
         # 短链交给 yt-dlp / 浏览器按重定向处理，这里先剥掉追踪参数
         return urllib.parse.urlunsplit(("https", host, path, "", ""))
     if _host_matches(host, ("bilibili.com",)):
-        m = re.search(r"(BV[0-9A-Za-z]{10})", path + "?" + parts.query)
-        if m:
-            q = urllib.parse.urlencode(_filtered_query(url, extra_keep=("p",)))
-            return "https://www.bilibili.com/video/" + m.group(1) + ("?" + q if q else "")
-        m = re.search(r"av(\d+)", path + "?" + parts.query, re.I)
-        if m:
-            q = urllib.parse.urlencode(_filtered_query(url, extra_keep=("p",)))
-            return "https://www.bilibili.com/video/av" + m.group(1) + ("?" + q if q else "")
+        if _bilibili_search_page(parts, host):
+            return ""
+        vid = _bilibili_video_id(parts, host)
+        if vid:
+            q = _bilibili_play_query(url)
+            return "https://www.bilibili.com/video/" + vid + ("?" + q if q else "")
         q = urllib.parse.urlencode(_filtered_query(url, extra_keep=("p",)))
         return urllib.parse.urlunsplit(("https", host, path, q, ""))
 

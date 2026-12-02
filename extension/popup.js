@@ -9,6 +9,7 @@ const OPTION_KEYS = ["asr_enabled", "ocr_enabled", "vision_enabled", "diarizatio
 const KEEPALIVE_PORT = "keepalive";
 const STORAGE_KEYS = ["currentTaskId"];
 const REPROCESS_STATUSES = new Set(["done", "failed", "interrupted", "awaiting_confirm"]);
+const ACTIVE_STATUSES = new Set(["pending", "downloading", "processing"]);
 const STATUS_TEXT = {
   pending: "排队中",
   downloading: "下载中",
@@ -27,19 +28,23 @@ const SUPPORTED_HOSTS = [
 const UNSUPPORTED_PAGE_TEXT = "当前页面不是支持的视频详情页（支持 B站 / 抖音 / YouTube）";
 const VIDEO_LOADING_TEXT = "正在读取当前视频…";
 const MISSING_SCRIPT_TEXT = "插件脚本未注入当前页面，请刷新页面后重试";
-const VISION_CONSENT_REQUIRED = "请先勾选确认：画面语义转写会把视频抽帧上传到所配置的云端模型，并产生费用。";
+const VISION_CONSENT_REQUIRED = "请先勾选确认：画面语义转写会把视频抽帧上传到所配置的云端模型，并产生费用。本次处理方式将保存为全局默认设置。";
 const SETTINGS_UNAVAILABLE_TEXT = "尚未读取全局处理设置，请重新配对或稍后重试";
 const SETTINGS_LOADING_TEXT = "正在读取全局处理设置…";
 const SETTINGS_EMPTY_TEXT = "本机服务未返回全局处理设置";
 const CHANNEL_ERROR_PATTERN = /Could not establish connection|Receiving end does not exist|message port closed|Extension context invalidated/i;
+const UNPAIRED_PATTERN = /未配对|配对已失效|配对码无效|配对码已被使用/;
 // 只有幂等读取与按来源去重的创建允许自动重连重试；一次性码与有副作用的写入绝不重试。
 const AUTO_RETRY_TYPES = new Set(["GET_SETTINGS", "SUBMIT_VIDEO"]);
 let currentVideo = null;
 let currentTaskId = "";
 let settingsLoaded = false;
 let settingsLoading = false;
+let settingsGeneration = 0;
 let pairing = false;
+let pairingRequired = false;
 const pendingSubmissions = new Map();
+const recoveredSubmissions = new WeakSet();
 
 function presetTable() {
   return typeof VideoPresets === "object" && VideoPresets ? VideoPresets : {};
@@ -151,6 +156,46 @@ function friendlyError(error) {
   return message || "插件请求失败，请重试";
 }
 
+function isUnpairedError(error) {
+  if (!error) return false;
+  // 只有真实的未配对/鉴权错误才进入配对态：普通跨站 403（如“跨站请求被拒绝”）
+  // 必须按普通失败展示，不能误判成配对失效。
+  if (error.status === 401) return true;
+  return UNPAIRED_PATTERN.test(String(error.message || error));
+}
+
+function pairingHint(message) {
+  const base = String(message || "")
+    .replace(/[，,。]?请重新配对。?$/, "")
+    .replace(/[。.]$/, "");
+  const text = base || "插件未配对或配对已失效";
+  return `${text}。请在下方输入新配对码并点击“配对”。`;
+}
+
+function requirePairing(message) {
+  pairingRequired = true;
+  const details = $("#pairing");
+  if (details) details.open = true;
+  const note = $("#pairStatus");
+  if (note) {
+    note.hidden = false;
+    note.textContent = pairingHint(message);
+  }
+  setStatus(message || "插件未配对或配对已失效，请重新配对", "error");
+  updateSummary();
+}
+
+function clearPairingRequirement() {
+  pairingRequired = false;
+  const details = $("#pairing");
+  if (details) details.open = false;
+  const note = $("#pairStatus");
+  if (note) {
+    note.hidden = true;
+    note.textContent = "";
+  }
+}
+
 function channelFailure(message) {
   const error = new Error(message);
   error.channel = true;
@@ -167,6 +212,7 @@ function normalizeFailure(error) {
   const wrapped = new Error(friendlyError(error));
   if (isChannelError(error)) wrapped.channel = true;
   if (error && error.timeout) wrapped.timeout = true;
+  if (error && error.status) wrapped.status = error.status;
   return wrapped;
 }
 
@@ -218,7 +264,7 @@ function updateSummary() {
   $("#ocr").disabled = !settingsLoaded;
   $("#vision").disabled = !settingsLoaded;
   $("#diarization").disabled = !settingsLoaded || !value.asr_enabled;
-  const invalid = !settingsLoaded || !currentVideo || !enabled.length
+  const invalid = !settingsLoaded || !currentVideo || !enabled.length || pairingRequired
     || (value.diarization_enabled && !value.asr_enabled)
     || needsVisionConsent(value);
   $("#process").disabled = invalid;
@@ -304,7 +350,11 @@ async function callOnce(message, timeoutMs) {
   try {
     const response = await sendOnce(message, timeoutMs);
     if (!response) throw new Error("插件后台未响应，请重新打开插件后重试");
-    if (!response.ok) throw new Error(response.error || "本机服务请求失败");
+    if (!response.ok) {
+      const error = new Error(response.error || "本机服务请求失败");
+      if (response.status) error.status = response.status;
+      throw error;
+    }
     return response.result;
   } catch (error) {
     throw normalizeFailure(error);
@@ -320,7 +370,11 @@ async function callWithRetry(message, timeoutMs) {
     return await callOnce(message, timeoutMs);
   } catch (error) {
     if (!autoRetryable(message) || !isChannelError(error)) throw error;
-    return callOnce(message, timeoutMs);
+    const recovered = await callOnce(message, timeoutMs);
+    if (message.type === "SUBMIT_VIDEO" && recovered && typeof recovered === "object") {
+      recoveredSubmissions.add(recovered);
+    }
+    return recovered;
   }
 }
 
@@ -354,24 +408,34 @@ function clearLoadingStatus() {
   if ($("#status").textContent === SETTINGS_LOADING_TEXT) setStatus("");
 }
 
-async function loadGlobalSettings() {
-  if (settingsLoading) return settingsLoaded;
+async function loadGlobalSettings(options) {
+  const force = Boolean(options && options.force);
+  // 配对成功必须发起一次新读取；在途读取以代次区分，旧响应不得回写新状态。
+  if (settingsLoading && !force) return settingsLoaded;
+  const generation = ++settingsGeneration;
   settingsLoading = true;
   setStatus(SETTINGS_LOADING_TEXT);
   $("#retrySettings").hidden = true;
   try {
     const settings = await call({type: "GET_SETTINGS"});
+    if (generation !== settingsGeneration) return settingsLoaded;
     if (!settings || typeof settings !== "object") throw new Error(SETTINGS_EMPTY_TEXT);
     applyGlobalSettings(settings);
     settingsLoaded = true;
+    clearPairingRequirement();
     clearLoadingStatus();
   } catch (error) {
+    if (generation !== settingsGeneration) return settingsLoaded;
     settingsLoaded = false;
-    setStatus(friendlyError(error), "error");
+    const message = friendlyError(error);
+    if (isUnpairedError(error)) requirePairing(message);
+    else setStatus(message, "error");
   } finally {
-    settingsLoading = false;
-    $("#retrySettings").hidden = settingsLoaded;
-    updateSummary();
+    if (generation === settingsGeneration) {
+      settingsLoading = false;
+      $("#retrySettings").hidden = settingsLoaded;
+      updateSummary();
+    }
   }
   return settingsLoaded;
 }
@@ -389,13 +453,20 @@ async function rememberTask(id) {
 
 async function showReused(result) {
   await rememberTask(result.id);
-  if (canReprocess(result.status)) {
+  const status = String(result.status || "");
+  const recovered = recoveredSubmissions.delete(result);
+  if (canReprocess(status)) {
+    // 自动重连回来也可能命中已结束的旧任务，此时不能当成本次提交成功。
     setStatus("该视频已存在，未重复处理；可按新配置重新处理。");
     $("#reprocess").hidden = false;
     $("#reprocess").dataset.id = result.id;
     return;
   }
-  setStatus(`该视频已在任务列表中（状态：${statusText(result.status)}），不会重复处理；请打开视频信息提取台查看进度。`);
+  if (recovered && ACTIVE_STATUSES.has(status)) {
+    setStatus(`已提交任务 ${result.id}（状态：${statusText(status)}），可关闭插件，本机继续处理。`, "ok");
+  } else {
+    setStatus(`该视频已在任务列表中（状态：${statusText(status)}），不会重复处理；请打开视频信息提取台查看进度。`);
+  }
   $("#reprocess").hidden = true;
   $("#reprocess").dataset.id = "";
 }
@@ -449,7 +520,9 @@ function bindEvents() {
         $("#reprocess").dataset.id = "";
       }
     } catch (error) {
-      setStatus(friendlyError(error), "error");
+      const message = friendlyError(error);
+      if (isUnpairedError(error)) requirePairing(message);
+      else setStatus(message, "error");
     } finally {
       updateSummary();
     }
@@ -475,7 +548,9 @@ function bindEvents() {
       setStatus(`已开始重新处理任务 ${next}`, "ok");
       $("#reprocess").hidden = true;
     } catch (error) {
-      setStatus(friendlyError(error), "error");
+      const message = friendlyError(error);
+      if (isUnpairedError(error)) requirePairing(message);
+      else setStatus(message, "error");
     } finally {
       updateSummary();
     }
@@ -500,11 +575,14 @@ function bindEvents() {
     $("#pair").disabled = true;
     try {
       await call({type: "PAIR", token});
+      clearPairingRequirement();
       $("#pairToken").value = "";
-      await loadGlobalSettings();
+      await loadGlobalSettings({force: true});
       if (settingsLoaded) setStatus("插件配对成功", "ok");
     } catch (error) {
-      setStatus(friendlyError(error), "error");
+      const message = friendlyError(error);
+      if (isUnpairedError(error)) requirePairing(message);
+      else setStatus(message, "error");
     } finally {
       pairing = false;
       $("#pair").disabled = false;
@@ -581,6 +659,8 @@ async function init() {
   clearBadge();
   populatePresets();
   $("#retrySettings").hidden = true;
+  $("#pairStatus").hidden = true;
+  $("#pairing").open = false;
   updateSummary();
   await Promise.all([loadGlobalSettings(), loadCurrentVideo(), restoreTaskId()]);
   updateSummary();

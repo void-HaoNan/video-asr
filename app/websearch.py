@@ -16,15 +16,20 @@ def _fetch(url, timeout=8):
         return r.read().decode("utf-8", "ignore")
 
 
-def search(query, limit=3):
-    """返回 [{title,url,snippet}]；任何异常都返回空列表。"""
+def search(query, limit=3, timeout=8):
+    """返回 [{title,url,snippet}]；任何异常都返回空列表。
+
+    snippet 缺失但 title/url 有效的结果也保留：摘要是可选信息，不应让
+    整条来源消失。timeout 供 search_many 按剩余预算收窄单次请求。
+    """
     query = (query or "").strip()
     if not query:
         return []
     try:
         q = urllib.parse.quote(query)
         # 必须用 cn.bing.com：www.bing.com 在此网络出口被降级为无关的热门内容
-        doc = _fetch(f"https://cn.bing.com/search?q={q}&setlang=zh-cn&count={limit}")
+        doc = _fetch(f"https://cn.bing.com/search?q={q}&setlang=zh-cn&count={limit}",
+                     timeout=timeout)
     except Exception:
         return []
     out = []
@@ -39,22 +44,31 @@ def search(query, limit=3):
         m_snip = re.search(r'<p[^>]*>(.*?)</p>', block, re.S)
         snippet = html.unescape(re.sub(r"<[^>]+>", "", m_snip.group(1))).strip() if m_snip else ""
         snippet = re.sub(r"\s+", " ", snippet)
-        if snippet:
-            out.append({"title": title[:120], "url": url[:500], "snippet": snippet[:280]})
+        if not url:
+            continue
+        out.append({"title": title[:120], "url": url[:500], "snippet": snippet[:280]})
         if len(out) >= limit:
             break
     return out
 
 
 def search_many(queries, limit=3, max_total=8, budget_s=15.0):
-    """多个查询去重合并，控制总量；step44 增加全局墙钟预算，避免检索拖慢总结。"""
+    """多个查询去重合并，控制总量；用尽力而为的剩余预算避免检索拖慢总结。
+
+    这里的 budget_s 是软预算：每次 socket timeout 按调用方给的剩余时间收窄，
+    预算耗尽后不再发起新查询。但 urllib 的 timeout 只约束单次 socket 操作，
+    DNS/连接/TLS/分多次读取仍可能让总墙钟超过 budget_s，因此它不是硬上限。
+    """
     import time as _time
-    deadline = _time.monotonic() + max(5.0, float(budget_s))
+    deadline = _time.monotonic() + max(0.0, float(budget_s))
     seen, out = set(), []
     for q in queries:
-        if _time.monotonic() >= deadline:
+        remaining_s = deadline - _time.monotonic()
+        remaining_n = max_total - len(out)
+        if remaining_s <= 0 or remaining_n <= 0:
             break
-        for r in search(q, limit):
+        for r in search(q, limit=min(limit, remaining_n),
+                        timeout=min(8.0, remaining_s)):
             key = r["url"]
             if key in seen:
                 continue

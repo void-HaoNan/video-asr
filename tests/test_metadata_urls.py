@@ -84,6 +84,26 @@ class NormalizeUrlTest(unittest.TestCase):
             "https://www.bilibili.com/video/BV1xx411c7mD",
         ),
         (
+            "bilibili BV path drops duplicated identity params",
+            "https://www.bilibili.com/video/BV1xx411c7mD?bvid=BV1xx411c7mD&avid=170001&id=7&v=xyz&p=2&t=9",
+            "https://www.bilibili.com/video/BV1xx411c7mD?p=2&t=9",
+        ),
+        (
+            "bilibili av path drops duplicated identity params",
+            "https://www.bilibili.com/video/av170001?bvid=BV1xx411c7mD&avid=170001&id=7&v=xyz&p=2&t=9",
+            "https://www.bilibili.com/video/av170001?p=2&t=9",
+        ),
+        (
+            "bilibili blank playback params match the plugin",
+            "https://www.bilibili.com/video/BV1xx411c7mD?p=&t=42&v=",
+            "https://www.bilibili.com/video/BV1xx411c7mD?t=42",
+        ),
+        (
+            "bilibili watchlater bvid collapses to the video source",
+            "https://www.bilibili.com/list/watchlater?bvid=BV1xx411c7mD&p=3&spm_id_from=333.999",
+            "https://www.bilibili.com/video/BV1xx411c7mD?p=3",
+        ),
+        (
             "b23 short keeps host and path",
             "https://b23.tv/AbCdEf?share_source=copy_web&spm_id_from=333.999",
             "https://b23.tv/AbCdEf",
@@ -99,6 +119,54 @@ class NormalizeUrlTest(unittest.TestCase):
         for label, raw, expected in self.CASES:
             with self.subTest(label):
                 self.assertEqual(metadata.normalize_url(raw), expected)
+
+    def test_bilibili_search_page_is_not_canonicalized_as_a_video(self):
+        for raw in (
+            "https://search.bilibili.com/all?keyword=BV1xx411c7mD&page=2",
+            "https://www.bilibili.com/search?keyword=BV1xx411c7mD",
+            "https://www.bilibili.com/search?bvid=BV1xx411c7mD",
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(metadata.normalize_url(raw), "",
+                                 "搜索页不是视频，必须与插件一样返回空串")
+                self.assertIsNone(metadata.bilibili_identity(raw))
+
+    def test_bilibili_search_page_parse_has_no_source(self):
+        result = metadata.parse("https://search.bilibili.com/all?keyword=BV1xx411c7mD")
+        self.assertEqual(result["source"], "")
+
+
+class BilibiliIdentityTest(unittest.TestCase):
+    """历史 source 兼容的精确身份：只取视频 ID 与分 P，忽略旧版身份/追踪参数。"""
+
+    LEGACY = ("https://www.bilibili.com/video/BV1xx411c7mD"
+              "?bvid=BV1xx411c7mD&avid=123&id=456&v=789&list=PL1&p=1&vd_source=abc")
+    CLEAN = "https://www.bilibili.com/video/BV1xx411c7mD?p=1"
+
+    def test_legacy_identity_params_do_not_change_identity(self):
+        self.assertEqual(metadata.bilibili_identity(self.LEGACY),
+                         metadata.bilibili_identity(self.CLEAN))
+
+    def test_missing_part_defaults_to_first(self):
+        self.assertEqual(
+            metadata.bilibili_identity("https://www.bilibili.com/video/BV1xx411c7mD"),
+            ("BV1xx411c7mD", "1"))
+
+    def test_identity_includes_part(self):
+        self.assertNotEqual(
+            metadata.bilibili_identity(self.CLEAN),
+            metadata.bilibili_identity(
+                "https://www.bilibili.com/video/BV1xx411c7mD?p=2"))
+
+    def test_identity_is_exact_for_different_video(self):
+        self.assertNotEqual(
+            metadata.bilibili_identity(self.CLEAN),
+            metadata.bilibili_identity(
+                "https://www.bilibili.com/video/BV1xx411c7mE?p=1"))
+
+    def test_non_bilibili_url_has_no_identity(self):
+        self.assertIsNone(metadata.bilibili_identity(
+            "https://www.youtube.com/watch?v=BV1xx411c7mD"))
 
 
 class CleanTitleTest(unittest.TestCase):

@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -38,6 +39,7 @@ CREATE TABLE IF NOT EXISTS videos (
   options_customized INTEGER DEFAULT 0, -- 1=重新处理保存的局部覆盖；0=跟随全局
   thumbnail_url TEXT,             -- 平台封面地址
   cover_path    TEXT,             -- 本地缓存封面（相对项目根目录）
+  cover_failed_at TEXT,           -- 封面下载失败时间：24h 内负缓存，成功后清空
   tags          TEXT,             -- JSON 数组：分享文案/平台标签
   author        TEXT,
   asr_backend_override TEXT,      -- 任务级 ASR 引擎覆盖（重识别用），NULL=跟随全局
@@ -214,6 +216,7 @@ def init():
             if col not in cols:
                 c.execute(f"ALTER TABLE videos ADD COLUMN {col} INTEGER")
         for col, decl in (("thumbnail_url", "TEXT"), ("cover_path", "TEXT"),
+                          ("cover_failed_at", "TEXT"),
                           ("tags", "TEXT"), ("author", "TEXT"),
                           ("asr_backend_override", "TEXT"), ("skip_download", "INTEGER"),
                           ("stage_timings", "TEXT"), ("ocr_status", "TEXT"), ("ocr_error", "TEXT"),
@@ -326,6 +329,7 @@ def rebuild_video(vid, platform, workdir=None):
             "diarization_enabled=NULL, options_customized=0, "
             "asr_backend_override=NULL, skip_download=0, backend=NULL, force=0, "
             "stage_timings='{}', ocr_status='pending', ocr_error=NULL, "
+            "vision_status='pending', vision_error=NULL, "
             "result_epoch=COALESCE(result_epoch,0)+1, result_complete=0, "
             "started_at=NULL, finished_at=NULL, updated_at=? WHERE id=? AND status NOT IN (?,?,?,?)",
             (platform, ts, vid, *BUSY_STATUSES),
@@ -365,8 +369,16 @@ def update(vid, _force_status=False, **fields):
     requested_status = fields.get("status")
     protected = not _force_status and "status" in fields
     status = fields.pop("status") if protected else None
-    assignments = [f"{k}=?" for k in fields]
-    params = list(fields.values())
+    # 被暂停保护挡下的 done 不能顺带改写终态字段：状态仍停在 paused 时，
+    # stage/progress/finished_at 必须保持暂停前的值（pipeline 已按让出处理）。
+    guarded = {"stage", "progress", "finished_at"} if protected and requested_status == "done" else ()
+    assignments, params = [], []
+    for key, value in fields.items():
+        if key in guarded:
+            assignments.append(f"{key}=CASE WHEN status='paused' THEN {key} ELSE ? END")
+        else:
+            assignments.append(f"{key}=?")
+        params.append(value)
     # 结果完整性随 done 一起落库：pipeline 真正走完（状态确实变成 done）时，
     # 当前轮次的结果才算完整。done 后提交备份失败时，这个标记让下一次重处理
     # 丢弃残留备份而不是拿更旧内容回滚。暂停保护同样生效：状态没变成 done
@@ -566,6 +578,9 @@ def rollback_staging(vid):
             cols = list(rows[0].keys())
             sql = f"INSERT INTO {t}({','.join(cols)}) VALUES({','.join('?' for _ in cols)})"
             c.executemany(sql, [[r.get(col) for col in cols] for r in rows])
+        # 快照可能拍在自动总结运行中：恢复出来的 running 行必须像服务重启恢复
+        # 那样落成可重试终态，否则前端会永久显示“生成中”。
+        _settle_running_summaries(c, [vid], SUMMARY_ROLLBACK_ERROR)
         # 恢复旧快照同样是一次结果归属变更：轮次递增，作废被中断轮次的迟到写入；
         # 完整性回到快照内容自身的状态
         c.execute("UPDATE videos SET result_epoch=?, result_complete=? WHERE id=?",
@@ -674,6 +689,7 @@ def restore_manual_speakers(vid, aliases):
             "SELECT idx,start,end,speaker FROM segments WHERE video_id=?", (vid,))]
     for row in rows:
         row["speaker"] = speaker_id(row.get("speaker"))
+    present = {row["speaker"] for row in rows if row["speaker"]}
     for alias in aliases:
         if alias.get("source") != "manual":
             continue
@@ -682,9 +698,13 @@ def restore_manual_speakers(vid, aliases):
         stored = alias.get("signature") or ""
         if stored:
             confirmed = current == stored
-        else:
-            # 旧库别名没有签名：以当前分组为基线，保住用户手动填写的姓名
+        elif speaker in present:
+            # 旧库别名没有签名：以当前真实分组为基线，保住用户手动填写的姓名
             stored, confirmed = current, True
+        else:
+            # 说话人本轮尚未出现：空分组不是有效基线，保留空签名，
+            # 等真实分组回来后仍可按上面的分支重新确认。
+            stored, confirmed = "", False
         save_speaker_alias(vid, speaker, alias["name"], alias.get("evidence_idx"),
                            "manual", stored, confirmed)
 
@@ -728,14 +748,59 @@ def save_entities(vid, ents):
         )
 
 
+def _text_sources(c, vid):
+    """旧 tools 定位所需的三个文本通道，时间线与总结读取共用。"""
+    segs = [dict(r) for r in c.execute(
+        "SELECT idx,start,end,text,speaker FROM segments WHERE video_id=? ORDER BY idx", (vid,))]
+    ocrs = [dict(r) for r in c.execute(
+        "SELECT start,end,text,score FROM ocr_blocks WHERE video_id=? ORDER BY start", (vid,))]
+    visual = [dict(r) for r in c.execute(
+        "SELECT start,end,text,verbatim,frame,model FROM visual_blocks WHERE video_id=? ORDER BY start", (vid,))]
+    return segs, ocrs, visual
+
+
+_SHORT_ASCII_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9+#._-]{0,2}")
+
+
+def _text_mentions_name(text, name, key):
+    """原文是否出现实体名；短 ASCII 名必须独立成词，不能命中更长单词内部。"""
+    raw = str(name or "").strip()
+    if _SHORT_ASCII_NAME_RE.fullmatch(raw):
+        token = r"(?<![A-Za-z0-9])" + re.escape(raw) + r"(?![A-Za-z0-9])"
+        return bool(re.search(token, text, re.I))
+    return bool(key) and key in entity_merge.canonical_name(text)
+
+
+def _make_entity_lookup(segs, ocrs, visual):
+    """旧 tools-only 名字首次出现的时间点与原文短句。"""
+
+    def lookup(name):
+        key = entity_merge.canonical_name(name)
+        if not key:
+            return {}
+        best = None
+        # 三个通道都要看完：通道顺序不是时间顺序，必须取真正最早的 start。
+        for items in (segs, ocrs, visual):
+            for item in items:
+                text = str(item.get("text") or "")
+                if not text or not _text_mentions_name(text, name, key):
+                    continue
+                try:
+                    t = float(item.get("start") or 0)
+                except (TypeError, ValueError):
+                    t = 0.0
+                if best is None or t < best["t"]:
+                    best = {"t": t, "evidence": text[:80]}
+        return best or {}
+
+    return lookup
+
+
 def get_timeline(vid):
     llm_ents = []
     raw_tools = []
     with conn() as c:
-        segs = [dict(r) for r in c.execute("SELECT idx,start,end,text,speaker FROM segments WHERE video_id=? ORDER BY idx", (vid,))]
-        ocrs = [dict(r) for r in c.execute("SELECT start,end,text,score FROM ocr_blocks WHERE video_id=? ORDER BY start", (vid,))]
-        visual = [dict(r) for r in c.execute(
-            "SELECT start,end,text,verbatim,frame,model FROM visual_blocks WHERE video_id=? ORDER BY start", (vid,))]
+        segs, ocrs, visual = _text_sources(c, vid)
         ents = [dict(r) for r in c.execute("SELECT type,value,start,meta FROM entities WHERE video_id=? ORDER BY start", (vid,))]
         # 中间「实体」面板与右侧「关键实体」共用 summaries.entities 的 LLM 固定类别实体。
         # 必须在连接关闭前读取，不能依赖 sqlite3.Connection 上下文本不关闭连接的旧行为。
@@ -760,20 +825,9 @@ def get_timeline(vid):
         except Exception:
             e["meta"] = {}
 
-    def lookup(name):
-        """旧 tools-only 名字首次出现的时间点与原文短句。"""
-        key = entity_merge.canonical_name(name)
-        if not key:
-            return {}
-        for items in (segs, ocrs, visual):
-            for item in items:
-                text = str(item.get("text") or "")
-                if text and key in entity_merge.canonical_name(text):
-                    return {"t": item.get("start") or 0, "evidence": text[:80]}
-        return {}
-
     llm_ents = entity_merge.merge_entities(
-        llm_ents, raw_tools, lookup=lookup, legacy_tools=True)
+        llm_ents, raw_tools, lookup=_make_entity_lookup(segs, ocrs, visual),
+        legacy_tools=True)
     return {"segments": segs, "ocr": ocrs, "visual": visual, "speakers": get_speakers(vid),
             "entities": ents, "llm_entities": llm_ents}
 
@@ -1076,6 +1130,23 @@ def save_summary(vid, data: dict):
 
 
 SUMMARY_INTERRUPTED_ERROR = "服务重启，总结已中断，请重新生成总结"
+SUMMARY_ROLLBACK_ERROR = "任务重跑失败已回滚，总结已中断，请重新生成总结"
+
+
+def _settle_running_summaries(c, vids, error):
+    """在给定连接/事务内把 running 总结落成可重试终态。
+
+    与 recover_running_summaries（经 save_summary 失败语义）一致：running 里
+    包着上一轮成功总结（overview 非空）时恢复 done 只写 error，旧内容保留；
+    没有旧内容的落 failed。这样回滚恢复出的运行中总结不会永久停在生成中。
+    """
+    for vid in vids:
+        c.execute(
+            "UPDATE summaries SET status='done', error=? WHERE video_id=? "
+            "AND status='running' AND COALESCE(overview,'')<>''", (error, vid))
+        c.execute(
+            "UPDATE summaries SET status='failed', error=? WHERE video_id=? AND status='running'",
+            (error, vid))
 
 
 def recover_running_summaries(error=SUMMARY_INTERRUPTED_ERROR):
@@ -1093,8 +1164,11 @@ def recover_running_summaries(error=SUMMARY_INTERRUPTED_ERROR):
 
 
 def get_summary(vid):
+    sources = None
     with conn() as c:
         r = c.execute("SELECT * FROM summaries WHERE video_id=?", (vid,)).fetchone()
+        if r and r["tools"]:
+            sources = _text_sources(c, vid)
     if not r:
         return None
     d = dict(r)
@@ -1105,7 +1179,9 @@ def get_summary(vid):
             d[k] = [] if k != "raw" else ""
     # 旧数据兼容：把 tools 合并进 entities，读时即可消除重复与「AI Whisper」
     # 这类旧分类；不写库，下一次 summarize 才会落成新结构。
+    # 与 get_timeline 共用定位逻辑，补齐的实体落到真实时间点/原文证据。
     if isinstance(d.get("entities"), list):
+        lookup = _make_entity_lookup(*sources) if sources else None
         d["entities"] = entity_merge.merge_entities(
-            d["entities"], d.get("tools") or [], legacy_tools=True)
+            d["entities"], d.get("tools") or [], lookup=lookup, legacy_tools=True)
     return d

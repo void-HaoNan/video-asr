@@ -19,8 +19,14 @@ function toast(msg, kind){
 let current = null, data = null, tab = "asr", timer = null, summary = null, speakerFilter = null;
 // 请求代次：切换任务/重新发起后，晚到的旧响应一律丢弃，避免 A 的数据写进 B
 let selectSeq = 0, summarySeq = 0;
-// 实时流状态：es=EventSource, lastIdx=已收最大段号, lastSeq=已收最大事件号
-let es = null, lastIdx = -1, lastSeq = 0, reconnectTimer = null, streamOn = false;
+// 新轮次恢复代次：时间线拉取期间若有更新的轮次/任务切换，旧响应不得回写
+let roundSeq = 0, roundPending = false;
+// 终态标签页低频探活：其他标签页开启新轮次时仍能发现，不长期停更
+const IDLE_POLL_MS = 12000;
+const IDLE_STATUSES = new Set(["done", "failed", "interrupted"]);
+let idleTimer = null;
+// 实时流状态：es=EventSource, lastIdx=已收最大段号, lastSeq=当前连接的事件游标
+let es = null, lastIdx = -1, lastSeq = 0, lastStreamId = null, reconnectTimer = null, streamOn = false;
 // resume 后待判定的任务 id：首个真正新段决定「原地继续」还是「让出后从头重新处理」
 let resumeWaitId = null;
 // 步骤7b：搜索模式——只属于当前视图，切面板不清空其他视图的搜索与滚动
@@ -129,11 +135,11 @@ function entityChip(e, cls){
   const target=href||search;
   const action=href?'打开官网（新标签页）':`用 Bing 搜索（新标签页）`;
   const title=esc(e.context||'')+(e.evidence?'｜原文：'+esc(e.evidence):'')+`｜${action}`;
-  const aria=esc(label(type)+' '+name);
+  const aria=label(type)+' '+name;
   const linkLabel=href?`${aria}，打开官网（新标签页）`:`${aria}，未找到官网，搜索（新标签页）`;
   return `<span class="ent-chip ent-${type} ${cls||''}" title="${title}">`+
     `<span class="k">${label(type)}</span>${esc(name)}<span class="escore">${e.score||''}</span>`+
-    `<a class="ent-act ent-link" href="${esc(target)}" target="_blank" rel="noopener noreferrer" title="${esc(label(type)+' '+name+'，'+(href?'打开官网':'搜索'))}" aria-label="${linkLabel}"><svg class="ent-ico ent-ext" aria-hidden="true"><use href="#i-external"/></svg></a>`+
+    `<a class="ent-act ent-link" href="${esc(target)}" target="_blank" rel="noopener noreferrer" title="${esc(label(type)+' '+name+'，'+(href?'打开官网':'搜索'))}" aria-label="${esc(linkLabel)}"><svg class="ent-ico ent-ext" aria-hidden="true"><use href="#i-external"/></svg></a>`+
     `<a class="ent-act ent-search" href="${esc(search)}" target="_blank" rel="noopener noreferrer" title="${esc('用 Bing 搜索 '+name)}" aria-label="${esc(aria+'，搜索（新标签页）')}"><svg class="ent-ico" aria-hidden="true"><use href="#i-search"/></svg></a>`+
     `<button type="button" class="ent-act ent-play" data-t="${e.t||0}" title="${esc('播放 '+fmt(e.t||0))}" aria-label="${esc(aria+'，播放 '+fmt(e.t||0))}"><svg class="ent-ico ent-seek" aria-hidden="true"><use href="#i-seek"/></svg></button>`+
     `</span>`;
@@ -272,6 +278,7 @@ applyTheme();
 
 /* ---- 设置面板 ---- */
 let settingsReturnFocus=null;
+let hoverTip=null;   // 只有真正悬停的提示才算展开；不能用 :hover 查询，避免误吞 Esc
 function settingsFocusables(){
   const panel=$("#settings"); if(!panel)return [];
   return [...panel.querySelectorAll(
@@ -305,7 +312,8 @@ function setSettingsOpen(open,restoreFocus=true){
     document.removeEventListener("keydown",trapSettingsFocus);
     const target=settingsReturnFocus; settingsReturnFocus=null;
     if(restoreFocus){
-      try{ (target&&target.focus?target:trigger).focus(); }
+      const focusTarget=target&&target.focus&&target!==document.body?target:trigger;
+      try{ focusTarget.focus(); }
       catch(e){ trigger.focus(); }
     }
   }
@@ -326,14 +334,29 @@ document.addEventListener("click",e=>{
   if(panel.classList.contains("show") && !panel.contains(e.target) && !e.target.closest("#settingsBtn"))
     setSettingsOpen(false,false);
 });
+function expandedHintIcon(){
+  const active=document.activeElement;
+  const isHint=el=>!!(el&&el.classList&&el.classList.contains("hint-icon"));
+  const dismissed=el=>!!(el&&el.classList&&el.classList.contains("tip-dismissed"));
+  if(isHint(active)) return dismissed(active)?null:active;
+  const open=document.querySelector(".hint-icon.tip-open");
+  if(open&&!dismissed(open)) return open;
+  if(hoverTip&&!dismissed(hoverTip)) return hoverTip;
+  return null;
+}
 document.addEventListener("keydown",e=>{
   if(e.key!=="Escape")return;
-  const openTip=document.querySelector(".hint-icon.tip-open, .hint-icon:hover, .hint-icon:focus");
-  if(openTip){openTip.classList.remove("tip-open");openTip.classList.add("tip-dismissed");openTip.blur();return;}
+  const openTip=expandedHintIcon();
+  if(openTip){
+    openTip.classList.remove("tip-open");openTip.classList.add("tip-dismissed");
+    // 焦点留在原控件：blur 会把焦点丢到 body，下一次 Esc 也无法继续关设置
+    return;
+  }
   if($("#settings").classList.contains("show")) setSettingsOpen(false);
 });
 document.querySelectorAll(".hint-icon").forEach(button=>{
-  button.addEventListener("mouseenter",()=>button.classList.remove("tip-dismissed"));
+  button.addEventListener("mouseenter",()=>{hoverTip=button;button.classList.remove("tip-dismissed");});
+  button.addEventListener("mouseleave",()=>{if(hoverTip===button)hoverTip=null;});
   button.onclick=e=>{
     e.stopPropagation(); button.classList.remove("tip-dismissed");
     const open=!button.classList.contains("tip-open");
@@ -346,8 +369,11 @@ document.addEventListener("click",e=>{
     document.querySelectorAll(".hint-icon.tip-open").forEach(el=>el.classList.remove("tip-open"));
 });
 function summaryDraft(){
-  return {provider:$("#setProvider").value,model:$("#setModel").value.trim(),
+  const values={provider:$("#setProvider").value,model:$("#setModel").value.trim(),
     api_base:$("#setBase").value.trim()};
+  // 测试连接/获取模型必须带上输入框里的草稿密钥；空白不提交，掩码交给后端识别后回退
+  const key=$("#setKey").value.trim(); if(key)values.api_key=key;
+  return values;
 }
 /* ---- 服务商预设与模型选择 ---- */
 // 国产服务商优先；/api/providers 不可用时仍保留可用的本地预设
@@ -708,7 +734,10 @@ async function submitReprocess(){
   reprocessId="";
   $("#reprocessSubmit").disabled=false;
   if(current===id){
-    // 重新处理后 idx 从 0 开始：必须清零守卫并重连 SSE，否则新段落被 lastIdx 吞掉
+    // 重新处理后 idx 从 0 开始：必须清零守卫并重连 SSE，否则新段落被 lastIdx 吞掉。
+    // 本地先预置 processing：首个 snapshot 到达时不会被误判成「跨标签页新轮次」再清空重连。
+    roundSeq++; roundPending=false; stopIdlePoll();   // 作废可能在途的跨标签页时间线恢复
+    if(data&&data.video){data.video.status='processing';data.video.stage='重新处理中';}
     lastIdx=-1; lastSeq=0; resumeWaitId=null;
     resetViewState();
     speakerFilter=null; lastActiveIdx=null; followEnabled=true; followSuppressedUntil=0;
@@ -750,6 +779,7 @@ function openDeleteDialog(id,name){
 // 删除任务（本地确认与 SSE deleted）共用：停流、清总结/视图、隐藏横幅并停止播放器
 function clearDeletedTaskView(reason){
   closeStream(); streamOn=false;
+  roundSeq++; roundPending=false; stopIdlePoll();
   stopSummaryWatch();
   current=null; data=null; speakerFilter=null; summary=null;
   summaryPhase="none"; summaryError="";
@@ -857,19 +887,30 @@ function syncJobActive(box){
     if(on)el.setAttribute("aria-current","true"); else el.removeAttribute("aria-current");
   });
 }
+// 终态任务没有实时流：保留低频探活，另一个标签页开始新一轮时由 loadList 统一识别。
+function stopIdlePoll(){
+  if(idleTimer){ clearInterval(idleTimer); idleTimer=null; }
+}
+function syncIdlePoll(){
+  const v=data&&data.video&&data.video.id===current?data.video:null;
+  const terminal=!!v&&!streamOn&&IDLE_STATUSES.has(v.status);
+  // 列表本身已有 2 秒轮询时不再叠加低频探活，避免重复请求
+  if(terminal&&!timer){
+    if(!idleTimer)
+      idleTimer=setInterval(()=>{ loadList().catch(()=>{}); },IDLE_POLL_MS);
+  }else stopIdlePoll();
+}
 async function loadList(){
   const seq=++listSeq;
   const d=await api("/api/videos");
   if(seq!==listSeq)return;
   const openId=pendingVid; pendingVid=null;   // 深链只消费一次
-  const openExists=openId?d.items.some(x=>x.id===openId):false;
-  // 在渲染列表前发起选中：select 会同步写入 current，下面渲染出的任务行即带 active 高亮
-  if(openId){
-    if(openExists) select(openId).catch(e=>toast("打开任务失败："+e.message,"warn"));
-    else toast("未找到链接中的任务，可能已删除","warn");
-  }
+  // 深链不依赖「最新 100 条」列表：直接按 id 请求 timeline，404 再判定任务不存在。
+  if(openId)
+    select(openId,{deepLink:true}).catch(e=>toast("打开任务失败："+e.message,"warn"));
   syncTaskFilters(d.items);
   const total=d.items.length;
+  const allItems=d.items;   // 选中任务的状态不受列表筛选影响，必须从原始列表取
   d.items=d.items.filter(v=>(taskPlatform==="all"||v.platform===taskPlatform)&&
     (taskStatus==="all"||(taskStatus==="active"?ACTIVE.includes(v.status):v.status===taskStatus))&&
     (!taskQuery||(v.title||v.source||"").toLowerCase().includes(taskQuery)));
@@ -879,6 +920,7 @@ async function loadList(){
   const busy=d.items.some(x=>ACTIVE.includes(x.status));
   if(busy&&!timer) timer=setInterval(loadList,2000);
   if(!busy&&timer){clearInterval(timer);timer=null;}
+  syncIdlePoll();
   if(!d.items.length){ box.innerHTML='<div class="empty">暂无任务</div>'; return; }
   const existing=[...box.querySelectorAll(".job")];
   const canPatch=existing.length===d.items.length&&d.items.every((v,i)=>{
@@ -947,11 +989,15 @@ async function loadList(){
   box.querySelectorAll(".job-link").forEach(a=>{
     a.onclick=e=>{e.stopPropagation();};
   });
-  const v=d.items.find(x=>x.id===current);
+  const v=allItems.find(x=>x.id===current);
   if(v){
-    if(data&&data.video&&data.video.id===current)Object.assign(data.video,{
-      status:v.status,stage:v.stage,progress:v.progress,ocr_status:v.ocr_status,
-      vision_status:v.vision_status,ocr_error:v.ocr_error,vision_error:v.vision_error});
+    if(data&&data.video&&data.video.id===current){
+      // 列表轮询也可能先看到其他标签页触发的新轮次阶段（如重试中）
+      noteStreamStage(v.stage,v.status);
+      Object.assign(data.video,{
+        status:v.status,stage:v.stage,progress:v.progress,ocr_status:v.ocr_status,
+        vision_status:v.vision_status,ocr_error:v.ocr_error,vision_error:v.vision_error});
+    }
     renderModuleStatus();
     const stage=(v.stage&&v.stage!==STATUS[v.status])?` · ${v.stage}`:"";
     $("#stageText").textContent=`${STATUS[v.status]||v.status}${stage}${v.error?` · ${v.error}`:""}`;
@@ -961,6 +1007,7 @@ async function loadList(){
     $("#bannerHint").textContent=waiting?"继续处理会显著增加耗时与显存占用。":broken?"将重新处理该视频；已生成的内容会先保留，失败时自动恢复。":"";
     $("#continueBtn").textContent=waiting?"继续处理":"重新处理";
   }
+  syncIdlePoll();
 }
 
 // step34 P3：视频/封面未就绪时的占位控制
@@ -975,6 +1022,7 @@ function clearSelectedTaskView(){
   data=null; summary=null; summaryPhase="none"; summaryError="";
   moduleStatusKey=null;   // 新任务首次状态仍要让读屏播报
   speakerFilter=null; lastActiveIdx=null; lastIdx=-1; lastSeq=0; resumeWaitId=null;
+  roundSeq++; roundPending=false; stopIdlePoll();
   followEnabled=true; followSuppressedUntil=0;
   hideSummaryElapsed();
   renderModuleStatus(); renderSpeakerTabs();
@@ -991,7 +1039,7 @@ function clearSelectedTaskView(){
   $("#speakerBar").hidden=true; $("#speakerTabs").innerHTML=""; $("#renameSpeaker").hidden=true;
   showPlayerPh("视频准备中…");
 }
-async function select(id){
+async function select(id, opts={}){
   const seq=++selectSeq;   // 选择代次：晚到的旧 timeline 不得覆盖当前任务
   pendingSeek=null;        // 手动切换任务时丢弃上一任务未消费的跳转
   closeStream(); streamOn=false;
@@ -1010,6 +1058,19 @@ async function select(id){
   }catch(e){
     if(seq!==selectSeq||current!==id) return;   // 用户已切走：丢弃过期失败
     clearSelectedTaskView();                     // 回到安全空态，不保留旧任务内容
+    if(opts.deepLink&&e.status===404){
+      // 深链以 timeline 404 为准：目标已删除时不留下幽灵选中任务。
+      // 列表可能先于 timeline 渲染并点亮了该行，这里必须同步清掉 active/aria-current。
+      current=null;
+      syncJobActive($("#list"));
+      $("#stageText").textContent='未选择视频';
+      $("#pane").innerHTML='<div class="empty">未找到链接中的任务，可能已删除</div>';
+      $("#sumBody").innerHTML='<div class="empty">未找到链接中的任务，可能已删除</div>';
+      $("#sumModel").textContent="未生成";
+      showPlayerPh("视频加载失败");
+      toast("未找到链接中的任务，可能已删除","warn");
+      return;
+    }
     $("#stageText").textContent='加载任务失败：'+e.message;
     $("#pane").innerHTML=`<div class="empty">加载任务失败：${esc(e.message)}</div>`;
     $("#sumBody").innerHTML='<div class="empty">无法加载任务，请刷新后重试</div>';
@@ -1034,6 +1095,7 @@ async function select(id){
   if(ACTIVE.includes(st)||st==='paused'){
     streamOn=true; openStream(id, lastIdx+1, 0);
   }
+  syncIdlePoll();   // 终态任务选中后保持低频探活，等待其他标签页开启新轮次
 }
 
 function renderModuleStatus(){
@@ -1107,6 +1169,11 @@ function updateCounts(){
 }
 function renderSpeakerTabs(){
   const speakers=data&&data.speakers||[], visible=tab==="asr"&&!searchActive&&speakers.length>0;
+  // 重绘会销毁当前按钮：先记住焦点所在的说话人 key，重建后把焦点还给新节点
+  const focusedEl=document.activeElement;
+  const inside=focusedEl&&focusedEl.closest?focusedEl.closest("#speakerTabs"):null;
+  const focusedSpeaker=inside&&focusedEl.dataset&&focusedEl.dataset.speaker!==undefined
+    ? focusedEl.dataset.speaker:null;
   $("#speakerBar").hidden=!visible;
   if(!visible)return;
   if(speakerFilter!==null&&!speakers.some(s=>String(s.id)===String(speakerFilter)))speakerFilter=null;
@@ -1116,6 +1183,12 @@ function renderSpeakerTabs(){
       return `<button type="button" class="speaker-tab ${active?'on':''}" data-speaker="${esc(s.id)}" role="tab" aria-controls="pane" aria-selected="${active}" tabindex="${active?0:-1}">${esc(s.label)}</button>`;
     }).join("");
   $("#renameSpeaker").hidden=speakerFilter===null;
+  if(focusedSpeaker!==null){
+    const tabs=[...$("#speakerTabs").querySelectorAll('[role="tab"]')];
+    const target=tabs.find(tab=>tab.dataset.speaker===focusedSpeaker)||
+      tabs.find(tab=>tab.getAttribute("aria-selected")==="true");
+    if(target)target.focus();
+  }
 }
 $("#speakerTabs").addEventListener("keydown",e=>{
   if(e.key!=="ArrowLeft"&&e.key!=="ArrowRight")return;
@@ -1130,6 +1203,9 @@ $("#speakerTabs").onclick=e=>{
   const button=e.target.closest("[data-speaker]");if(!button)return;
   speakerFilter=button.dataset.speaker===""?null:button.dataset.speaker;
   lastActiveIdx=null;renderSpeakerTabs();renderPane();
+  // 点击/键盘激活后把焦点明确放到新的选中 tab：Safari 或脚本点击不会自动聚焦
+  const selected=$("#speakerTabs").querySelector('[aria-selected="true"]');
+  if(selected)selected.focus();
 };
 /* ---- 说话人改名：原生对话框；取消不发 PUT，空白不提交 ---- */
 let renameTarget=null;
@@ -1260,6 +1336,11 @@ function renderVisualView(){
 function renderEntityView(){
   const view=viewState.ent;
   if(view.active) return renderSearchResults();
+  // 筛选按钮会在重绘中重建：记住焦点来源，重建后把焦点还给同值按钮
+  const focusedEl=document.activeElement;
+  const inside=focusedEl&&focusedEl.closest?focusedEl.closest("#pane"):null;
+  const focusedFilter=inside&&focusedEl.dataset&&focusedEl.dataset.entFilter!==undefined
+    ? focusedEl.dataset.entFilter:null;
   const ents=data.llm_entities||[];
   const tools=ents.filter(e=>e.type==="tool");
   const filter=view.filter==="tool"?"tool":"all";
@@ -1294,12 +1375,24 @@ function renderEntityView(){
     });
     pane.querySelectorAll("[data-ent-filter]").forEach(button=>{
       button.onclick=()=>{
-        viewState.ent.filter=button.dataset.entFilter==="tool"?"tool":"all";
+        const filter=button.dataset.entFilter==="tool"?"tool":"all";
+        viewState.ent.filter=filter;
         viewState.ent.scrollTop=0;
         renderEntityView();
+        // 与说话人 tab 一致：重绘后显式把焦点放到新的选中筛选按钮
+        const selected=$("#pane").querySelector(`[data-ent-filter="${filter}"]`);
+        if(selected)selected.focus({preventScroll:true});
       };
     });
   });
+  if(focusedFilter!==null){
+    const target=$("#pane").querySelector(`[data-ent-filter="${focusedFilter}"]`)||
+      $("#pane").querySelector(`[data-ent-filter="${filter}"]`);
+    // 焦点恢复不能把 setPaneContent 已恢复的滚动位置滚回顶部
+    if(target)target.focus({preventScroll:true});
+    const pane=$("#pane");
+    if(pane)pane.scrollTop=(viewState.ent&&viewState.ent.scrollTop)||0;
+  }
 }
 function renderSearchResults(){
   const view=viewState[tab];
@@ -1347,11 +1440,90 @@ function renderPane(){
 // 事件定序：快照携带当前 seq 后，早于它的「状态类」迟到事件绝不能覆盖新状态；
 // 快照不覆盖 ready/speakers/extras/deleted 等一次性事件，握手补发的旧事件仍需放行。
 const STREAM_STATE_EVENTS = new Set(["status","stage","summary"]);
+// 其他标签页触发新一轮（暂停后继续、中断重试、重新处理）时，后端会清空本轮结果
+// 并从 idx=0 重新写入。这些阶段一出现就作废本地旧段与游标，避免新旧两轮混排。
+function isNewRoundStage(stage){
+  return stage==="继续处理" || stage==="重试中" ||
+    (typeof stage==="string" &&
+      (stage.startsWith("重新处理中") || stage.endsWith("继续处理")));
+}
+function roundStageKey(stage){
+  return typeof stage==="string"&&stage.startsWith("重新处理中")?"重新处理中":(stage||"");
+}
+// 这些状态都已停下；再次回到 processing 只能是另一个标签页开了新一轮。
+// downloading/pending/processing 是同一轮内的正常推进，不能据此清空。
+const ROUND_RESET_STATUSES = new Set(["done","failed","interrupted","awaiting_confirm","paused"]);
+function restartRoundFromRemote(){
+  const id=current;
+  const round=++roundSeq;
+  roundPending=!!id;
+  stopIdlePoll();
+  lastIdx=-1;
+  resumeWaitId=null;
+  // 新轮次与本地重新处理一致：旧总结、计时和实体都属于上一轮，不能留到新轮次。
+  summary=null; summaryPhase="none"; summaryError=""; stopSummaryWatch();
+  hideSummaryElapsed(); setSummaryButtonLabel();
+  if(data){
+    data.segments=[]; data.ocr=[]; data.visual=[]; data.speakers=[]; data.llm_entities=[];
+  }
+  resetViewState();   // 旧搜索结果同样属于上一轮，不能留到新轮次
+  speakerFilter=null; lastActiveIdx=null;
+  render();
+  $("#sumBody").innerHTML='<div class="empty">新一轮处理中…</div>';
+  $("#sumModel").textContent='';
+  $("#sumState").textContent='';
+  closeStream(); streamOn=false;
+  if(id) restoreRoundTimeline(id,round);
+}
+// 新轮次结果用完整时间线恢复，不再依赖 /events?since=0 的 segments_since 1000 条上限。
+// 拉取期间实时流保持关闭；恢复后从时间线末尾续流，期间产生的段由 since 补发，不会二次重连。
+async function restoreRoundTimeline(id,round){
+  let timeline=null;
+  try{ timeline=await api(`/api/videos/${id}/timeline`); }catch(e){}
+  if(round!==roundSeq||current!==id||!data||!data.video||data.video.id!==id) return;
+  if(timeline){
+    data.segments=timeline.segments||[];
+    data.ocr=timeline.ocr||[];
+    data.visual=timeline.visual||[];
+    data.speakers=timeline.speakers||[];
+    data.llm_entities=timeline.llm_entities||[];
+    lastIdx=data.segments.length
+      ? Math.max(...data.segments.map(s=>s.idx!=null?s.idx:0)) : -1;
+    render();   // 完整时间线立即落到窗格，不等补发
+  }
+  roundPending=false;
+  if(current!==id) return;
+  streamOn=true; openStream(id,lastIdx+1,lastSeq);
+}
+// 只在阶段/状态真正切换时开新轮次：重连快照/事件回放会重复同一阶段，不能反复清空。
+function noteStreamStage(stage,status){
+  if(!data||!data.video)return false;
+  const prevStage=data.video.stage||"";
+  const prevStatus=data.video.status||"";
+  if(stage!==undefined&&stage!==null)data.video.stage=stage;
+  // 时间线恢复期间同一新轮次的快照/阶段回放只更新阶段，不再触发第二次清空与重连。
+  if(roundPending&&status==="processing")return false;
+  const sameRound=roundStageKey(stage)===roundStageKey(prevStage) &&
+    (status===undefined||status===prevStatus);
+  const statusRestart=status==="processing"&&ROUND_RESET_STATUSES.has(prevStatus);
+  if(!statusRestart&&(!isNewRoundStage(stage)||sameRound))return false;
+  restartRoundFromRemote();
+  return true;
+}
 function acceptStreamEvent(m){
+  // 服务重启后 snapshot 的 stream_id 会变化，旧 seq 游标必须清零，
+  // 否则新进程从低序号重新累计的事件会被当成迟到事件全部吞掉。
+  if(m.type==="snapshot"&&m.stream_id!==undefined&&m.stream_id!==null){
+    const streamId=String(m.stream_id);
+    if(lastStreamId!==null&&lastStreamId!==streamId) lastSeq=0;
+    lastStreamId=streamId;
+  }
   if(m.seq===null||m.seq===undefined) return true;
   const seq=Number(m.seq);
   if(!Number.isFinite(seq)) return true;
-  if(m.type==="snapshot"){ lastSeq=Math.max(lastSeq,seq); return true; }
+  // 快照是本次连接的服务端当前状态：服务端在 after>current_seq 时会从 0 补发，
+  // 快照序号可能低于本地旧游标，必须回退到快照序号，否则补发的新事件会被吞。
+  if(m.type==="snapshot"){ lastSeq=seq; return true; }
   if(seq<=lastSeq) return !STREAM_STATE_EVENTS.has(m.type);
   lastSeq=seq;
   return true;
@@ -1389,16 +1561,14 @@ function appendSegmentRow(seg, idx){
 function onSegment(m){
   if(m.progress!=null) updateProgress(m.progress);   // 重复段也不能阻断进度条刷新
   if(!data) return;
-  // resume 后首个真正新段：idx=0 且此前已有段 → 后端让出后从头重新处理，清空旧段；
-  // idx>lastIdx → 原地继续；旧段/重复事件继续等待，不误判
-  if(resumeWaitId===current){
-    if(m.idx===0 && lastIdx>=0){
-      data.segments=[]; lastIdx=-1; resumeWaitId=null; render();
-    }else if(m.idx>lastIdx){
-      resumeWaitId=null;
-    }else{
-      return;
-    }
+  // idx=0 一定是新一轮的第一段（重新处理/重试/让出后从头继续）：旧段与游标全部作废。
+  // 即使跨标签页的阶段事件没收到，也不会把旧段和新段混在一起。
+  if(m.idx===0 && lastIdx>=0){
+    data.segments=[]; lastIdx=-1; resumeWaitId=null; render();
+  }else if(resumeWaitId===current){
+    // 原地继续：idx>lastIdx 视为新一轮正常推进；旧段/重复事件继续等待，不误判
+    if(m.idx>lastIdx){ resumeWaitId=null; }
+    else { return; }
   }
   if(m.idx<=lastIdx) return;
   const seg=Object.assign({},m.segment,{idx:m.idx});
@@ -1452,24 +1622,38 @@ async function onExtras(){
 }
 function onSnapshot(m){
   if(current!==m.id)return;
+  // 另一个标签页触发的新轮次会以快照阶段到达，同样要立即作废旧段。
+  noteStreamStage(m.stage,m.status);
   if(data&&data.video)Object.assign(data.video,{status:m.status,stage:m.stage,progress:m.progress,error:m.error});
   const stage=m.stage&&m.stage!==STATUS[m.status]?` · ${m.stage}`:"";
   $("#stageText").textContent=`${STATUS[m.status]||m.status}${stage}${m.error?` · ${m.error}`:""}`;
   updateProgress(m.progress||0);
   renderModuleStatus();
-  if(m.status==='failed'){closeStream();streamOn=false;}
+  if(m.status==='failed'||m.status==='interrupted'){closeStream();streamOn=false;}
   loadList();
   if(m.summary&&m.summary.status&&m.summary.status!=='none')
     onSummary({id:m.id,...m.summary});
 }
 function onStatus(m){
+  // 其他标签页触发的继续/重试/重新处理：先按新轮次清空旧段和游标，再更新状态。
+  noteStreamStage(m.stage,m.status);
   if(data&&data.video)data.video.status=m.status;
   renderModuleStatus();
   if(m.status==='failed'){ $("#stageText").textContent='失败 · '+(m.error||'未知错误');
     closeStream(); streamOn=false;   // 终态不再重连，避免无意义的重试循环
     loadList(); }
+  else if(m.status==='interrupted'){
+    $("#stageText").textContent='已中断 · 可点击继续处理';
+    closeStream(); streamOn=false;   // 终态改由低频探活感知其他标签页的新轮次
+    loadList();
+  }
   else if(m.status==='paused'){ $("#stageText").textContent='已暂停 · 点击任务行的继续按钮恢复'; loadList(); }
-  else if(m.stage==='继续处理'){ $("#stageText").textContent='继续处理中…'; loadList(); }
+  else if(isNewRoundStage(m.stage)){
+    $("#stageText").textContent=
+      m.stage==='继续处理'?'继续处理中…':
+      m.stage.startsWith('重新处理中')?'重新处理中…':m.stage+'…';
+    loadList();
+  }
 }
 function setSummaryElapsed(start){
   const el=$("#sumElapsed"); if(!el)return;
@@ -1564,6 +1748,7 @@ function onSummary(m){
   else if(m.status==='done'){ loadSummary(); }
   else if(m.status==='skipped'){ showSummarySkipped(); watchSummary(m.id); }
   closeStream(); streamOn=false;
+  syncIdlePoll();   // 总结结束后终态任务继续低频探活，等待其他标签页新轮次
 }
 async function onDone(id){
   if(current!==id)return;
@@ -1605,7 +1790,10 @@ function onVisionStatus(m){
 }
 function openStream(id, since, after){
   closeStream();
-  const source=new EventSource(`/api/videos/${id}/events?since=${since}&after=${after}`);
+  // 带上上次的进程级 stream_id：服务重启后即使 after 看似有效，服务端也能识别
+  // 旧进程游标并从 0 补发 ready/extras 等一次性事件。
+  const streamId=lastStreamId?`&stream_id=${encodeURIComponent(lastStreamId)}`:"";
+  const source=new EventSource(`/api/videos/${id}/events?since=${since}&after=${after}${streamId}`);
   es=source;
   setLive("live");
   es.onmessage=evt=>{
@@ -1617,7 +1805,8 @@ function openStream(id, since, after){
       case 'snapshot': onSnapshot(m); break;
       case 'segment': onSegment(m); break;
       case 'ready': onReady(id); break;
-      case 'stage': $("#stageText").textContent=m.stage||'处理中';
+      case 'stage': noteStreamStage(m.stage);
+                    $("#stageText").textContent=m.stage||'处理中';
                     if(m.progress!=null) updateProgress(m.progress); break;
       case 'speakers': onSpeakers(m); break;
       case 'extras': onExtras(); break;
@@ -1918,6 +2107,7 @@ $("#url").addEventListener("paste",()=>setTimeout(()=>previewLink(true),80));
 $("#url").addEventListener("change",()=>previewLink(false));
 $("#continueBtn").onclick=async()=>{
   const id=current; if(!id)return;
+  const wasInterrupted=!!(data&&data.video&&data.video.status==='interrupted');
   try{
     await api(`/api/videos/${id}/continue`,{method:"POST"});
   }catch(e){
@@ -1927,7 +2117,13 @@ $("#continueBtn").onclick=async()=>{
     return;
   }
   if(current!==id) return;   // 请求期间已切走：不得改动当前任务
-  // 本机从头重新处理（旧结果已备份、主表清空）：游标必须清零并重连 SSE
+  // 本机从头重新处理（旧结果已备份、主表清空）：游标必须清零并重连 SSE。
+  // 先记下本轮对应的阶段并预置 processing，避免服务端快照/阶段回放把刚清空的轮次再当成新轮次。
+  roundSeq++; roundPending=false; stopIdlePoll();   // 作废可能在途的跨标签页时间线恢复
+  if(data&&data.video){
+    data.video.status='processing';
+    data.video.stage=wasInterrupted?'重试中':'已确认，继续处理';
+  }
   lastIdx=-1; lastSeq=0; resumeWaitId=null;
   resetViewState();
   speakerFilter=null; lastActiveIdx=null; followEnabled=true; followSuppressedUntil=0;

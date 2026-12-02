@@ -38,7 +38,7 @@ class RaceGuardTest(unittest.TestCase):
         cls.src = _read_source()
 
     def test_select_discards_response_after_task_switch(self):
-        block = _function_block(self.src, "async function select(id){")
+        block = _function_block(self.src, "async function select(id, opts={}){")
         self.assertRegex(block, r"(?:\+\+\s*selectSeq|selectSeq\s*\+\+)")
         guard = re.search(
             r"if\s*\(\s*seq\s*!==\s*selectSeq\s*\|\|\s*current\s*!==\s*id\s*\)\s*return;",
@@ -198,6 +198,38 @@ class ResumeAndSummaryContractTest(unittest.TestCase):
         self.assertLess(block.index("updateProgress(m.progress)"),
                         block.index("if(m.idx<=lastIdx) return"))
 
+    def test_other_tab_new_round_stages_share_the_same_reset_guard(self):
+        block = _function_block(self.src, "function onStatus(m){")
+        self.assertIn("noteStreamStage(m.stage,m.status)", block,
+                      "状态事件必须先经过统一的新轮次判定")
+        self.assertIn("isNewRoundStage(m.stage)", block,
+                      "继续/重试/重新处理都应进入同一新轮次分支")
+        self.assertNotIn("resumeWaitId=current", block,
+                         "新轮次不能只设置等待标记而保留旧段")
+
+    def test_remote_new_round_clears_stale_summary_timer_and_entities(self):
+        block = _function_block(self.src, "function restartRoundFromRemote(){")
+        self.assertIn("summary=null", block,
+                      "跨标签页新轮次必须丢弃旧总结对象")
+        self.assertIn('summaryPhase="none"', block)
+        self.assertIn('summaryError=""', block)
+        self.assertIn("stopSummaryWatch()", block,
+                      "新轮次必须停止上一轮总结轮询")
+        self.assertIn("hideSummaryElapsed()", block,
+                      "新轮次必须隐藏上一轮总结计时")
+        self.assertIn("setSummaryButtonLabel()", block)
+        self.assertIn("data.llm_entities=[]", block,
+                      "新轮次必须清理旧实体结果")
+        self.assertIn('$("#sumBody").innerHTML', block)
+        self.assertIn('$("#sumModel").textContent', block)
+        self.assertIn('$("#sumState").textContent', block)
+
+    def test_open_stream_reconnect_carries_stream_id(self):
+        block = _function_block(self.src, "function openStream(id, since, after){")
+        self.assertIn("lastStreamId", block,
+                      "重连必须带上上次的 stream_id，服务端才能识别旧进程游标")
+        self.assertIn("stream_id=", block)
+
     def test_summary_skipped_is_not_reported_as_running_and_watches(self):
         block = _function_block(self.src, "function onSummary(m){")
         branch = re.search(
@@ -252,14 +284,23 @@ class DeepLinkAndSourceLinkContractTest(unittest.TestCase):
         self.assertIn(r"/^[0-9a-f]{12}$/i", block, "深链 id 未按任务 id 格式校验")
         self.assertIn("let pendingVid=deepLinkVid()", self.src)
 
-    def test_deep_link_is_consumed_once_and_only_selects_existing_task(self):
+    def test_deep_link_is_consumed_once_without_list_dependency(self):
         block = _function_block(self.src, "async function loadList(){")
         self.assertIn("const openId=pendingVid; pendingVid=null;", block, "深链应在首屏列表消费一次")
-        self.assertIn("d.items.some(x=>x.id===openId)", block, "深链目标须在列表中确认存在")
-        self.assertIn("select(openId)", block)
-        self.assertIn("未找到", block, "深链目标缺失时应提示")
+        self.assertNotIn("d.items.some(x=>x.id===openId)", block,
+                         "深链不得依赖最新 100 条列表判定任务是否存在")
+        self.assertIn("select(openId", block)
+        self.assertIn("deepLink:true", block)
         # 深链在渲染前发起选中，任务行才能拿到 active 高亮
-        self.assertLess(block.index("select(openId)"), block.index("box.innerHTML=d.items.map"))
+        self.assertLess(block.index("select(openId"), block.index("box.innerHTML=d.items.map"))
+
+    def test_deep_link_404_is_judged_from_timeline_and_clears_ghost_selection(self):
+        block = _function_block(self.src, "async function select(id, opts={}){")
+        self.assertIn("opts.deepLink", block)
+        self.assertIn("e.status===404", block, "深链缺失必须由 timeline 404 判定")
+        self.assertIn("未找到链接中的任务", block, "深链 404 应给出任务缺失提示")
+        self.assertIn("current=null", block[block.index("opts.deepLink"):],
+                      "404 后不应保留幽灵选中任务")
 
     def test_selected_job_row_state_is_shared_by_patch_and_redraw_paths(self):
         block = _function_block(self.src, "async function loadList(){")
@@ -435,7 +476,7 @@ class ObservabilityContractTest(unittest.TestCase):
         self.assertIn(".job-stages", patch)
         self.assertIn("innerHTML", patch)
         # stageText 只保留状态/当前阶段/错误；引擎、总耗时、阶段耗时与 title 全部移走
-        start = block.index("const v=d.items.find(x=>x.id===current)")
+        start = block.index("const v=allItems.find(x=>x.id===current)")
         area = block[start:block.index('$("#banner")', start)]
         self.assertIn("STATUS[v.status]", area)
         self.assertIn("v.error", area)
@@ -631,6 +672,16 @@ class EntityLinkContractTest(unittest.TestCase):
         self.assertIn('class="ent-act ent-link"', chip)
         self.assertIn('class="ent-act ent-search"', chip)
         self.assertIn('class="ent-act ent-play"', chip)
+        self.assertIn("const aria=label(type)+' '+name", chip,
+                      "aria 文本必须保持未转义，属性写入时再统一 esc 一次")
+        self.assertIn('aria-label="${esc(linkLabel)}"', chip,
+                      "链接 aria-label 必须单次转义后写入")
+        self.assertIn("esc(aria+'，搜索（新标签页）')", chip)
+        self.assertIn("esc(aria+'，播放 '+fmt(e.t||0))", chip)
+        self.assertIn('<svg class="ent-ico ent-ext"', chip)
+        self.assertIn("<use href=\"#i-external\"", chip)
+        self.assertIn("<use href=\"#i-search\"", chip)
+        self.assertIn("<use href=\"#i-seek\"", chip)
         safe = re.search(r"const safeUrl = .*?;\n", self.src)
         self.assertIsNotNone(safe, "缺少 safeUrl 白名单")
         self.assertIn(r"/^https?:\/\/[^\s]+$/i", safe.group(0),
@@ -657,6 +708,8 @@ class EntityLinkContractTest(unittest.TestCase):
                          "三个动作图标必须统一 12px")
         self.assertRegex(self.css, r"\.ent-act\{[^}]*width:16px",
                          "三个动作必须有统一点击区")
+        self.assertRegex(self.css, r"\.ent-act\{[^}]*height:16px",
+                         "三个动作点击区必须同时是 16px 高")
 
 
 class EntityTypeContractTest(unittest.TestCase):
@@ -778,12 +831,23 @@ class StreamSequenceContractTest(unittest.TestCase):
                          "逐事件无条件推进游标会让迟到事件覆盖快照")
         guard = _function_block(self.src, "function acceptStreamEvent(m){")
         self.assertIn('m.type==="snapshot"', guard, "快照分支缺失")
-        self.assertIn("lastSeq=Math.max(lastSeq,seq)", guard,
-                      "快照携带的 seq 必须记录为最新游标")
+        self.assertIn("lastSeq=seq", guard,
+                      "快照携带的 seq 必须成为新游标（服务端 after>current_seq 补发时可能更低）")
+        self.assertNotIn("lastSeq=Math.max(lastSeq,seq)", guard,
+                         "不能用 Math.max 保留旧游标，否则新进程补发事件会被吞")
         self.assertIn("seq<=lastSeq", guard, "迟到的旧事件没有被丢弃")
         self.assertIn("STREAM_STATE_EVENTS.has(m.type)", guard,
                       "状态类事件与握手补发的一次性事件必须区分")
         self.assertIn("m.seq===null", guard, "无 seq 的补发事件应继续放行")
+
+    def test_stream_id_change_resets_seq_cursor_before_snapshot(self):
+        guard = _function_block(self.src, "function acceptStreamEvent(m){")
+        self.assertIn("m.stream_id", guard, "快照缺少 stream_id 处理")
+        self.assertIn("lastStreamId", guard)
+        self.assertIn("lastSeq=0", guard, "stream_id 变化时必须重置 lastSeq")
+        self.assertLess(guard.index("lastSeq=0"), guard.index('if(m.type==="snapshot"){'),
+                        "stream_id 变化必须在快照写入新 seq 之前生效")
+        self.assertRegex(self.src, r"let es\s*=\s*null,[^\n]*lastStreamId\s*=\s*null")
 
     def test_snapshot_contains_current_seq(self):
         """SSE 首帧快照必须携带订阅时的事件序号，供前端丢弃旧重放。"""
@@ -836,7 +900,7 @@ class SelectionCleanupContractTest(unittest.TestCase):
         cls.src = _read_source()
 
     def test_select_clears_old_view_before_timeline_and_recovers_on_failure(self):
-        block = _function_block(self.src, "async function select(id){")
+        block = _function_block(self.src, "async function select(id, opts={}){")
         self.assertIn("clearSelectedTaskView()", block, "select 缺少旧视图清理入口")
         self.assertLess(block.index("clearSelectedTaskView()"), block.index("/timeline"),
                         "旧视图必须在请求时间线前清空")
@@ -1183,6 +1247,18 @@ class InputIdentityAndModelPickerContractTest(unittest.TestCase):
                       "初始化必须保留已保存的自定义模型")
         self.assertNotIn('dispatchEvent(new Event("change"))', init,
                          "初始化不得触发切换默认值，否则会覆盖已保存的自定义配置")
+
+    def test_summary_draft_and_test_connection_carry_the_typed_key(self):
+        draft = _function_block(self.src, "function summaryDraft(){")
+        self.assertIn('$("#setKey").value.trim()', draft,
+                      "summaryDraft 必须读取输入框中的密钥草稿")
+        self.assertIn("values.api_key=key", draft,
+                      "非空草稿密钥应随 summaryDraft 提交")
+        start = self.src.index('$("#setTest").onclick=()=>withDisabled("#setTest",async()=>{')
+        test = self.src[start:self.src.index("\n});", start) + 4]
+        self.assertIn('"/api/settings/test"', test)
+        self.assertIn("values:summaryDraft()", test,
+                      "测试连接必须提交包含密钥草稿的统一 values")
 
     def test_model_list_is_requested_only_on_click_with_the_current_draft(self):
         self.assertEqual(self.src.count("/api/settings/models"), 1,

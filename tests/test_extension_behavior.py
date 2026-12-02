@@ -142,9 +142,12 @@ function guard(ms = 2000) {
 function loadPopup(options = {}) {
   const selectors = ['#preset', '#asr', '#ocr', '#vision', '#diarization', '#summary',
     '#custom', '#cloud', '#visionConsent', '#process', '#reprocess', '#retrySettings',
-    '#status', '#pairToken', '#video', '#pair', '#openConsole', '#openConsolePair'];
+    '#status', '#pairToken', '#video', '#pair', '#openConsole', '#openConsolePair',
+    '#pairing', '#pairStatus'];
   const elements = new Map(selectors.map(selector => [selector, element()]));
   elements.get('#asr').checked = true;
+  elements.get('#pairStatus').hidden = true;
+  elements.get('#pairing').open = false;
   const storage = options.storage || {};
   const writes = [];
   const messages = [];
@@ -274,6 +277,10 @@ class SiteConsistencyTest(unittest.TestCase):
         "https://www.youtube.com/embed/AbCdEf",
         "https://www.youtube.com/live/AbCdEf?si=tracking",
         "https://www.youtube-nocookie.com/embed/AbCdEf",
+        # B站搜索页不是视频：Python 与插件都必须返回空，由 create 明确拒绝。
+        "https://search.bilibili.com/all?keyword=BV1xx411c7mD&page=2",
+        "https://www.bilibili.com/search?keyword=BV1xx411c7mD",
+        "https://www.bilibili.com/search?bvid=BV1xx411c7mD",
     )
 
     def test_canonicalize_matches_python_normalize_url(self):
@@ -284,6 +291,23 @@ process.stdout.write(JSON.stringify(urls.map(sites.canonicalize)));
 """
         actual = json.loads(run_node(script, {"CANONICAL_URLS": json.dumps(self.URLS)}))
         for url, js_value in zip(self.URLS, actual):
+            with self.subTest(url=url):
+                self.assertEqual(js_value, metadata.normalize_url(url))
+
+    def test_bilibili_identity_and_blank_params_stay_in_sync(self):
+        urls = (
+            "https://www.bilibili.com/video/BV1xx411c7mD?bvid=BV1xx411c7mD&avid=170001&id=7&v=xyz&p=2&t=9",
+            "https://www.bilibili.com/video/av170001?bvid=BV1xx411c7mD&avid=170001&id=7&v=xyz&p=2&t=9",
+            "https://www.bilibili.com/video/BV1xx411c7mD?p=&t=42&v=",
+            "https://www.bilibili.com/list/watchlater?bvid=BV1xx411c7mD&p=3&spm_id_from=333.999",
+        )
+        script = r"""
+const sites = require('./extension/sites.js');
+const urls = JSON.parse(process.env.CANONICAL_URLS);
+process.stdout.write(JSON.stringify(urls.map(sites.canonicalize)));
+"""
+        actual = json.loads(run_node(script, {"CANONICAL_URLS": json.dumps(urls)}))
+        for url, js_value in zip(urls, actual):
             with self.subTest(url=url):
                 self.assertEqual(js_value, metadata.normalize_url(url))
 
@@ -489,6 +513,20 @@ class ServiceWorkerBehaviorTest(unittest.TestCase):
 """
         run_node(script)
 
+    def test_http_403_reply_keeps_the_status_for_pairing_recovery(self):
+        script = SW_HELPER + r"""
+(async () => {
+  const worker = loadWorker({
+    fetchImpl: async () => ({ok: false, status: 403, json: async () => ({detail: '插件未配对'})}),
+  });
+  const reply = await send(worker, {type: 'SUBMIT_VIDEO', url: 'x', options: {}});
+  assert.equal(reply.ok, false);
+  assert.equal(reply.status, 403, '弹窗需要状态码才能展开配对区');
+  assert.match(reply.error, /未配对/);
+})().catch(error => { console.error(error); process.exit(1); });
+"""
+        run_node(script)
+
     def test_pair_posts_token_without_auth_and_persists_only_on_success(self):
         script = SW_HELPER + r"""
 (async () => {
@@ -636,6 +674,298 @@ assert.equal(popup.consoleUrl(''), 'http://127.0.0.1:8000/');
   assert.match(popup.el('#status').textContent, /不会重复处理/);
   assert.match(popup.el('#status').textContent, /处理中/);
   assert.match(popup.el('#status').textContent, /打开视频信息提取台查看进度/);
+})().catch(error => { console.error(error); process.exit(1); });
+"""
+        run_node(script)
+
+    def test_recovered_lost_first_success_is_presented_as_submitted(self):
+        script = POPUP_HELPER + r"""
+(async () => {
+  for (const status of ['pending', 'downloading', 'processing']) {
+    let submits = 0;
+    const popup = loadPopup({onMessage: message => {
+      if (message.type !== 'SUBMIT_VIDEO') return undefined;
+      submits += 1;
+      if (submits === 1) throw new Error('The message port closed before a response was received.');
+      return {ok: true, result: {reused: true, id: 'vid-live-' + status, status}};
+    }});
+    await popup.ready;
+    await popup.el('#process').fire('click');
+    assert.equal(submits, 2, status + '：通道失败后应自动重连一次');
+    assert.match(popup.el('#status').textContent, /已提交任务 vid-live-/, status);
+    assert.match(popup.el('#status').textContent, /本机继续处理/, status);
+    assert.equal(popup.el('#status').dataset.tone, 'ok', status);
+    assert.equal(popup.el('#reprocess').hidden, true, status);
+    assert.equal(popup.el('#reprocess').dataset.id, '', status);
+    assert.equal(popup.el('#process').disabled, false, status);
+  }
+
+  let pausedSubmits = 0;
+  const paused = loadPopup({onMessage: message => {
+    if (message.type !== 'SUBMIT_VIDEO') return undefined;
+    pausedSubmits += 1;
+    if (pausedSubmits === 1) throw new Error('The message port closed before a response was received.');
+    return {ok: true, result: {reused: true, id: 'vid-paused', status: 'paused'}};
+  }});
+  await paused.ready;
+  await paused.el('#process').fire('click');
+  assert.equal(pausedSubmits, 2);
+  assert.doesNotMatch(paused.el('#status').textContent, /已提交任务|本机继续处理/,
+                      '暂停任务不得声称正在运行');
+  assert.match(paused.el('#status').textContent, /已暂停/);
+  assert.equal(paused.el('#reprocess').hidden, true);
+})().catch(error => { console.error(error); process.exit(1); });
+"""
+        run_node(script)
+
+    def test_recovered_reused_finished_task_keeps_reprocess_entry(self):
+        script = POPUP_HELPER + r"""
+(async () => {
+  for (const status of ['done', 'failed', 'interrupted', 'awaiting_confirm']) {
+    let submits = 0;
+    const popup = loadPopup({onMessage: message => {
+      if (message.type !== 'SUBMIT_VIDEO') return undefined;
+      submits += 1;
+      if (submits === 1) throw new Error('The message port closed before a response was received.');
+      return {ok: true, result: {reused: true, id: 'vid-old-' + status, status}};
+    }});
+    await popup.ready;
+    await popup.el('#process').fire('click');
+    assert.equal(submits, 2, status + '：通道失败后应自动重连一次');
+    assert.equal(popup.el('#status').dataset.tone, 'info', status);
+    assert.doesNotMatch(popup.el('#status').textContent,
+                        /已提交任务|本机继续处理|正在处理|正在运行/, status);
+    assert.match(popup.el('#status').textContent, /已存在/, status);
+    assert.match(popup.el('#status').textContent, /可按新配置重新处理/, status);
+    assert.equal(popup.el('#reprocess').hidden, false, status);
+    assert.equal(popup.el('#reprocess').dataset.id, 'vid-old-' + status, status);
+    assert.equal(popup.el('#openConsole').dataset.id, 'vid-old-' + status, status);
+    assert.equal(popup.el('#process').disabled, false, status);
+  }
+})().catch(error => { console.error(error); process.exit(1); });
+"""
+        run_node(script)
+
+    def test_unpaired_write_opens_pairing_and_blocks_repeated_failure(self):
+        script = POPUP_HELPER + r"""
+(async () => {
+  const popup = loadPopup({onMessage: message => {
+    if (message.type !== 'PUT_SETTINGS') return undefined;
+    return {ok: false, error: '插件未配对或配对已失效，请重新配对', status: 403};
+  }});
+  await popup.ready;
+  await popup.el('#process').fire('click');
+  assert.equal(popup.el('#status').textContent, '插件未配对或配对已失效，请重新配对');
+  assert.equal(popup.el('#status').dataset.tone, 'error');
+  assert.equal(popup.el('#pairing').open, true, '403 必须展开配对区');
+  assert.equal(popup.el('#pairStatus').hidden, false, '配对区必须显示明确状态');
+  assert.match(popup.el('#pairStatus').textContent, /未配对|失效/);
+  assert.equal(popup.el('#process').disabled, true, '未重新配对前不得再次提交');
+  assert.equal(popup.messages.filter(message => message.type === 'SUBMIT_VIDEO').length, 0);
+})().catch(error => { console.error(error); process.exit(1); });
+"""
+        run_node(script)
+
+    def test_pairing_again_clears_the_unpaired_state_and_reenables_submit(self):
+        script = POPUP_HELPER + r"""
+(async () => {
+  let paired = false;
+  const popup = loadPopup({onMessage: message => {
+    if (message.type !== 'PUT_SETTINGS' || paired) return undefined;
+    return {ok: false, error: '插件未配对或配对已失效，请重新配对', status: 403};
+  }});
+  await popup.ready;
+  await popup.el('#process').fire('click');
+  assert.equal(popup.el('#pairing').open, true);
+  assert.equal(popup.el('#process').disabled, true);
+
+  paired = true;
+  popup.el('#pairToken').value = 'new-pair-code';
+  await popup.el('#pair').fire('click');
+  assert.equal(popup.el('#status').textContent, '插件配对成功');
+  assert.equal(popup.el('#status').dataset.tone, 'ok');
+  assert.equal(popup.el('#pairing').open, false, '配对成功后应收起配对区');
+  assert.equal(popup.el('#pairStatus').hidden, true);
+  assert.equal(popup.el('#pairToken').value, '');
+  assert.equal(popup.el('#process').disabled, false, '恢复配对后应能再次提交');
+})().catch(error => { console.error(error); process.exit(1); });
+"""
+        run_node(script)
+
+    def test_invalid_pair_code_keeps_pairing_open_with_recovery_hint(self):
+        script = POPUP_HELPER + r"""
+(async () => {
+  const popup = loadPopup({sendMessage: async message => {
+    if (message.type === 'PAIR') {
+      return {ok: false, error: '配对码无效或已被使用', status: 403};
+    }
+    return {ok: true, result: {id: 'vid-1'}};
+  }});
+  await popup.ready;
+  popup.el('#pairToken').value = 'expired-code';
+  await popup.el('#pair').fire('click');
+  assert.equal(popup.el('#status').textContent, '配对码无效或已被使用');
+  assert.equal(popup.el('#status').dataset.tone, 'error');
+  assert.equal(popup.el('#pairing').open, true);
+  assert.equal(popup.el('#pairStatus').hidden, false);
+  assert.match(popup.el('#pairStatus').textContent, /配对码无效或已被使用/);
+  assert.equal(popup.el('#pairToken').value, 'expired-code', '失败时应保留输入便于修正');
+  assert.equal(popup.el('#pair').disabled, false);
+})().catch(error => { console.error(error); process.exit(1); });
+"""
+        run_node(script)
+
+    def test_unpaired_settings_read_expands_pairing_but_offline_does_not(self):
+        script = POPUP_HELPER + r"""
+(async () => {
+  const unpairedOptions = {settingsError: '插件未配对或配对已失效，请重新配对'};
+  const unpaired = loadPopup(unpairedOptions);
+  await unpaired.ready;
+  assert.equal(unpaired.el('#pairing').open, true);
+  assert.equal(unpaired.el('#pairStatus').hidden, false);
+  assert.match(unpaired.el('#pairStatus').textContent, /未配对|失效/);
+  assert.equal(unpaired.el('#retrySettings').hidden, false);
+
+  delete unpairedOptions.settingsError;
+  await unpaired.el('#retrySettings').fire('click');
+  assert.equal(unpaired.el('#pairing').open, false, '成功读取设置即证明配对有效，必须清除配对要求');
+  assert.equal(unpaired.el('#pairStatus').hidden, true);
+  assert.equal(unpaired.el('#process').disabled, false, '成功读取后应重新启用提交');
+
+  const offline = loadPopup({
+    settingsError: '无法连接本机服务（127.0.0.1:8000），请确认视频信息提取台已启动',
+  });
+  await offline.ready;
+  assert.equal(offline.el('#pairing').open, false, '断网不得误报成配对失效');
+  assert.equal(offline.el('#pairStatus').hidden, true);
+})().catch(error => { console.error(error); process.exit(1); });
+"""
+        run_node(script)
+
+    def test_unpaired_403_then_settings_retry_clears_pairing_and_reenables_process(self):
+        script = POPUP_HELPER + r"""
+(async () => {
+  let unpaired = true;
+  const popup = loadPopup({onMessage: message => {
+    if (message.type !== 'GET_SETTINGS' || !unpaired) return undefined;
+    return {ok: false, error: '插件未配对', status: 403};
+  }});
+  await popup.ready;
+  assert.equal(popup.el('#pairing').open, true);
+  assert.equal(popup.el('#pairStatus').hidden, false);
+  assert.equal(popup.el('#process').disabled, true);
+
+  unpaired = false;
+  await popup.el('#retrySettings').fire('click');
+  assert.equal(popup.el('#status').textContent, '', '成功读取后不得残留未配对错误');
+  assert.equal(popup.el('#pairing').open, false, '成功读取设置后必须清除配对要求');
+  assert.equal(popup.el('#pairStatus').hidden, true);
+  assert.equal(popup.el('#retrySettings').hidden, true);
+  assert.equal(popup.el('#process').disabled, false, '成功读取后应重新启用提交');
+})().catch(error => { console.error(error); process.exit(1); });
+"""
+        run_node(script)
+
+    def test_stale_settings_failure_during_pairing_cannot_undo_success(self):
+        script = POPUP_HELPER + r"""
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return {promise, resolve, reject};
+}
+
+(async () => {
+  const pending = [];
+  let settingsCalls = 0;
+  const popup = loadPopup({onMessage: message => {
+    if (message.type === 'PAIR') return {ok: true, result: {ok: true}};
+    if (message.type !== 'GET_SETTINGS') return undefined;
+    settingsCalls += 1;
+    if (settingsCalls === 1) {
+      const first = deferred();
+      pending.push(first);
+      return first.promise;
+    }
+    return {ok: true, result: {...DEFAULT_SETTINGS}};
+  }});
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(pending.length, 1, '初始化必须发出设置读取');
+
+  popup.el('#pairToken').value = 'new-code';
+  const pairing = popup.el('#pair').fire('click');
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(settingsCalls, 2, '配对成功后必须发起新的设置读取，而不是被在途读取挡住');
+  assert.equal(popup.el('#pairing').open, false, '配对成功后应收起配对区');
+  assert.equal(popup.el('#status').textContent, '插件配对成功');
+  assert.equal(popup.el('#process').disabled, false, '配对成功后应重新启用提交');
+
+  pending[0].resolve({ok: false, error: '插件未配对', status: 403});
+  await pairing;
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(popup.el('#pairing').open, false, '旧读取的失败响应不得把配对重新标为失效');
+  assert.equal(popup.el('#pairStatus').hidden, true);
+  assert.equal(popup.el('#status').textContent, '插件配对成功', '旧响应不得覆盖配对成功提示');
+  assert.equal(popup.el('#process').disabled, false, '旧响应不得重新禁用提交');
+})().catch(error => { console.error(error); process.exit(1); });
+"""
+        run_node(script)
+
+    def test_stale_settings_success_during_pairing_cannot_overwrite_new_settings(self):
+        script = POPUP_HELPER + r"""
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return {promise, resolve, reject};
+}
+
+(async () => {
+  const pending = [];
+  let settingsCalls = 0;
+  const fresh = {task_preset: 'interview', asr_enabled: true, ocr_enabled: true,
+    vision_enabled: false, diarization_enabled: true};
+  const popup = loadPopup({onMessage: message => {
+    if (message.type === 'PAIR') return {ok: true, result: {ok: true}};
+    if (message.type !== 'GET_SETTINGS') return undefined;
+    settingsCalls += 1;
+    if (settingsCalls === 1) {
+      const first = deferred();
+      pending.push(first);
+      return first.promise;
+    }
+    return {ok: true, result: {...fresh}};
+  }});
+  await new Promise(resolve => setTimeout(resolve, 0));
+  popup.el('#pairToken').value = 'new-code';
+  const pairing = popup.el('#pair').fire('click');
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(popup.el('#preset').value, 'interview', '配对成功后的新设置必须立即生效');
+  assert.equal(popup.el('#diarization').checked, true);
+
+  pending[0].resolve({ok: true, result: {...DEFAULT_SETTINGS, task_preset: 'asr'}});
+  await pairing;
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(popup.el('#preset').value, 'interview', '旧读取响应不得覆盖配对后的新设置');
+  assert.equal(popup.el('#diarization').checked, true);
+  assert.equal(popup.el('#status').textContent, '插件配对成功');
+  assert.equal(popup.el('#process').disabled, false);
+})().catch(error => { console.error(error); process.exit(1); });
+"""
+        run_node(script)
+
+    def test_cross_site_403_is_not_treated_as_unpaired(self):
+        script = POPUP_HELPER + r"""
+(async () => {
+  const popup = loadPopup({onMessage: message => {
+    if (message.type !== 'PUT_SETTINGS') return undefined;
+    return {ok: false, error: '跨站请求被拒绝', status: 403};
+  }});
+  await popup.ready;
+  await popup.el('#process').fire('click');
+  assert.equal(popup.el('#status').textContent, '跨站请求被拒绝');
+  assert.equal(popup.el('#status').dataset.tone, 'error');
+  assert.equal(popup.el('#pairing').open, false, '普通跨站 403 不得误判为未配对');
+  assert.equal(popup.el('#pairStatus').hidden, true);
+  assert.equal(popup.messages.filter(message => message.type === 'SUBMIT_VIDEO').length, 0);
 })().catch(error => { console.error(error); process.exit(1); });
 """
         run_node(script)
@@ -1197,7 +1527,7 @@ assert.equal(popup.consoleUrl(''), 'http://127.0.0.1:8000/');
     def test_settings_failure_shows_retry_button_and_recovers(self):
         script = POPUP_HELPER + r"""
 (async () => {
-  const options = {settingsError: '插件未配对或配对已失效，请重新配对'};
+  const options = {settingsError: '无法连接本机服务（127.0.0.1:8000），请确认视频信息提取台已启动'};
   const popup = loadPopup(options);
   await popup.ready;
   assert.equal(popup.el('#status').textContent, options.settingsError);

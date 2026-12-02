@@ -300,6 +300,27 @@ class WorkerProtocolTest(unittest.TestCase):
         self.assertEqual([r["text"] for r in db.segments_since(vid)], ["新结果"])
         self.assertIn("模拟提交备份失败", stderr.getvalue())
 
+    def test_pipeline_error_after_done_keeps_done_and_complete_backup(self):
+        """pipeline 已落 done 后再抛异常：worker 不得覆盖 done，也不得删掉完整轮次备份。"""
+        vid = self._task("processing")
+        self._seed_staging(vid)             # 上一轮留下的完整备份
+
+        def process(task_id):
+            db.append_segment(task_id, {"start": 2.0, "end": 3.0, "text": "新结果"}, 0)
+            db.update(task_id, status="done", stage="", progress=100,
+                      finished_at=db.now())
+            raise RuntimeError("模拟 done 后异常")
+
+        with mock.patch.object(worker.pipeline, "process", side_effect=process), \
+                contextlib.redirect_stderr(io.StringIO()):
+            worker._handle(vid)
+
+        v = db.get(vid)
+        self.assertEqual(v["status"], "done")
+        self.assertEqual(v["result_complete"], 1)
+        self.assertEqual([r["text"] for r in db.segments_since(vid)], ["新结果"])
+        self.assertTrue(db.has_staging(vid), "done 后异常不得删除完整轮次的残留备份")
+
     def test_done_has_staging_failure_keeps_done_and_new_results(self):
         vid = self._task("processing")
         self._seed_staging(vid)
@@ -690,6 +711,10 @@ class WorkerProtocolTest(unittest.TestCase):
         v = db.get(vid)
         self.assertEqual(v["status"], "paused")
         self.assertIsNone(v["error"])
+        # 被暂停保护挡下的 done 写入不得顺带改写 stage/progress/finished_at
+        self.assertEqual(v["stage"], "已暂停")
+        self.assertEqual(v["progress"], 90)
+        self.assertIsNone(v["finished_at"])
         # 状态没变成 done：不得广播 done、不得启动自动总结、本轮结果不完整
         self.assertFalse(any(e.get("type") == "done" for e in events.recent(vid)))
         auto_summary.assert_not_called()

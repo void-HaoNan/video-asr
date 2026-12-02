@@ -5,6 +5,8 @@ import os
 import tempfile
 import urllib.request
 
+import http_redirect
+
 
 PROMPT = """你是视频画面证据提取器。输入图片按给定帧名排列。
 只描述图片中清楚可见且对理解视频有价值的文字、图表关系、界面操作、物体或动作。
@@ -101,10 +103,13 @@ def _post(conf, frames):
     req = urllib.request.Request(
         base + ("" if base.endswith("/chat/completions") else "/chat/completions"),
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+        headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=float(conf.get("timeout_sec", 120))) as response:
+    # 密钥只随同源请求发送；跨主机/端口/协议降级由 http_redirect 拒绝。
+    req.add_unredirected_header("Authorization", f"Bearer {key}")
+    with http_redirect.open_same_origin(
+            req, timeout=float(conf.get("timeout_sec", 120))) as response:
         data = json.load(response)
     return data["choices"][0]["message"]["content"]
 

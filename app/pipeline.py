@@ -171,6 +171,31 @@ def _mark_abandoned(vid, status_field, setter, abandoned_statuses=("running",)):
 _OCR_ABANDONED_STATUSES = ("pending", "running")
 
 
+def _frames_cancelled(exc):
+    """共享抽帧在暂停/删除时抛出的 _Cancelled（不能当成抽帧失败降级）。"""
+    cancelled = getattr(ocr_frames, "_Cancelled", None)
+    return cancelled is not None and isinstance(exc, cancelled)
+
+
+@contextmanager
+def _abandon_modules_on_yield(abort, vid, ocr_on, vision_on):
+    """流水线让出（_Paused/_Canceled）时，把仍在等待/运行的本轮模块落为 cancelled。
+
+    暂停可能发生在任意检查点（音频就绪、共享帧出错等），此时 OCR/画面语义可能
+    还停在 pending；取消信号已经发出，不能让这些模块的状态悬空。
+    """
+    try:
+        yield
+    except (_Paused, _Canceled):
+        abort.set()
+        if ocr_on:
+            _mark_abandoned(vid, "ocr_status", _set_ocr_status, _OCR_ABANDONED_STATUSES)
+        if vision_on:
+            _mark_abandoned(vid, "vision_status", _set_vision_status,
+                            _OCR_ABANDONED_STATUSES)
+        raise
+
+
 def _real_number(value):
     """只接受真实非负有限数字（排除 bool/NaN/负数）；非法值返回 None，不补造。"""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -297,24 +322,31 @@ def load_config():
 
 
 def _taskkill_tree(proc, hard=False):
-    """Windows：终止整个进程树（抖音浏览器 Edge 子进程也会被清理）。"""
+    """Windows：终止整个进程树（抖音浏览器 Edge 子进程也会被清理）。
+
+    taskkill 返回非零（进程已退出、权限不足等）同样视为失败，必须退回
+    单进程 terminate/kill，避免调用方误以为进程树已清理而留下孤儿。
+    """
     if proc.poll() is not None:
         return
     cmd = ["taskkill", "/PID", str(proc.pid), "/T"]
     if hard:
         cmd.append("/F")
     try:
-        subprocess.run(cmd, capture_output=True, timeout=10,
-                       creationflags=_CREATE_NO_WINDOW)
+        result = subprocess.run(cmd, capture_output=True, timeout=10,
+                                creationflags=_CREATE_NO_WINDOW)
+        if result.returncode == 0:
+            return
     except (OSError, subprocess.SubprocessError):
-        # taskkill 不可用/失败：退回单进程终止，尽量不残留
-        try:
-            if hard:
-                proc.kill()
-            else:
-                proc.terminate()
-        except OSError:
-            pass
+        pass
+    # taskkill 不可用/失败：退回单进程终止，尽量不残留
+    try:
+        if hard:
+            proc.kill()
+        else:
+            proc.terminate()
+    except OSError:
+        pass
 
 
 def _stop_process(proc, hard=False, kill_tree=False):
@@ -333,8 +365,9 @@ def _stop_process(proc, hard=False, kill_tree=False):
 def run(cmd, timeout=1800, checkpoint=None, kill_tree=False):
     """可轮询执行外部命令，保留 subprocess.run 的 argv/returncode/stdout/stderr/timeout 契约。
 
-    checkpoint 每次轮询调用；抛 _Paused/_Canceled 时先 terminate→wait→kill 收尾再原样抛出。
-    kill_tree=True 时（抖音浏览器）用 taskkill /T 终止整个进程树，避免 Edge/profile 残留。
+    checkpoint 每次轮询调用；任何异常（含 _Paused/_Canceled 与意外错误）都先
+    terminate→wait→kill 收尾再原样抛出。kill_tree=True 时（抖音浏览器）用
+    taskkill /T 终止整个进程树，taskkill 非零退出再退回单进程清理，避免 Edge/profile 残留。
     """
     popen_kw = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE,
                 "text": True, "encoding": "utf-8", "errors": "ignore"}
@@ -361,6 +394,18 @@ def run(cmd, timeout=1800, checkpoint=None, kill_tree=False):
     def _output():
         return "".join(stdout_buf), "".join(stderr_buf)
 
+    def _terminate():
+        """terminate → wait → kill 收尾；任何需要放弃子进程的路径都走这里。"""
+        _stop_process(proc, hard=False, kill_tree=kill_tree)
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            _stop_process(proc, hard=True, kill_tree=kill_tree)
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                pass
+
     deadline = time.time() + timeout
     try:
         while proc.poll() is None:
@@ -379,16 +424,14 @@ def run(cmd, timeout=1800, checkpoint=None, kill_tree=False):
             t.join(timeout=5)
         out, err = _output()
         return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+    except subprocess.TimeoutExpired:
+        raise                            # 超时分支已自行 terminate/kill
     except (_Paused, _Canceled):
-        _stop_process(proc, hard=False, kill_tree=kill_tree)
-        try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            _stop_process(proc, hard=True, kill_tree=kill_tree)
-            try:
-                proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                pass
+        _terminate()
+        raise
+    except BaseException:
+        # checkpoint 抛出的非取消异常、KeyboardInterrupt 等同样不能留下孤儿进程
+        _terminate()
         raise
 
 
@@ -438,6 +481,77 @@ def _printed_media_path(stdout):
     return None
 
 
+def _discard_file(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def _durations_match(first, second, tolerance=0.25, ratio=0.02):
+    """两段流是否属于同一作品：允许 0.25s 或 2% 中更小的偏差。
+
+    旧实现取 ``max``，15s 的视频会和 13s 的音频被判同源；同一作品的分轨时长
+    只会差零点几秒，收紧到较小值才能既放行真实分轨又拒绝错配。
+    """
+    if first <= 0 or second <= 0:
+        return False
+    return abs(first - second) <= min(tolerance, max(first, second) * ratio)
+
+
+def _duration_gap(item, duration):
+    """候选流与目标视频的时长差；任一时长未知时返回 None。"""
+    if item["duration"] <= 0 or duration <= 0:
+        return None
+    return abs(item["duration"] - duration)
+
+
+def _select_douyin_streams(parts, video_src=""):
+    """确定目标视频流与需拼接的音频流；证据不足时明确失败，不按体积猜。
+
+    parts 每项为 {"path", "url", "kinds", "duration"}。优先使用页面播放器
+    src 指向的流；出现多个候选时只接受“时长相符”或“唯一自带音轨”这类
+    可验证证据。单条静音视频没有任何音频候选时，明确返回视频本身。
+    """
+    videos = [p for p in parts if "video" in p["kinds"]]
+    audios = [p for p in parts if "audio" in p["kinds"] and "video" not in p["kinds"]]
+    if not videos:
+        raise RuntimeError("捕获到的流中没有可用视频轨")
+
+    if video_src:
+        preferred = [v for v in videos if v["url"] == video_src]
+        if preferred:
+            videos = preferred
+
+    if len(videos) > 1:
+        # 优先用“与独立音频时长相符”这一证据收窄目标视频。
+        narrowed = [v for v in videos
+                    if any(_durations_match(v["duration"], a["duration"])
+                           for a in audios)]
+        if len(narrowed) == 1:
+            videos = narrowed
+        else:
+            # 多候选中只有一条自带音轨：它本身是完整成品，是唯一合格候选。
+            complete = [v for v in videos if "audio" in v["kinds"]]
+            if len(complete) == 1:
+                return complete[0], None
+            raise RuntimeError("存在多个候选视频流且无法确认目标，已拒绝自动挑选")
+
+    video = videos[0]
+    # 视频流自带音频时本身就是同源成品，不需要再拼接其他音频。
+    if "audio" in video["kinds"]:
+        return video, None
+    # 单条视频流且没有任何独立音频候选：这是静音作品，明确返回视频本身。
+    if not audios:
+        return video, None
+    compatible = [a for a in audios
+                  if _durations_match(video["duration"], a["duration"])]
+    if not compatible:
+        raise RuntimeError("无法确认音视频同源（时长缺失或与目标视频不一致），已拒绝拼接")
+    # 多条音频都落在容差内时，取与目标视频时长差最小的一条，而不是按文件体积猜。
+    return video, min(compatible, key=lambda a: _duration_gap(a, video["duration"]))
+
+
 def download_generic(url, workdir, cfg, checkpoint=None):
     exe = metadata.yt_dlp_exe()          # 第2批-2：复用 metadata 的实现
     if not exe:
@@ -473,6 +587,8 @@ def download_douyin(url, workdir, cfg, checkpoint=None):
     grab = os.path.join(BASE, "douyin_grab.py")
     if not os.path.isfile(grab):
         raise RuntimeError("缺少 douyin_grab.py")
+    # 只有抖音下载路径依赖 douyin_grab；顶层导入会让缺失该文件时其他平台也无法启动。
+    import douyin_grab
 
     media_json = os.path.join(BASE, "tmp", "media_urls.json")
     if os.path.exists(media_json):
@@ -489,14 +605,12 @@ def download_douyin(url, workdir, cfg, checkpoint=None):
 
     with open(media_json, encoding="utf-8") as file:
         data = json.load(file)
-    urls, seen = [], set()
-    for h in data.get("hits", []):
-        u = h.get("url", "")
-        if "douyinvod" in u and u not in seen:
-            seen.add(u)
-            urls.append(u)
+    if data.get("error"):
+        raise RuntimeError(f"抖音目标作品校验失败：{data['error']}")
+    # 只消费目标视频页面播放期间捕获的流：首页/推荐/广告同样有 douyinvod 直链。
+    urls = douyin_grab.target_media_urls(data, url)
     if not urls:
-        raise RuntimeError("未捕获到抖音媒体流（可能触发验证码）")
+        raise RuntimeError("未捕获到抖音媒体流（可能触发验证码或页面不是目标视频）")
 
     ua = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
           "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
@@ -505,27 +619,30 @@ def download_douyin(url, workdir, cfg, checkpoint=None):
         dst = os.path.join(workdir, f"part{i}.mp4")
         p = run(["curl", "-sL", "-m", "600", "-A", ua, "-H", "Referer: https://www.douyin.com/",
                  "-o", dst, u], 700, checkpoint=checkpoint)
-        if os.path.getsize(dst) < 10240:
+        if p.returncode != 0:
+            _discard_file(dst)          # curl 失败时文件可能已被截断，不能当成品
+            continue
+        try:
+            size = os.path.getsize(dst)
+        except OSError:
+            continue
+        if size < 10240:
+            _discard_file(dst)
             continue
         kinds = {s.get("codec_type") for s in probe_streams(dst)}
-        parts.append((dst, kinds))
+        parts.append({"path": dst, "url": u, "kinds": kinds, "duration": probe_duration(dst)})
 
-    videos = [p for p in parts if "video" in p[1]]
-    audios = [p for p in parts if "audio" in p[1] and "video" not in p[1]]
-
-    if videos and audios:
-        v = max(videos, key=lambda x: os.path.getsize(x[0]))[0]
-        a = max(audios, key=lambda x: os.path.getsize(x[0]))[0]
-        merged = os.path.join(workdir, "source.mp4")
-        p = run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-                 "-i", v, "-i", a, "-map", "0:v:0", "-map", "1:a:0", "-c", "copy", merged], 1800,
-                checkpoint=checkpoint)
-        if p.returncode != 0 or not os.path.exists(merged):
-            raise RuntimeError(f"音视频合并失败：{p.stderr[-300:]}")
-        return merged
-    if videos:
-        return max(videos, key=lambda x: os.path.getsize(x[0]))[0]
-    raise RuntimeError("捕获到的流中没有可用视频轨")
+    video, audio = _select_douyin_streams(parts, data.get("video_src") or "")
+    if audio is None:
+        return video["path"]
+    merged = os.path.join(workdir, "source.mp4")
+    p = run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+             "-i", video["path"], "-i", audio["path"],
+             "-map", "0:v:0", "-map", "1:a:0", "-c", "copy", merged], 1800,
+            checkpoint=checkpoint)
+    if p.returncode != 0 or not os.path.exists(merged):
+        raise RuntimeError(f"音视频合并失败：{p.stderr[-300:]}")
+    return merged
 
 
 def download(url, workdir, cfg, checkpoint=None):
@@ -538,9 +655,17 @@ def download(url, workdir, cfg, checkpoint=None):
 
 
 # ------------------------------------------------------------------ 音频
+def _audio_is_current(video, out):
+    """既有音频必须由当前视频文件产出，不能把上一轮视频的音频配给新视频。"""
+    try:
+        return os.stat(out).st_mtime_ns >= os.stat(video).st_mtime_ns
+    except OSError:
+        return False
+
+
 def extract_audio(video, workdir, checkpoint=None):
     out = os.path.join(workdir, "audio.16k.wav")
-    if os.path.isfile(out) and os.path.getsize(out) > 1024:
+    if os.path.isfile(out) and os.path.getsize(out) > 1024 and _audio_is_current(video, out):
         return out
     # 先写同目录临时 WAV（扩展名不变，ffmpeg 才能按 WAV 封装），成功后原子发布：
     # 失败/取消只留下可清理的临时文件，audio.16k.wav 永远要么不存在要么完整。
@@ -618,7 +743,7 @@ class Diarizer:
                         proc.wait(timeout=10)
                     except subprocess.TimeoutExpired:
                         proc.kill()
-                    raise RuntimeError("说话人分离已取消")
+                    raise ASRCancelled("说话人分离已取消")
                 if time.time() > deadline:
                     proc.kill()
                     raise RuntimeError(f"说话人分离超时（>{timeout}s）")
@@ -784,6 +909,29 @@ def _task_option_enabled(video, key, cfg):
 
 
 # ------------------------------------------------------------------ 主流程
+def _unchanged_manual_speakers(vid, snapshot):
+    """只返回仍与运行前快照一致的 manual 别名。
+
+    用户可能在运行期间通过 API 改名：姓名或签名任一变化都说明库内已有更新的
+    用户输入，不能再拿旧快照覆盖；别名被删除时同样不恢复。
+    """
+    current = {db.speaker_id(row.get("speaker")): row
+               for row in db.get_speaker_aliases(vid)
+               if row.get("source") == "manual"}
+    kept = []
+    for alias in snapshot:
+        speaker = db.speaker_id(alias.get("speaker"))
+        now = current.get(speaker)
+        if now is None:
+            continue
+        if now.get("name") != alias.get("name"):
+            continue
+        if (now.get("signature") or "") != (alias.get("signature") or ""):
+            continue
+        kept.append(alias)
+    return kept
+
+
 def process(vid):
     v = db.get(vid)
     if not v or v["status"] not in db.RUNNABLE_STATUSES:
@@ -808,6 +956,9 @@ def process(vid):
             db.update(vid, stage="复用已下载视频", progress=20)
         else:
             video, platform = download(v["source"], workdir, cfg, checkpoint)
+            if v.get("force"):
+                # force 重建会换掉视频文件，上一轮的音频/字幕不能继续复用
+                _discard_file(os.path.join(workdir, "audio.16k.wav"))
         _checkpoint(vid)
         duration = probe_duration(video)
     # 网络平台下载文件名是统一的 source.mp4，不能拿它当标题（会显示 "source"）；
@@ -894,7 +1045,11 @@ def process(vid):
     vision = {"blocks": [], "status": "skipped"}
 
     gate = _CpuGate()
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    # 本轮是否已有启用模块因取消而交出空结果。即使暂停标志被用户快速清掉，
+    # 这种轮次也不能继续落 done，必须让出给 resume 重新入队后的下一轮。
+    round_cancelled = False
+    with _abandon_modules_on_yield(abort, vid, ocr_on, vision_on), \
+            ThreadPoolExecutor(max_workers=6) as pool:
         # 阶段一（外部进程 / IO）：音频提取与共享抽帧互不依赖，可以并行。
         # 二者不占 CPU 许可——ffmpeg 在子进程里跑，这里只轮询。
         audio_future = None
@@ -955,7 +1110,8 @@ def process(vid):
         def run_diarization():
             with gate.hold(module_should_stop) as granted:
                 if not granted:
-                    return []
+                    # 等许可期间被暂停/删除：明确返回取消，不能当成“分离结果为 0”继续
+                    raise ASRCancelled("等待 CPU 许可时任务已暂停或删除")
                 engine = Diarizer(os.path.join(BASE, dcfg["segmentation_model"]),
                                   os.path.join(BASE, dcfg["embedding_model"]),
                                   float(dcfg.get("threshold", 0.5)))
@@ -966,16 +1122,42 @@ def process(vid):
         diar_future = (pool.submit(run_diarization)
                        if speaker_enabled and backend_actual == "local" else None)
         frame_error = None
+        frames_cancelled = False
         try:
             sampled = frames_future.result() if frames_future else None
         except Exception as e:
-            checkpoint()
-            frame_error = e
-            sampled = None
+            if _frames_cancelled(e):
+                # 抽帧是协作式取消：即使暂停标志刚被快速清掉，也必须落 cancelled 并让出本轮
+                frames_cancelled = True
+                abort.set()
+                _mark_abandoned(vid, "ocr_status", _set_ocr_status, _OCR_ABANDONED_STATUSES)
+                _mark_abandoned(vid, "vision_status", _set_vision_status,
+                                _OCR_ABANDONED_STATUSES)
+                checkpoint()            # 仍在暂停/已删除：按 _Paused/_Canceled 退出
+                round_cancelled = True
+                sampled = None
+            else:
+                checkpoint()
+                frame_error = e
+                sampled = None
         ocr_on = ocr_current()
         if ocr_on and sampled is None and frames_future is None:
-            sampled = _measure(timings, "frames", lambda: ocr_frames.sample_changed_frames(
-                video, os.path.join(workdir, "frames"), should_stop=module_should_stop))
+            try:
+                sampled = _measure(timings, "frames",
+                                   lambda: ocr_frames.sample_changed_frames(
+                                       video, os.path.join(workdir, "frames"),
+                                       should_stop=module_should_stop))
+            except Exception as e:
+                if not _frames_cancelled(e):
+                    checkpoint()
+                    frame_error = e
+                else:
+                    frames_cancelled = True
+                    abort.set()
+                    _mark_abandoned(vid, "ocr_status", _set_ocr_status,
+                                    _OCR_ABANDONED_STATUSES)
+                    checkpoint()
+                    round_cancelled = True
 
         # 阶段三（依赖共享帧）：画面文字转写与画面语义转写。前者是 CPU 重模块，
         # 等许可；后者是网络请求，不占许可，因此每个批次都能与本地计算重叠。
@@ -1018,7 +1200,9 @@ def process(vid):
             return _measure(timings, "vision", lambda: vision_understanding.run_vision(
                 sampled, vision_cfg, should_stop=module_should_stop))
 
-        if ocr_on and frame_error is None:
+        if frames_cancelled:
+            pass                         # 状态已在取消分支落为 cancelled，本轮稍后让出
+        elif ocr_on and frame_error is None:
             # 状态保持 pending：真正拿到许可后由 run_ocr 写 running
             ocr_future = pool.submit(run_ocr)
         elif ocr_on:
@@ -1027,7 +1211,9 @@ def process(vid):
         else:
             timings["ocr"] = 0
             _set_ocr_status(vid, "skipped")
-        if vision_on and frame_error is None:
+        if frames_cancelled:
+            pass
+        elif vision_on and frame_error is None:
             _set_vision_status(vid, "running")
             vision_future = pool.submit(run_vision)
         elif vision_on:
@@ -1079,6 +1265,14 @@ def process(vid):
         if diar_future:
             try:
                 diar = diar_future.result()
+            except ASRCancelled:
+                # 暂停/删除导致的取消不是“分离失败”，本轮结果不完整，必须让出重跑
+                round_cancelled = True
+                abort.set()
+                _mark_abandoned(vid, "ocr_status", _set_ocr_status, _OCR_ABANDONED_STATUSES)
+                _mark_abandoned(vid, "vision_status", _set_vision_status,
+                                _OCR_ABANDONED_STATUSES)
+                checkpoint()
             except Exception as e:
                 # 分离失败是降级跳过，不 abort：画面文字/画面语义转写仍在跑，不能连带取消它们
                 checkpoint()
@@ -1092,7 +1286,8 @@ def process(vid):
             for index, segment in enumerate(segments):
                 segment["idx"] = index
             db.update_speakers(vid, segments)
-            db.restore_manual_speakers(vid, manual_speakers)
+            db.restore_manual_speakers(
+                vid, _unchanged_manual_speakers(vid, manual_speakers))
             try:
                 speaker_names.resolve_names(vid, segments)
             except Exception:
@@ -1100,29 +1295,42 @@ def process(vid):
             events.publish(vid, {"type": "speakers", "speaker_defs": db.get_speakers(vid),
                                  "speakers": [r.get("speaker") for r in segments]})
 
-        if ocr_on and frame_error is None:
+        if ocr_on and frame_error is None and not frames_cancelled:
             try:
                 ocr = ocr_future.result()
                 _record_ocr_metrics(timings, ocr)
                 if ocr.get("status") == "cancelled":
+                    # 模块已取消：即使暂停标志被快速清掉，本轮也不能落 done
+                    round_cancelled = True
+                    abort.set()
                     _set_ocr_status(vid, "cancelled", ocr.get("error"))
                     checkpoint()
-                _set_ocr_status(vid, ocr.get("status", "failed"), ocr.get("error"))
+                else:
+                    _set_ocr_status(vid, ocr.get("status", "failed"), ocr.get("error"))
             except Exception as e:
                 checkpoint()
                 _set_ocr_status(vid, "failed", f"画面文字转写失败（已跳过）：{e}"[:300])
-        if vision_on and frame_error is None:
+        if vision_on and frame_error is None and not frames_cancelled:
             try:
                 vision = vision_future.result()
                 if vision.get("status") == "cancelled":
+                    round_cancelled = True
+                    abort.set()
                     _set_vision_status(vid, "cancelled", vision.get("error"))
                     checkpoint()
-                _set_vision_status(vid, vision.get("status", "failed"), vision.get("error"))
+                else:
+                    _set_vision_status(vid, vision.get("status", "failed"),
+                                       vision.get("error"))
             except Exception as e:
                 checkpoint()
                 _set_vision_status(vid, "failed", f"画面语义转写失败（已降级）：{e}"[:300])
 
     _checkpoint(vid)
+    if round_cancelled:
+        # 快速 resume 已清掉暂停标志，但本轮启用模块交出了空结果：
+        # 不落 done，按让出处理；resume 已把任务重新入队，由下一轮完整重跑，
+        # 备份快照也得以保留到下一轮真正成功/失败。
+        raise _Paused()
     db.update(vid, stage_timings=_dump_timings(timings))
     with _stage_timer(vid, timings, "finalize"):
         db.update(vid, stage="整理结果中", progress=90)

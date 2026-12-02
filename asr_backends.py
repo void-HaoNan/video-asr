@@ -29,6 +29,8 @@ import uuid
 import urllib.error
 import urllib.request
 
+import http_redirect
+
 
 class ASRError(Exception):
     pass
@@ -40,6 +42,19 @@ class ASRConfigError(ASRError):
 
 class ASRRequestError(ASRError):
     """调用失败（网络、鉴权、服务端错误）"""
+
+
+class ASRHTTPError(ASRRequestError):
+    """HTTP 层失败：保留状态码，供查询轮询区分瞬时错误与永久错误。"""
+
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+    @property
+    def transient(self):
+        """网络/限流/服务端错误可重试；其余 4xx（含 401/403）立即失败。"""
+        return self.status in (408, 425, 429) or 500 <= self.status < 600
 
 
 class ASRCancelled(Exception):
@@ -197,12 +212,12 @@ def _post(url, payload, headers, timeout=60):
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with http_redirect.open_same_origin(req, timeout=timeout) as resp:
             body = resp.read().decode("utf-8", errors="replace")
             return dict(resp.headers), body
     except urllib.error.HTTPError as e:
         body = e.read().decode("utf-8", errors="replace")
-        raise ASRRequestError(f"HTTP {e.code}: {body[:400]}") from e
+        raise ASRHTTPError(e.code, f"HTTP {e.code}: {body[:400]}") from e
     except urllib.error.URLError as e:
         raise ASRRequestError(f"网络错误：{e.reason}") from e
     except Exception as e:
@@ -343,7 +358,14 @@ def _transcribe_doubao(audio_path, conf, audio_public_url=None, should_stop=None
             raise ASRCancelled("云端字幕转写已取消")
         try:
             q_headers, q_body = _post(QUERY_URL, {}, headers)
+        except ASRHTTPError as e:
+            if not e.transient:
+                # 401/403 等永久 4xx：配置/权限问题，重试只会拖到超时，立即失败回退本地
+                raise
+            print(f"  [doubao] 查询重试：{e}", file=sys.stderr)
+            continue
         except ASRRequestError as e:
+            # 无状态码的请求错误视为网络瞬时故障（读超时、连接重置等）
             print(f"  [doubao] 查询重试：{e}", file=sys.stderr)
             continue
         q_code = q_headers.get("X-Api-Status-Code") or q_headers.get("x-api-status-code") or ""
