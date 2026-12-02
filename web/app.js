@@ -1106,10 +1106,22 @@ function renderSpeakerTabs(){
   $("#speakerBar").hidden=!visible;
   if(!visible)return;
   if(speakerFilter!==null&&!speakers.some(s=>String(s.id)===String(speakerFilter)))speakerFilter=null;
-  $("#speakerTabs").innerHTML=`<button type="button" class="speaker-tab ${speakerFilter===null?'on':''}" data-speaker="" role="tab" aria-selected="${speakerFilter===null}">完整字幕</button>`+
-    speakers.map(s=>`<button type="button" class="speaker-tab ${String(speakerFilter)===String(s.id)?'on':''}" data-speaker="${esc(s.id)}" role="tab" aria-selected="${String(speakerFilter)===String(s.id)}">${esc(s.label)}</button>`).join("");
+  $("#speakerTabs").innerHTML=`<button type="button" class="speaker-tab ${speakerFilter===null?'on':''}" data-speaker="" role="tab" aria-controls="pane" aria-selected="${speakerFilter===null}" tabindex="${speakerFilter===null?0:-1}">完整字幕</button>`+
+    speakers.map(s=>{
+      const active=String(speakerFilter)===String(s.id);
+      return `<button type="button" class="speaker-tab ${active?'on':''}" data-speaker="${esc(s.id)}" role="tab" aria-controls="pane" aria-selected="${active}" tabindex="${active?0:-1}">${esc(s.label)}</button>`;
+    }).join("");
   $("#renameSpeaker").hidden=speakerFilter===null;
 }
+$("#speakerTabs").addEventListener("keydown",e=>{
+  if(e.key!=="ArrowLeft"&&e.key!=="ArrowRight")return;
+  const tabs=[...$("#speakerTabs").querySelectorAll('[role="tab"]')];
+  const index=tabs.indexOf(document.activeElement);
+  if(index<0)return;
+  e.preventDefault();
+  const next=tabs[(index+(e.key==="ArrowRight"?1:-1)+tabs.length)%tabs.length];
+  next.focus();
+});
 $("#speakerTabs").onclick=e=>{
   const button=e.target.closest("[data-speaker]");if(!button)return;
   speakerFilter=button.dataset.speaker===""?null:button.dataset.speaker;

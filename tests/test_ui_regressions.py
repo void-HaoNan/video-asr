@@ -216,6 +216,12 @@ class SpeakerTabsContractTest(unittest.TestCase):
         self.assertRegex(CSS, r"\.speaker-tabs\{[^}]*overflow-x:auto")
         self.assertRegex(CSS, r"\.speaker-tabs\{[^}]*white-space:nowrap")
 
+    def test_speaker_tabs_use_roving_tabindex_and_arrow_keys(self):
+        self.assertIn('aria-controls="pane"', JS)
+        self.assertIn('tabindex="${active?0:-1}"', JS)
+        self.assertIn('"ArrowLeft"', JS)
+        self.assertIn('"ArrowRight"', JS)
+
 
 class TaskCoverRefreshContractTest(unittest.TestCase):
     def test_cover_and_title_changes_force_row_refresh_and_bust_image_cache(self):
