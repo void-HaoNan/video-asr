@@ -528,7 +528,7 @@ POST /api/videos/{vid}/summarize  手动生成总结（`?force=1` 强制重生�
 |---|---|
 | 已实现 | 代码、数据库迁移与前端入口已落地（见第三–六节）；不代表已经在真实视频、真实浏览器或云端服务上跑通 |
 | 自动化验证 | 2026-12-02 第三十一阶段后执行 `unittest discover -s tests -t .`：本机 **821 项通过、0 失败**；测试使用临时 SQLite 与临时 work 目录，外部服务 mock，`tests/__init__.py` 的离线守卫拒绝非回环 socket/DNS，不触碰生产数据。不含 `data/` 的干净副本沿用第二十四阶段复跑记录 |
-| 真实浏览器验证 | 网页：Kimi Code 内置浏览器完成交互验收，Edge headless 做过布局几何测量。插件：**Edge 158 真实 MV3** 已实测配对、提交/复用、深链、40/45 秒超时、worker 断开恢复与 360×513 工具栏弹窗。**Chrome、Service Worker 自然回收、所有窗口尺寸/屏幕阅读器/像素级视觉仍未验收** |
+| 真实浏览器验证 | 网页：Kimi Code 内置浏览器完成交互验收，Edge headless 做过布局几何测量；第三十三阶段在 Edge headless 中对真实 8000 服务做只读冒烟（tab 切换与 `aria-labelledby`、设置焦点陷阱与 Esc 回位、实体筛选/11 chips，无 console error）。插件：**Edge 158 真实 MV3** 已实测配对、提交/复用、深链、40/45 秒超时、worker 断开恢复与 360×513 工具栏弹窗。**Chrome、Service Worker 自然回收、所有窗口尺寸/屏幕阅读器/像素级视觉仍未验收** |
 | 云端真实调用 | **未执行**：没有发起豆包 ASR、画面语义模型、LLM 总结或联网检索的联网/付费请求；这些路径只由 mock 覆盖 |
 | 真实质量评测 | **未执行**：没有真实视频上的 OCR/画面语义覆盖率、细节召回率、事实错误率或盲评数据；第七节的门槛只是待达标目标，不是已验证收益 |
 | 历史阶段细节 | 见[附录 A](#附录-a阶段变更与验证边界)；当前行为与状态以正文和本节为准 |
@@ -943,4 +943,4 @@ POST /api/videos/{vid}/summarize  手动生成总结（`?force=1` 强制重生�
 
 > **第三十三阶段（设置与检索入口收尾）**：设置页「获取模型列表 / 测试画面语义 / 测试云端字幕 / 测试 AI 连接」统一走 `withDisabled`，请求在途禁用按钮，连点只发一次，避免重复请求上游或重复计费。链接预览增加 `previewCache`：同一原始输入只调用一次 `/api/parse`，失焦分支不再改写用户已整理的输入。结果 tab 补 `id`、`aria-controls="pane"`，`#pane` 设为 `role="tabpanel"` 并在切换时更新 `aria-labelledby`，与 tab 建立可访问性关联；说话人 tab 补 `aria-controls`、roving `tabindex` 与左右方向键；`一键启动.bat` 的依赖检查补上 `where curl`。
 >
-> **第三十三阶段验证边界**：`test_ui_regressions.py` 断言四个设置测试按钮都使用 `withDisabled`、结果 tab 与 `#pane` 的 `aria-controls`/`aria-labelledby` 关联、说话人 tab 的 roving `tabindex` 与左右方向键；`test_reliability.py` 断言启动脚本检查 `ffmpeg`/`ffprobe`/`curl`；`test_web_contracts.py` 的模型列表点击契约同步到新包装。**没有在真实浏览器验证按钮连点、预览去重或 tab 的屏幕阅读器播报**；全量离线回归 **821 项通过、0 失败**。
+> **第三十三阶段验证边界**：`test_ui_regressions.py` 断言四个设置测试按钮都使用 `withDisabled`、结果 tab 与 `#pane` 的 `aria-controls`/`aria-labelledby` 关联、说话人 tab 的 roving `tabindex` 与左右方向键；`test_reliability.py` 断言启动脚本检查 `ffmpeg`/`ffprobe`/`curl`；`test_web_contracts.py` 的模型列表点击契约同步到新包装。**另在 Edge headless 中对真实 8000 服务做只读冒烟**：三 tab 切换时 `#pane` 的 `aria-labelledby` 正确变化；设置面板 `aria-modal=true`，打开焦点落在 `#setProvider`，连续 Tab 保持在面板内，Esc 关闭后焦点回到 `#settingsBtn`；选中「Windows实用软件推荐」后关键实体显示「全部 11 / 工具 10」、11 个 chip，工具带 `↗`/`▶`，无重复工具清单，控制台无错误。**仍未验证按钮连点、预览缓存、屏幕阅读器播报、真实任务变更或云端调用**；全量离线回归 **821 项通过、0 失败**。
