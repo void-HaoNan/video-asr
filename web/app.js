@@ -128,8 +128,8 @@ function entityChip(e, cls){
   const title=esc(e.context||'')+(e.evidence?'｜原文：'+esc(e.evidence):'')+`｜${action}`;
   const body=`<span class="k">${label(type)}</span>${esc(name)}`+
              `<span class="escore">${e.score||''}</span>`+
-             (href?'<span class="ent-ext" aria-hidden="true">↗</span>'
-                  :'<span class="ent-seek" aria-hidden="true">▶</span>');
+             (href?'<svg class="ent-ico ent-ext" aria-hidden="true"><use href="#i-external"/></svg>'
+                  :'<svg class="ent-ico ent-seek" aria-hidden="true"><use href="#i-seek"/></svg>');
   const aria=`${esc(label(type)+' '+name)}，${esc(action)}`;
   if(href) return `<a class="ent-chip ent-${type} ${cls||''}" href="${esc(href)}" target="_blank" rel="noopener noreferrer" title="${title}" aria-label="${aria}">${body}</a>`;
   return `<span class="ent-chip ent-${type} ${cls||''}" data-t="${e.t||0}" role="button" tabindex="0" title="${title}" aria-label="${aria}">${body}</span>`;
@@ -1269,7 +1269,7 @@ function renderEntityView(){
       +`<button type="button" class="ent-filter" data-ent-filter="all" aria-pressed="${filter==="all"}">全部 ${ents.length}</button>`
       +`<button type="button" class="ent-filter" data-ent-filter="tool" aria-pressed="${filter==="tool"}">工具 ${tools.length}</button>`
       +'</div>';
-    html+='<div class="ent-legend" aria-hidden="true">↗ 可打开外部链接 · ▶ 点击跳到对应时间点</div>';
+    html+='<div class="ent-legend" aria-hidden="true"><svg class="ent-ico ent-ext"><use href="#i-external"/></svg> 可打开外部链接 · <svg class="ent-ico ent-seek"><use href="#i-seek"/></svg> 点击跳到对应时间点</div>';
     if(filter==="tool"){
       html+=tools.length
         ? `<div class="ent-group">工具 · ${tools.length}</div>`+tools.map(e=>entityChip(e,'')).join("")
@@ -1700,7 +1700,7 @@ function renderSummary(){
     `<div class="sum-chapter" data-t="${c.t||0}"><b><span class="t" style="color:var(--accent-ink)">${fmt(c.t||0)}</span> ${esc(c.title||'')}</b>${scoreHtml(c.score||0)}<p>${esc(c.summary||'')}</p></div>`).join("")}</div>`;
   if(s.entities?.length){
     html+='<div class="sum-sec"><h4>关键实体</h4>';
-    html+='<div class="ent-legend" aria-hidden="true">↗ 可打开外部链接 · ▶ 点击跳到对应时间点</div>';
+    html+='<div class="ent-legend" aria-hidden="true"><svg class="ent-ico ent-ext"><use href="#i-external"/></svg> 可打开外部链接 · <svg class="ent-ico ent-seek"><use href="#i-seek"/></svg> 点击跳到对应时间点</div>';
     for(const type of ENTITY_TYPES){
       const arr=s.entities.filter(e=>e.type===type); if(!arr.length)continue;
       html+=`<div style="font-size:var(--fs-aux);color:var(--text-3);margin:var(--s2) 0 var(--s1)">${label(type)} · ${arr.length}</div>`;

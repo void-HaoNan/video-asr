@@ -416,7 +416,9 @@ mark{background:var(--accent-weak);color:var(--accent-ink);border-radius:3px;pad
 a.ent-chip{text-decoration:none}
 a.ent-chip:hover{text-decoration:underline}
 .ent-chip .k{font-weight:600;opacity:.7}
-.ent-chip .ent-ext,.ent-chip .ent-seek{font-size:10px;line-height:1;opacity:.65;flex:none}
+.ent-chip .ent-ico,.ent-legend .ent-ico{width:12px;height:12px;display:inline-block;vertical-align:middle;flex:none;opacity:.72}
+.ent-ico.ent-ext{fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.ent-ico.ent-seek{fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
 .ent-legend{font-size:var(--fs-aux);color:var(--text-3);margin:var(--s1) 0 var(--s2);line-height:1.5}
 .ent-filters{display:flex;flex-wrap:wrap;gap:var(--s1);margin:var(--s2) 0 var(--s1)}
 .ent-filter{border:1px solid var(--line);background:var(--surface);color:var(--text-2);

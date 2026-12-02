@@ -1498,6 +1498,10 @@ const scenarios = {
       linkJumped,
       linkAria: link.getAttribute('aria-label'),
       linkHasExt: Boolean(link.querySelector('.ent-ext')),
+      linkExtTag: link.querySelector('.ent-ext') ? link.querySelector('.ent-ext')._tag : null,
+      linkUseHref: link.querySelector('.ent-ext use') ? link.querySelector('.ent-ext use').getAttribute('href') : null,
+      plainSeekTag: plain.querySelector('.ent-seek') ? plain.querySelector('.ent-seek')._tag : null,
+      plainSeekHref: plain.querySelector('.ent-seek use') ? plain.querySelector('.ent-seek use').getAttribute('href') : null,
       unsafeTag: unsafe._tag,
       unsafeDataT: unsafe.getAttribute('data-t'),
       unsafeHasHref: unsafe.hasAttribute('href'),
@@ -2852,6 +2856,10 @@ class FrontendBehaviorTest(unittest.TestCase):
         self.assertIn("noreferrer", r["linkRel"])
         self.assertIn("打开官网", r["linkAria"])
         self.assertTrue(r["linkHasExt"], "链接 chip 必须有 ↗ 可跳转提示")
+        self.assertEqual(r["linkExtTag"], "svg", "可跳转提示必须是矢量图标而不是文本字符")
+        self.assertEqual(r["linkUseHref"], "#i-external")
+        self.assertEqual(r["plainSeekTag"], "svg", "跳转时间点提示必须是矢量图标")
+        self.assertEqual(r["plainSeekHref"], "#i-seek")
         self.assertFalse(r["linkHasDataT"], "链接不应携带 data-t，否则点击会同时 seek")
         self.assertFalse(r["linkBoundSeek"], "链接不应绑定跳转时间点的处理器")
         self.assertEqual(r["linkJumped"], 0, "点击实体链接不应改写播放位置")

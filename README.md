@@ -1,6 +1,6 @@
 # 视频信息提取台 — 系统说明（唯一权威文档）
 
-> **文档状态**：当前实现对应 2026-12-02 第三十三阶段；全量离线回归 **821 项通过、0 失败**。本文只描述**当前真实存在的代码与行为**；历史阶段细节集中在[附录 A](#附录-a阶段变更与验证边界)，不再堆在正文开头。
+> **文档状态**：当前实现对应 2026-12-02 第三十四阶段；全量离线回归 **821 项通过、0 失败**。本文只描述**当前真实存在的代码与行为**；历史阶段细节集中在[附录 A](#附录-a阶段变更与验证边界)，不再堆在正文开头。
 
 > **事实优先级**：插件实机状态以**第二十七阶段 Edge 158 实测**为准（真实 MV3、配对、提交/复用、深链、40/45 秒、工具栏弹窗 360×513）；Chrome、Service Worker 自然回收、真实云端任务、所有窗口尺寸/屏幕阅读器/像素级视觉仍未验收。历史阶段文字中的“未加载/未渲染”只描述当时边界，不代表当前状态。
 
@@ -944,3 +944,7 @@ POST /api/videos/{vid}/summarize  手动生成总结（`?force=1` 强制重生�
 > **第三十三阶段（设置与检索入口收尾）**：设置页「获取模型列表 / 测试画面语义 / 测试云端字幕 / 测试 AI 连接」统一走 `withDisabled`，请求在途禁用按钮，连点只发一次，避免重复请求上游或重复计费。链接预览增加 `previewCache`：同一原始输入只调用一次 `/api/parse`，失焦分支不再改写用户已整理的输入。结果 tab 补 `id`、`aria-controls="pane"`，`#pane` 设为 `role="tabpanel"` 并在切换时更新 `aria-labelledby`，与 tab 建立可访问性关联；说话人 tab 补 `aria-controls`、roving `tabindex` 与左右方向键；`一键启动.bat` 的依赖检查补上 `where curl`。
 >
 > **第三十三阶段验证边界**：`test_ui_regressions.py` 断言四个设置测试按钮都使用 `withDisabled`、结果 tab 与 `#pane` 的 `aria-controls`/`aria-labelledby` 关联、说话人 tab 的 roving `tabindex` 与左右方向键；`test_reliability.py` 断言启动脚本检查 `ffmpeg`/`ffprobe`/`curl`；`test_web_contracts.py` 的模型列表点击契约同步到新包装。**另在 Edge headless 中对真实 8000 服务做只读冒烟**：三 tab 切换时 `#pane` 的 `aria-labelledby` 正确变化；设置面板 `aria-modal=true`，打开焦点落在 `#setProvider`，连续 Tab 保持在面板内，Esc 关闭后焦点回到 `#settingsBtn`；选中「Windows实用软件推荐」后关键实体显示「全部 11 / 工具 10」、11 个 chip，工具带 `↗`/`▶`，无重复工具清单，控制台无错误。**仍未验证按钮连点、预览缓存、屏幕阅读器播报、真实任务变更或云端调用**；全量离线回归 **821 项通过、0 失败**。
+
+> **第三十四阶段（实体图标矢量化）**：`entityChip` 的链接/跳转提示从文本字符 `↗`/`▶` 改为内联 SVG sprite：新增 `#i-external`（外链框+右上箭头）与 `#i-seek`（描边播放三角），两者统一 24 viewBox、12×12 显示、2px 描边与圆角端点，图例同步使用同一对图标；不再依赖字体字形与 `font-size`，避免不同字体/缩放下大小和观感漂移。
+>
+> **第三十四阶段验证边界**：`test_frontend_behavior.py` 断言 `.ent-ext`/`.ent-seek` 必须是 `<svg>` 且 `use href` 分别指向 `#i-external`/`#i-seek`；Edge headless 对真实 8000 服务测量前 5 个实体图标均为 12×12，控制台无 error。**没有做像素级图标对比、Chrome 或屏幕阅读器验收**；全量离线回归 **821 项通过、0 失败**。
