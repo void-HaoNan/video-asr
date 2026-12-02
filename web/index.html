@@ -140,13 +140,13 @@
     <div class="stack-split" id="stackSplit" role="separator" aria-label="调整视频与字幕卡片高度" aria-orientation="horizontal" tabindex="0"></div>
     <section class="panel transcript-card glass-panel" aria-label="字幕转写">
       <div class="tabs" id="tabs" role="tablist">
-        <div class="tab on" data-tab="asr" role="tab" tabindex="0" aria-selected="true" aria-label="字幕转写：字幕正文与说话人" title="字幕转写：字幕正文与说话人">字幕转写</div>
-        <div class="tab" data-tab="ocr" role="tab" tabindex="-1" aria-selected="false" aria-label="画面转写：画面文字与画面语义" title="画面转写：画面文字与画面语义">画面转写</div>
-        <div class="tab" data-tab="ent" role="tab" tabindex="-1" aria-selected="false" aria-label="关键实体：从总结中提取" title="关键实体：从总结中提取">关键实体</div>
+        <div class="tab on" id="tab-asr" data-tab="asr" role="tab" tabindex="0" aria-selected="true" aria-controls="pane" aria-label="字幕转写：字幕正文与说话人" title="字幕转写：字幕正文与说话人">字幕转写</div>
+        <div class="tab" id="tab-ocr" data-tab="ocr" role="tab" tabindex="-1" aria-selected="false" aria-controls="pane" aria-label="画面转写：画面文字与画面语义" title="画面转写：画面文字与画面语义">画面转写</div>
+        <div class="tab" id="tab-ent" data-tab="ent" role="tab" tabindex="-1" aria-selected="false" aria-controls="pane" aria-label="关键实体：从总结中提取" title="关键实体：从总结中提取">关键实体</div>
       </div>
       <div class="speaker-bar" id="speakerBar" hidden><div class="speaker-tabs" id="speakerTabs" role="tablist" aria-label="按说话人筛选"></div><button class="speaker-rename" id="renameSpeaker" type="button" hidden>改名</button></div>
       <input id="search" type="search" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="search" placeholder="搜索字幕转写…" aria-label="搜索当前面板" />
-      <div class="scroll" id="pane"><div class="empty">导入链接后在此查看结果</div></div>
+      <div class="scroll" id="pane" role="tabpanel" aria-labelledby="tab-asr"><div class="empty">导入链接后在此查看结果</div></div>
       <button class="follow-current" id="followCurrent" type="button" hidden>回到当前</button>
     </section>
   </div>

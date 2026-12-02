@@ -1179,7 +1179,7 @@ class InputIdentityAndModelPickerContractTest(unittest.TestCase):
     def test_model_list_is_requested_only_on_click_with_the_current_draft(self):
         self.assertEqual(self.src.count("/api/settings/models"), 1,
                          "模型列表接口只允许在显式点击路径中出现")
-        block = _arrow_block(self.src, '$("#setModelFetch").onclick=async()=>{')
+        block = _arrow_block(self.src, '$("#setModelFetch").onclick=()=>withDisabled("#setModelFetch",async()=>{')
         self.assertIn('method:"POST"', block)
         self.assertIn('"/api/settings/models"', block)
         self.assertIn("const values=summaryDraft()", block)

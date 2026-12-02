@@ -432,7 +432,14 @@ $("#setProvider").addEventListener("change",()=>{
     ?preset.models:(preset.default_model?[preset.default_model]:[]);
   setModelOptions(models,preset.default_model||"");
 });
-$("#setModelFetch").onclick=async()=>{
+async function withDisabled(selector, task){
+  const button=$(selector);
+  if(!button||button.disabled) return;   // 连点只发一次请求，避免重复计费
+  button.disabled=true;
+  try{ await task(); }
+  finally{ button.disabled=false; }
+}
+$("#setModelFetch").onclick=()=>withDisabled("#setModelFetch",async()=>{
   toast("正在获取模型列表…");
   try{
     const values=summaryDraft();
@@ -447,7 +454,7 @@ $("#setModelFetch").onclick=async()=>{
     setModelOptions(models,$("#setModel").value);
     toast(`已获取 ${models.length} 个模型`,"ok");
   }catch(e){ toast("获取模型失败："+e.message,"warn"); }
-};
+});
 $("#setModelAdd").onclick=()=>{
   const input=$("#setModelManual");
   const id=(input.value||"").trim();
@@ -594,14 +601,14 @@ $("#setSave").onclick=async()=>{
     else loadSettings(); }
   catch(e){ toast("保存失败："+e.message,"warn"); }
 };
-$("#setVisionTest").onclick=async()=>{
+$("#setVisionTest").onclick=()=>withDisabled("#setVisionTest",async()=>{
   toast("测试中…");
   try{ const r=await api("/api/settings/test-vision",{method:"POST",headers:{"Content-Type":"application/json"},
     body:JSON.stringify({values:visionDraft()})});
     if(r.ok) toast("画面语义模型可用："+r.model,"ok");
     else toast("画面语义模型不可用："+r.error,"warn"); }
   catch(e){ toast("画面语义模型测试失败："+e.message,"warn"); }
-};
+});
 $("#setVisionKeyClear").onclick=async()=>{
   try{ await api("/api/settings",{method:"PUT",headers:{"Content-Type":"application/json"},
     body:JSON.stringify({values:{vision_api_key:"__CLEAR__"}})});
@@ -614,28 +621,28 @@ $("#setAsrKeyClear").onclick=async()=>{
     $("#setAsrKey").value=""; toast("已清除豆包密钥","ok"); loadSettings(); }
   catch(e){ toast("清除失败："+e.message,"warn"); }
 };
-$("#setAsrTest").onclick=async()=>{
+$("#setAsrTest").onclick=()=>withDisabled("#setAsrTest",async()=>{
   toast("测试中…");
   try{ const r=await api("/api/settings/test-asr",{method:"POST",headers:{"Content-Type":"application/json"},
     body:JSON.stringify({values:asrDraft()})});
     if(r.ok) toast("连接成功："+r.message,"ok");
     else toast("连接失败："+r.error,"warn"); }
   catch(e){ toast("连接失败："+e.message,"warn"); }
-};
+});
 $("#setKeyClear").onclick=async()=>{
   try{ await api("/api/settings",{method:"PUT",headers:{"Content-Type":"application/json"},
         body:JSON.stringify({values:{api_key:"__CLEAR__"}})});
     $("#setKey").value=""; toast("已清除，改用环境变量","ok"); loadSettings(); }
   catch(e){ toast("清除失败："+e.message,"warn"); }
 };
-$("#setTest").onclick=async()=>{
+$("#setTest").onclick=()=>withDisabled("#setTest",async()=>{
   toast("测试中…");
   try{ const r=await api("/api/settings/test",{method:"POST",headers:{"Content-Type":"application/json"},
     body:JSON.stringify({values:summaryDraft()})});
     if(r.ok) toast("连接成功："+r.model+" → "+r.reply,"ok");
     else toast("连接失败："+r.error,"warn"); }
   catch(e){ toast("连接失败："+e.message,"warn"); }
-};
+});
 
 /* ---- 任务操作：暂停/继续、OCR 开关、删除 ---- */
 let reprocessId="";
@@ -1776,6 +1783,7 @@ function switchTab(el){
   clearTimeout(searchTimer);              // 取消上一视图尚未触发的防抖搜索
   document.querySelectorAll(".tab").forEach(t=>{t.classList.toggle("on",t===el);t.setAttribute("aria-selected",t===el);t.tabIndex=t===el?0:-1;});
   tab=el.dataset.tab; lastActiveIdx=null;
+  const pane=$("#pane"); if(pane) pane.setAttribute("aria-labelledby","tab-"+tab);
   const view=viewState[tab]||viewState.asr;
   searchActive=!!view.active;             // 每个视图保留自己的搜索态
   const input=$("#search");
@@ -1864,7 +1872,15 @@ $("#go").onclick=async()=>{
 $("#url").addEventListener("keydown",e=>{if(isImeEnter(e))return;if(e.key==="Enter")$("#go").click();});
 /* 分享文案粘贴即解析：自动改成规范链接，标题/标签写入输入框提示，导入无需二次编辑 */
 let previewSeq=0;
-async function previewLink(){
+const previewCache=new Map();
+function applyPreview(m,raw,rewrite){
+  if($("#url").value.trim()!==raw)return;
+  if(rewrite&&m.source&&m.source!==raw)$("#url").value=m.source;
+  const tags=m.tags?.length?' · #'+m.tags.slice(0,2).join(' #'):'';
+  $("#url").placeholder=m.title?`已识别：${m.title.slice(0,56)}${tags}`:'粘贴视频链接（B站 / 抖音 / YouTube），或本地文件路径';
+  $("#url").title=m.title?`标题：${m.title}\n标签：${(m.tags||[]).join('、')||'无'}`:'';
+}
+async function previewLink(rewrite=true){
   const raw=$("#url").value.trim(); const seq=++previewSeq;
   if(!raw)return;
   // 本地文件路径：不做联网解析（也避免把 D:\... 误判为无效链接）
@@ -1875,21 +1891,25 @@ async function previewLink(){
     $("#url").placeholder='未识别为视频链接，请粘贴B站/抖音/YouTube 链接或本地文件路径';
     return;
   }
+  // 粘贴与失焦会各触发一次；同一原始输入只请求一次 `/api/parse`。
+  if(previewCache.has(raw)){
+    if(seq===previewSeq) applyPreview(previewCache.get(raw),raw,rewrite);
+    return;
+  }
   try{
     const m=await api("/api/parse",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({url:raw})});
     if(seq!==previewSeq||$("#url").value.trim()!==raw)return;
-    if(m.source&&m.source!==raw)$("#url").value=m.source;
-    const tags=m.tags?.length?' · #'+m.tags.slice(0,2).join(' #'):'';
-    $("#url").placeholder=m.title?`已识别：${m.title.slice(0,56)}${tags}`:'粘贴视频链接（B站 / 抖音 / YouTube），或本地文件路径';
-    $("#url").title=m.title?`标题：${m.title}\n标签：${(m.tags||[]).join('、')||'无'}`:'';
+    previewCache.set(raw,m);
+    if(previewCache.size>20) previewCache.delete(previewCache.keys().next().value);
+    applyPreview(m,raw,rewrite);
   }catch(e){
     // step34 P7：解析失败给温和提示，不静默。不覆盖已输入内容，用户可直接点导入由后端兜底报错。
     if(seq===previewSeq && $("#url").value.trim()===raw)
       $("#url").placeholder='未识别为视频链接，可仍点「导入」尝试，或改填本地文件路径';
   }
 }
-$("#url").addEventListener("paste",()=>setTimeout(previewLink,80));
-$("#url").addEventListener("change",previewLink);
+$("#url").addEventListener("paste",()=>setTimeout(()=>previewLink(true),80));
+$("#url").addEventListener("change",()=>previewLink(false));
 $("#continueBtn").onclick=async()=>{
   const id=current; if(!id)return;
   try{

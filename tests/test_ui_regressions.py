@@ -269,6 +269,17 @@ class InteractionContractTest(unittest.TestCase):
         self.assertIn("pendingSeek", JS)
         self.assertIn("consumePendingSeek", JS)
 
+    def test_settings_test_buttons_are_disabled_while_in_flight(self):
+        self.assertIn("withDisabled", JS)
+        for selector in ("#setModelFetch", "#setVisionTest", "#setAsrTest", "#setTest"):
+            self.assertIn(f'withDisabled("{selector}"', JS,
+                          f"{selector} 缺少在途禁用，连点可能重复请求上游")
+
+    def test_result_tabs_are_linked_to_the_tabpanel(self):
+        self.assertIn('id="pane" role="tabpanel"', HTML)
+        self.assertIn('aria-controls="pane"', HTML)
+        self.assertIn('aria-labelledby","tab-"', JS)
+
 
 class NamingConsistencyContractTest(unittest.TestCase):
     def test_reprocess_and_pause_wording_avoid_retired_terms(self):
